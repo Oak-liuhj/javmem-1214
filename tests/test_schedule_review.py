@@ -15,7 +15,6 @@ from test_schedule import USER, FakeScheduler, files, fixed, install, other_task
 from javmem.config import ConfigError
 from javmem.schedule import cli as schedule_cli
 from javmem.schedule import proc
-from javmem.schedule.cron import crontab_lines
 from javmem.schedule.plan import parse_plan
 from javmem.schedule.status import gather
 from javmem.schedule.windows import HAS_NOT_RUN, OsTask, install_id
@@ -101,17 +100,6 @@ def test_windows_launcher_must_be_ps1_or_exe(world: World, tmp_path: Path, files
     text = plan_text(files, tasks=ROUND_ONLY).replace(str(files["run.ps1"]), str(script))
     with pytest.raises(ConfigError, match=r"\.ps1"):
         install(world.settings, write_plan(tmp_path, text), FakeScheduler(), "--yes")
-    assert install(world.settings, write_plan(tmp_path, text), None, platform="posix")[0] == 0
-
-
-def test_crontab_escapes_percent(tmp_path: Path, files: dict[str, Path]) -> None:
-    odd = tmp_path / "50%" / "run.sh"
-    odd.parent.mkdir()
-    odd.write_text("#!/bin/sh\n", encoding="utf-8")
-    plan = parse_plan(plan_text(files, tasks=ROUND_ONLY).replace(str(files["run.ps1"]), str(odd)))
-    lines = crontab_lines(plan, schedule_cli.plan_commands(plan, tmp_path / "logs"), tmp_path / "logs")
-    line = next(one for one in lines if one.startswith("30 6 "))
-    assert "50\\%" in line and "50%" not in line.replace("50\\%", "")
 
 
 def test_status_from_another_account_reads_only_our_half(world: World, tmp_path: Path, files: dict[str, Path],

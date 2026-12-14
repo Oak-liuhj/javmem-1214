@@ -22,7 +22,7 @@ L3 不等这些：extract.run_extraction 一个包标完，就把它的窗口交
 **防合错**（preb_keys，b2 起）：日子、编号、金额对不上的，名字再像也不标成同一样、不记成“也叫”；几项只差日子编号金额、
 说法分不出是哪一项的，不直接标、不记、不另起一个盖住几项的名字。拦下的都记下来。**股票和单子不合**（b3）。
 
-**可见范围：** 系统认出来的项、学来的“也叫”，只给分区一样、敏感标记是它的子集的窗口用（和 batch._visible 同一条规矩），
+**可见范围：** 系统认出来的项、学来的“也叫”，只给分区一样、敏感标记是它的子集的窗口用（和 quotes._visible 同一条规矩），
 不然一个分区学来的名字会被标进别的分区的窗口、发给 L3、写进账本。别名表的组照它写的 where 算。private 的窗口不收名字、
 不标。只用现行版本的包里学来的。
 
@@ -206,7 +206,7 @@ def _own_ref(rendered: RenderedWindow, ref: object) -> str:
 
 
 def _visible(source: Scope, window: Scope) -> bool:
-    """看得到这个窗口的人都看得到 source：分区一样，source 的敏感标记是窗口的子集（batch._visible 同一条规矩）。"""
+    """看得到这个窗口的人都看得到 source：分区一样，source 的敏感标记是窗口的子集（quotes._visible 同一条规矩）。"""
     return tuple(source.partitions) == tuple(window.partitions) and set(source.sensitive) <= set(window.sensitive)
 
 

@@ -222,16 +222,23 @@ def test_a_short_correction_just_before_counts(world: World) -> None:
     assert (old["valid_to"], old["correction_sentence"]) == (None, sid("2026-11-12", 1))
 
 
-@pytest.mark.parametrize(
-    "line",
-    ["鞠望川：不对，锡兰那批茶具订单是阚星野负责的。", "我：[转发 自 鞠望川] 不对，锡兰那批茶具订单是阚星野负责的。"],
-)
-def test_a_colleague_or_a_forward_is_an_ordinary_change(world: World, line: str) -> None:
-    """只认主人自己的话：同事说的、转发的照普通新说法，说话那天算换的那天、记成约，不记纠正。"""
-    deliver(world, day_packet("2026-11-01", "我：锡兰那批茶具订单交给宓春生负责。"), day_packet("2026-11-12", line))
+def test_a_colleagues_correction_is_an_ordinary_change(world: World) -> None:
+    """只认主人自己的话：同事说的照普通新说法，说话那天算换的那天、记成约，不记纠正。"""
+    deliver(world, day_packet("2026-11-01", "我：锡兰那批茶具订单交给宓春生负责。"),
+            day_packet("2026-11-12", "鞠望川：不对，锡兰那批茶具订单是阚星野负责的。"))
     write(world, TEA_RULES).close()
     old = one(world, *MI_TEA)
     assert (old["valid_to"], old["valid_to_basis"], old["corrected_at"]) == ("2026-11-12", "approx", None)
+
+
+def test_a_forwarded_correction_waits_for_the_owner(world: World) -> None:
+    """转发的是外部内容：不记纠正，也顶不掉主人亲口说的（D204，H3.23 A9），等主人定。"""
+    deliver(world, day_packet("2026-11-01", "我：锡兰那批茶具订单交给宓春生负责。"),
+            day_packet("2026-11-12", "我：[转发 自 鞠望川] 不对，锡兰那批茶具订单是阚星野负责的。"))
+    write(world, TEA_RULES).close()
+    old = one(world, *MI_TEA)
+    assert current(old) and old["corrected_at"] is None
+    assert [row["kind"] for row in reviews(world)] == ["frozen_conflict"]
 
 
 def test_soft_words_win_over_a_correction(world: World) -> None:
@@ -1314,6 +1321,7 @@ def about(world: World, row: dict) -> str:
     return str(found["name"])
 
 
+@pytest.mark.usefixtures("chat_answers")
 def test_an_answer_to_a_review_does_not_open_new_questions(world: World) -> None:
     """审阅第 1 条：答待确认的那一句（“改吧，其实她现在就在澜川酒店做销售”）整句不再问，别的那几条也不问。"""
     deliver(world, day_packet("2026-10-05", "我：祁望舒在甘棠物流上班。"), day_packet("2026-10-06", "我：祁望舒在东岸证券兼职。"),

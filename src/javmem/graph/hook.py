@@ -8,8 +8,8 @@
 - `after_admin`（撤回、彻底删除、解除撤回、冻结、处理待确认、合并拆开，J5.6）：图正在同步就等一会儿（ADMIN_WAIT_SECONDS）；
   该整张同步的时候只同步这次改到的（照现在的样子写、该删的删，整张同步照旧欠着）；图里一条都还没有的不去同步；
   没有欠着的不去连图（`status` 是 `idle`）。只同步欠着的会漏的两种不同步、照实说（要整张同步一遍）：记欠账的触发器
-  不全或者是旧的（`untracked`：这次改的不一定都记上了），上一回整张同步断在半路（`unclean`：账本这边记的清了，图里
-  可能还有以前的东西）。
+  不全或者是旧的（`untracked`：这次改的不一定都记上了），图里可能还有以前的东西（`unclean`：上一回整张同步断在半路，
+  账本这边记的清了；或者换上来的新账本接着旧账本那张图，还没重装）。
 - 进图前检查两边都从 `default_gate` 取（J5.3：照 JAVMEM_PRECHECK 选口子）。
 """
 
@@ -44,8 +44,7 @@ from javmem.usage import TokenLedger
 ENV_TOKEN_LEDGER = "JAVMEM_TOKEN_LEDGER"
 ADMIN_WAIT_SECONDS = 30.0  # 管理命令接着同步：图正在同步（锁被占着）最多等这么久；整张同步要几个小时，等不起
 # 管理命令接着同步时，这几种不算没同步成：同步了；没有要同步的；这本账没接图；该整张同步、图里还什么都没有（没有要清的）。
-# 别的（图停着、连不上、标记对不上、密码不对、锁等过了、关了同步、记欠账的不全、上一回整张同步断在半路）撤回、彻底删除时
-# 要人看（J5.6）
+# 别的（图停着、连不上、标记对不上、密码不对、锁等过了、关了同步、记欠账的不全、图还没清干净）撤回、彻底删除时要人看（J5.6）
 FINE = frozenset({"ok", "idle", "not_set_up", "full_needed"})
 
 
@@ -203,7 +202,7 @@ def _sync_now(
             if state.triggers != dirty.TRIGGERS_VERSION or not dirty.triggers_ok(conn):
                 # 记欠账的不全：这次改的不一定都记上了，只同步欠着的会漏（审阅第 1 条），要整张同步一遍。图里还什么都
                 # 没有的（接上以后还没同步过）没有要清的，不算没同步成（复审第 1 条）
-                if state.synced_at is None and conn.execute("SELECT 1 FROM graph_items LIMIT 1").fetchone() is None:
+                if not state.used and conn.execute("SELECT 1 FROM graph_items LIMIT 1").fetchone() is None:
                     report.status = "full_needed"
                     report.message = (f"记欠账的触发器不全或者是旧的，图里还没有东西，这次没同步：跑 javmem graph sync "
                                       f"--library {library}（整张同步一遍）")
@@ -243,11 +242,11 @@ def _sync_now(
                     state = read_state(conn)
                     reason = needs_full(conn, gate.version, settings.timezone, vector_model)
                     if reason is not None and conn.execute("SELECT 1 FROM graph_items LIMIT 1").fetchone() is None:
-                        if state.rebuilt_at is None and state.synced_at is not None:
-                            # 上一回整张同步（清空重装）断在半路：账本这边记的清了，图里可能还有以前的东西，认不出要删什么
-                            # （审阅第 2 条）
+                        if state.rebuilt_at is None and state.used:
+                            # 上一回整张同步（清空重装）断在半路，或者换上来的新账本还没重装过：账本这边没记着图里有什么，图里可能
+                            # 还有以前的东西，认不出要删什么（审阅第 2 条）
                             report.status = "unclean"
-                            report.message = (f"上一回整张同步没做完，图里可能还有以前的东西，这次没同步：跑 javmem graph sync "
+                            report.message = (f"图还没照这本账重装好，里面可能还有以前的东西，这次没同步：跑 javmem graph sync "
                                               f"--library {library}")
                         else:  # 接上以后还没同步过，或者上一回整张同步完图里就是空的：没有要清的
                             report.status = "full_needed"

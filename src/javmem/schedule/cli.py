@@ -28,29 +28,16 @@ installed.json 记着的文件夹也照它核（这几条命令、`install` 换�
 **路径里不许有 %**（Windows）：任务计划程序跑的时候会把每一条“程序”“参数”“起始位置”里的 `%名字%` 换成那个环境变量的值，
 跑起来路径就变了。启动脚本、数据目录、pythonw、单子里写的路径，哪个带了 % 就拒装（报 2），说是哪一个（`check_percent`）。
 
-**数据目录换了地方**（照 deploy.md 第 9 节恢复到新目录、搬走、拷一份）：指纹跟着路径变，installed.json 跟着数据目录走，
-所以照 installed.json 记着的来源认出原来那一份：
-- 原来那边已经没有 installed.json 记着同一个来源，原来那个数据目录也不像还在用（搬过来、恢复过来的）：原来那几条就是这个数据
-  目录的，`install --yes` 照新的换掉、单子里没有了的拿掉，`remove --yes` 拿掉；`status`、`start` 说一句，先说确定原来那份
-  不用了再 install。“没有”要问得准：原来那个路径的盘在、原来那个数据目录的上一层也在；原来那个数据目录不在了，或者还在、可
-  每个库的账本、归档、收件目录和 L3 结果库一样都没有了（空目录，或者只剩原来那几条又建出 logs\\schedule：它们只写日志、
-  状态、锁），才算；
-- 原来那边还在（拷了一份）：那几条是那边的，不抢。那几条还在的，`install` 拒装、`remove` 拒绝动手，都报 2、一条不动（`remove`
-  连这个数据目录自己装的也不拿，也不清 installed.json；拒绝动手的命令一律报 2，status 报 1），都说先到那边拿掉
-  （`remove --log-dir 那边的日志目录 --yes`）再回这边装；`status` 也说一句。
-- 原来那个数据目录还在用，只是没有 installed.json 记着这一份了（logs\\schedule、logs 被人清了，或者那边那份记着别的来源）：
-  上面那几样有一样在（或者问不了），就当拷来的，宁可不抢（m30 复核中等 1）：`install`、`remove`、`start` 报 2、一条不动（`remove`
-  连这个数据目录自己装的也不拿），`status` 多报一条，都说确定原来那份不用了的，到原来那边（`JAVMEM_DATA_DIR` 指着它）
-  `remove --yes`，或者照 deploy.md 第 5 节拿掉，再回这边装（那几条已经不在了的照新装）。从这边 `remove --log-dir 这边的日志
-  目录 --yes` 明说要拿掉的，照旧拿得掉。
-- 原来那边找不到（盘不在：U 盘拔了、网络盘断了；上一层不在；问不了：拒绝访问、盘没准备好，链接、联接指的地方不在）：认不出是
-  搬走了还是一时没接上，不算搬走。那几条还在任务计划程序里的，一条不碰：`install`、`remove`、`start` 报 2，`status` 多报一条，
-  都说接上再来；确定是搬走了的，先在原来那边拿掉，或者照 deploy.md 第 5 节在任务计划程序里手动删掉，再回这边装（那几条已经
-  不在了的照新装）。
-- installed.json 记着的日志目录就是这里（同一个目录换个写法，指纹不一样）：照旧是这里装的。
+**数据目录换了地方**（照 deploy.md 第 9 节恢复到新目录、搬走、拷一份）：指纹跟着路径变，installed.json 跟着数据目录走。
+installed.json 记着的日志目录就是这里（同一个目录换个写法）照旧是这里装的；记着的是别处装的，认它是搬过来的、拷来的、那边还在用
+还是找不到，怎么说，在额外那一份的 `javmem.schedule.moved`（D314 ③，正式库的数据目录没换过；规矩写在它开头）。没装那一半，记着
+的是别处装的一律当别处的、一条不碰：`install` 碰上同名的拒装（报 2），`status` 说没装上（报 1），`start` 说这边没装（报 2），
+`remove` 不拿；确定原来那份不用了，从这边 `remove --log-dir 这边的日志目录 --yes` 拿掉（或者照 deploy.md 第 5 节手动删），再
+`install`。
 
-**Linux、macOS：** `install` 打出要贴进 `crontab -e` 的几行（`javmem.schedule.cron`）；这一版不自己改 crontab，`--yes`、`--check`
-都说一句、退出码 2。`run`、`status`（只有 javmem 自己记的那一半）照样能用。
+**Linux、macOS：** `install` 打出要贴进 `crontab -e` 的几行（`javmem.schedule.cron`，额外那一份）；这一版不自己改 crontab，
+`--yes`、`--check` 都说一句、退出码 2；只装 src 时 `install` 报 2（`CRON_NOT_INSTALLED`）。`run`、`status`（只有 javmem 自己记
+的那一半）照样能用。
 
 **注册只在部署的人自己跑 `--yes` 的那一下。** 测试一律用假的任务计划程序（`WindowsScheduler(runner=…)`）；真的那一层在 pytest
 正跑着时一概不跑。
@@ -66,13 +53,14 @@ import argparse
 import json
 import os
 import re
-import subprocess
 import sys
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from types import ModuleType
 
+from javmem import extra_missing
 from javmem.config import ConfigError, Settings
 from javmem.schedule.plan import DEFAULT_FOLDER, EXAMPLE, Plan, Task, check_folder, load_plan
 from javmem.schedule.runlog import INSTALLED_FILE, LAUNCHER_LOG, default_log_dir, read_json, write_json_beside
@@ -85,9 +73,10 @@ HERE, MOVED, COPIED = "here", "moved", "copied"  # installed.json 记着的那�
 UNREACHABLE = "unreachable"  # 原来那边找不到（盘不在、上一层不在、问不了）：认不出是搬走了还是一时没接上，不算搬走
 IN_USE = "in_use"  # 原来那个数据目录还在用，只是没有 installed.json 记着这一份了（logs 被人清了）：当拷来的，不抢
 APART = (COPIED, UNREACHABLE, IN_USE)  # 这几种记着的是原来那边的：那几条不算这个数据目录的
-STORE_DIR = "l3"  # L3 结果库：抽取不写 --store 时就在数据目录底下这一个（备份、演练也照它拿锁）
 _LOG_DIR_ARG = re.compile(r'--log-dir\s+(?:"([^"]*)"|(\S+))')
 
+CRON_NOT_INSTALLED = ("Linux、macOS 上打 crontab 那几行的（javmem.schedule.cron）在额外那一份里，这里没装，什么都没装："
+                      "到装了它的环境里跑 install，照打出来的贴进 crontab -e")
 Out = Callable[[str], None]
 
 
@@ -118,97 +107,21 @@ def _same_dir(one: Path, other: Path) -> bool:
         return os.path.normcase(os.path.abspath(one)) == os.path.normcase(os.path.abspath(other))
 
 
-def _look(path: Path) -> bool | None:
-    """问 path 在不在：在是 True，确实没有是 False，问不了是 None（拒绝访问、盘没准备好这类；名字在、是个链接或者联接，指的
-    地方却不在的，也算问不了：多半是那块盘没接上）。"""
+def moved_half() -> ModuleType | None:
+    """认“数据目录换了地方”的那一半（javmem.schedule.moved，D314 ③）；没装（正式库：数据目录没换过）是 None。"""
     try:
-        os.stat(path)
-        return True
-    except (FileNotFoundError, NotADirectoryError):
-        pass
-    except (OSError, ValueError):
-        return None
-    try:
-        os.lstat(path)
-    except (FileNotFoundError, NotADirectoryError):
-        return False
-    except (OSError, ValueError):
-        return None
-    return None
-
-
-def _old_place(old_log: Path, source: str, settings: Settings) -> tuple[str, str | None]:
-    """原来那个日志目录那边现在怎样：COPIED（那边还装着）、IN_USE（那边还在用）、MOVED（确实没有了）、UNREACHABLE（找不到）；
-    IN_USE、UNREACHABLE 带一句为什么。
-    Path.is_file 碰上盘符不在、路径找不到、盘没准备好不抛错、直接回 False（U 盘拔了、网络盘断了也成了“没有”），所以这里一层层
-    自己问（m29 复审低 4）：原来那个路径的盘（anchor）在、原来那个数据目录的上一层也在，才往下问。盘不在、上一层不在、往下哪一层
-    问不了，认不出是搬走了还是一时没接上：不算搬走。在、却读不了的照旧当还在（不抢它的）。
-    原来那个数据目录不在了，是搬走了。还在、却没有 installed.json 记着这一份（logs\\schedule、logs 被人清了；或者那边那份记着
-    别的来源），先看它还像不像一个在用的数据目录（m30 复核中等 1，见 _still_used）：搬走以后原来那几条照旧按时跑、把日志目录
-    又建了出来的，schedule run 那一层只写日志、状态、锁，从不写 installed.json，照旧认得出是搬走了；它们跑的命令要是还照原来
-    那个数据目录跑、又建出了账本这些，那边就是还在用。"""
-    anchor = Path(old_log.anchor)
-    state = _look(anchor)
-    if state is not True:
-        return UNREACHABLE, (f"{anchor} 这个盘不在（U 盘拔了、网络盘断了？）" if state is False
-                             else f"{anchor} 这个盘问不了（没准备好、没解锁？）")
-    data = old_log.parent.parent  # 原来那个数据目录（日志目录往上两层）
-    upper = data.parent  # 它的上一层
-    state = _look(upper)
-    if state is not True or not os.path.isdir(upper):
-        return UNREACHABLE, f"上一层 {upper} " + ("问不了（拒绝访问、没准备好？）" if state is None else "不在")
-    path = upper
-    for part in (old_log / INSTALLED_FILE).relative_to(upper).parts:
-        path = path / part
-        state = _look(path)
-        if state is None:
-            return UNREACHABLE, f"{path} 问不了（拒绝访问，或者是链接、联接，指的地方不在？）"
-        if state is False:
-            if path == data:
-                return MOVED, None  # 原来那个数据目录不在了：搬走了
-            return _still_used(data, settings, "那边没有 installed.json 了")
-    found = read_json(path)
-    if not found or found.get("source") == source:
-        return COPIED, None
-    return _still_used(data, settings, "那边留着一份 installed.json，记着的却是另一份装的")
-
-
-def _in_use_parts(settings: Settings, data: Path) -> list[Path]:
-    """一个在用的数据目录里会有的几样，照 javmem 自己放的地方（不猜名字）：每个库的账本所在的目录、归档、收件目录
-    （Settings.library），L3 结果库（STORE_DIR）。schedule run 那一层只会把 logs\\schedule 建出来，所以 logs 不算。"""
-    there = replace(settings, data_dir=data)
-    parts: list[Path] = []
-    for library in there.libraries():
-        for path in (library.db_path.parent, library.archive, library.inbox):
-            if path not in parts:
-                parts.append(path)
-    parts.append(data / STORE_DIR)
-    return parts
-
-
-def _still_used(data: Path, settings: Settings, gone: str) -> tuple[str, str | None]:
-    """原来那个数据目录还在，只是没有 installed.json 记着这一份了（gone 说是哪一种）。还像一个在用的数据目录（_in_use_parts
-    有一样在；有一样问不了的，认不出，也算）：当拷来的（IN_USE），宁可不抢，让人自己拿掉；一样都没有了（空目录，或者只剩原来
-    那几条又建出 logs\\schedule）：照旧当搬走了（MOVED）。"""
-    found: list[str] = []
-    unknown: Path | None = None
-    for path in _in_use_parts(settings, data):
-        state = _look(path)
-        if state:
-            found.append(path.name)
-        elif state is None and unknown is None:
-            unknown = path
-    if found:
-        return IN_USE, f"{gone}，可那个数据目录还在，里头还有 {'、'.join(found)}，像是还在用"
-    if unknown is not None:
-        return IN_USE, (f"{gone}，可那个数据目录还在，里头 {unknown} 问不了（拒绝访问，或者是链接、联接，指的地方不在？），"
-                        "只好当它还在用")
-    return MOVED, None
+        import javmem.schedule.moved as moved
+    except ModuleNotFoundError as error:
+        if extra_missing(error, "javmem.schedule.moved"):
+            return None
+        raise
+    return moved
 
 
 def _recorded(log_dir: Path, current: str | None, settings: Settings) -> Recorded | None:
     """installed.json 记着的那一份，和现在这个数据目录（来源 current）比是哪一种（见模块开头“数据目录换了地方”）。
-    没装过、没记来源的是 None；记着的来源、文件夹写法不对的抛 ConfigError。settings 只拿来认原来那个数据目录里各样东西放在哪。"""
+    没装过、没记来源的是 None；记着的来源、文件夹写法不对的抛 ConfigError。settings 只拿来认原来那个数据目录里各样东西放在哪。
+    记着的是别处装的，认它要额外那一份（moved_half）；没装也是 None：当别处装的，一条不碰。"""
     from javmem.schedule.status import checked_folder, checked_source
 
     installed = read_json(log_dir / INSTALLED_FILE)
@@ -221,10 +134,12 @@ def _recorded(log_dir: Path, current: str | None, settings: Settings) -> Recorde
     why = None
     if current is None or source == current or (old_log is not None and _same_dir(old_log, log_dir)):
         where = HERE
+    elif (moved := moved_half()) is None:
+        return None  # 认不出是搬过来的还是拷来的（那一半没装）：当别处装的，不抢
     elif old_log is None:
         where = COPIED  # 不知道原来在哪的也当它还在：不抢
     else:
-        where, why = _old_place(old_log, source, settings)
+        where, why = moved._old_place(old_log, source, settings)
     return Recorded(source, folder or DEFAULT_FOLDER, old_log, old_data, where, why)
 
 
@@ -238,60 +153,6 @@ def _mine(source: str, recorded: Recorded | None) -> frozenset[str]:
 
 def _owned(task: object, mine: frozenset[str]) -> bool:
     return bool(getattr(task, "ours", False)) and getattr(task, "source", None) in mine
-
-
-def _quoted(path: Path | None) -> str:
-    return subprocess.list2cmdline([str(path)]) if path is not None else "原来那个日志目录"
-
-
-def _there(recorded: Recorded) -> str:
-    return str(recorded.data_dir) if recorded.data_dir is not None else "另一个数据目录"
-
-
-def _remove_there(recorded: Recorded) -> str:
-    return (f"要换到这边按时跑：先拿掉那边的（javmem schedule remove --log-dir {_quoted(recorded.log_dir)} --yes），"
-            "再回这边装")
-
-
-def _copied_text(recorded: Recorded, names: Sequence[str]) -> str:
-    """拷来的那一种：那几条是原来那边的，说清楚先到那边拿掉。"""
-    return (f"{recorded.folder} 里的 {'、'.join(names)} 是 {_there(recorded)} 装的：这个数据目录是从那里拷来的"
-            f"（installed.json 记着的是那一份），那边还在，不抢它的。{_remove_there(recorded)}")
-
-
-def _unreachable_advice(recorded: Recorded) -> str:
-    return ("接上再来；确定是搬走了的，先在原来那边拿掉（javmem schedule remove --log-dir "
-            f"{_quoted(recorded.log_dir)} --yes），或者照 deploy.md 第 5 节在任务计划程序里手动删掉这几条，再回这边装")
-
-
-def _unreachable_text(recorded: Recorded, names: Sequence[str]) -> str:
-    """原来那边找不到的那一种：认不出是搬走了还是一时没接上，那几条不碰，说清楚接上再来。"""
-    return (f"{recorded.folder} 里的 {'、'.join(names)} 是 {_there(recorded)} 装的（installed.json 记着的是那一份），"
-            f"原来那份所在的地方现在找不到：{recorded.why}。认不出这个数据目录是从那里搬过来的，还是拷了一份、那边一时没接上，"
-            f"不动它的。{_unreachable_advice(recorded)}")
-
-
-def _in_use_advice(recorded: Recorded) -> str:
-    """原来那边还在用的那一种，要换到这边怎么办。到原来那边 remove 不写 --log-dir：那边 installed.json 没了（或者记着别的），
-    照 JAVMEM_DATA_DIR 认才认得出那几条；单子里换了文件夹的带上 --folder（不写就照默认的去找）。"""
-    folder = "" if recorded.folder == DEFAULT_FOLDER else f" --folder {subprocess.list2cmdline([recorded.folder])}"
-    return (f"确定原来那份不用了的：到原来那边（JAVMEM_DATA_DIR 指着 {_there(recorded)}）跑 javmem schedule remove{folder} "
-            "--yes，或者照 deploy.md 第 5 节的办法拿掉，再回这边装")
-
-
-def _in_use_text(recorded: Recorded, names: Sequence[str]) -> str:
-    """原来那边还在用的那一种（m30 复核中等 1）：当它是拷来的，那几条不碰，说清楚为什么、要换到这边怎么办。"""
-    return (f"{recorded.folder} 底下 {'、'.join(names)} 这几条是 {_there(recorded)} 装的：这个数据目录是从那里拷来的"
-            f"（installed.json 记着的是那一份）。{recorded.why}，不抢它的。{_in_use_advice(recorded)}")
-
-
-def _apart_text(recorded: Recorded, names: Sequence[str]) -> str:
-    """记着的是原来那边的（拷来的、原来那边还在用、找不到）：那几条怎么说。"""
-    if recorded.where == UNREACHABLE:
-        return _unreachable_text(recorded, names)
-    if recorded.where == IN_USE:
-        return _in_use_text(recorded, names)
-    return _copied_text(recorded, names)
 
 
 def _taken_over_text(recorded: Recorded, names: Sequence[str]) -> str:
@@ -463,8 +324,12 @@ def _install(args: argparse.Namespace, settings: Settings, out: Out, scheduler: 
     commands = {task.name: run_args(task, plan, log_dir) for task in plan.tasks}
     out(f"按时跑的单子：{plan.source}（sha256 {plan.digest[:12]}…），库 {plan.library}，启动脚本 {plan.launcher}")
     if platform != "windows":
-        from javmem.schedule.cron import crontab_lines
-
+        try:
+            from javmem.schedule.cron import crontab_lines
+        except ModuleNotFoundError as error:
+            if extra_missing(error, "javmem.schedule.cron"):
+                raise ConfigError(CRON_NOT_INSTALLED) from None
+            raise
         lines = crontab_lines(plan, commands, log_dir)
         check_secrets(lines)
         out("要贴进 crontab -e 的几行（开机、到点由 cron 叫启动脚本；密钥由启动脚本读，不写进 crontab）：")
@@ -505,7 +370,8 @@ def _install(args: argparse.Namespace, settings: Settings, out: Out, scheduler: 
     out(f"装到：任务计划程序 {plan.folder}；谁跑：{user}（只在登录时运行、普通权限、不存密码）"
         + ("；不开窗口（pythonw）" if pythonw is not None else "；没找到 pythonw.exe：PowerShell 藏窗口，每回开头会闪一下"))
     for task, execute, arguments, _ in built:
-        out(f"- {task.name}（{task.describe}）：{'、'.join(task.when())}；时限 {task.timeout_minutes:g} 分钟"
+        out(f"- {task.name}（{task.describe}）：{'、'.join(task.when())}；"
+            + (f"时限 {task.timeout_minutes:g} 分钟" if task.timeout_minutes else "不限时")
             + (f"（忙的话开始以后 {task.busy_retry_minutes:g} 分钟里隔一会儿再试，一共最多 {task.total_minutes:g} 分钟）"
                if task.busy_retry_minutes else ""))
         out(f"    javmem {' '.join(task.command)}")
@@ -513,6 +379,8 @@ def _install(args: argparse.Namespace, settings: Settings, out: Out, scheduler: 
         out(f"    整行：{execute} {arguments}")
     existing = scheduler.list(plan.folder) or []  # type: ignore[attr-defined]
     if apart:  # 原来那边还装着的、还在用的、找不到的，不抢：先到那边拿掉（找不到的接上再来）
+        from javmem.schedule.moved import _apart_text  # 认得出这几种，那一半就是接上了的（_recorded）
+
         assert recorded is not None
         there = existing if recorded.folder == plan.folder else scheduler.list(recorded.folder) or []  # type: ignore[attr-defined]
         theirs = sorted(task.name for task in there if task.source == recorded.source)
@@ -642,6 +510,8 @@ def _remove(args: argparse.Namespace, settings: Settings, out: Out, scheduler: o
     if theirs and recorded is not None:
         # 记着的是原来那边的（那边还装着、还在用，或者找不到），那几条还在：拒绝动手，报 2、一条都不动（连这个数据目录自己
         # 装的也不拿），也不清 installed.json（拒绝动手的命令一律报 2，status 报 1：m30 主代理定的）
+        from javmem.schedule.moved import _apart_text
+
         out(_apart_text(recorded, theirs) + "。一条都没动")
         return EXIT_CONFIG
     if missing:
@@ -716,21 +586,11 @@ def _status(args: argparse.Namespace, settings: Settings, out: Out, scheduler: o
                    source=source)
     listed = read_json(log_dir / INSTALLED_FILE).get("tasks")
     if recorded is not None and recorded.where in (MOVED, *APART) and listed:  # 记着的是原来那个数据目录装的
+        from javmem.schedule.moved import _status_problem
+
         problems = found["problems"]
         assert isinstance(problems, list)
-        if recorded.where == MOVED:  # 先说清楚：确定原来那份不用了再换（m30 复核中等 1）
-            problems.append(f"installed.json 记着的是原来在 {recorded.data_dir} 时装的（那边已经没有 installed.json 记着它，"
-                            "账本、归档、收件目录、结果库也都不在了：多半是这个数据目录搬过来、恢复过来了，那几条还照原来的"
-                            "日志目录写）。确定原来那份不用了，再 javmem schedule install --file 单子 --yes 照这边的换掉")
-        elif recorded.where == IN_USE:
-            problems.append(f"installed.json 记着的是 {_there(recorded)} 装的：这个数据目录是从那里拷来的。{recorded.why}，"
-                            "这边没装，不抢它的。" + _in_use_advice(recorded))
-        elif recorded.where == UNREACHABLE:
-            problems.append(f"installed.json 记着的是 {_there(recorded)} 装的，原来那份所在的地方现在找不到：{recorded.why}。"
-                            "认不出这个数据目录是搬过来的还是拷来的，这边没装。" + _unreachable_advice(recorded))
-        else:
-            problems.append(f"installed.json 记着的是 {_there(recorded)} 装的：这个数据目录是从那里拷来的，那边还在，这边没装。"
-                            + _remove_there(recorded))
+        problems.append(_status_problem(recorded))
     if args.json:
         out(json.dumps(found, ensure_ascii=False, indent=1))
     else:
@@ -752,6 +612,8 @@ def _start(args: argparse.Namespace, settings: Settings, out: Out, scheduler: ob
     here = recorded is not None and recorded.where == HERE
     if task is not None and recorded is not None and task.source == recorded.source:  # 要跑的是记着的那一份装的
         if recorded.where in (UNREACHABLE, IN_USE):  # 原来那边找不到、还在用：不替它跑
+            from javmem.schedule.moved import _apart_text
+
             out(_apart_text(recorded, [task.name]))
             return EXIT_CONFIG
         if recorded.where == MOVED:
@@ -764,7 +626,3 @@ def _start(args: argparse.Namespace, settings: Settings, out: Out, scheduler: ob
     scheduler.run_now(folder, task.name)  # type: ignore[attr-defined]
     out(f"请任务计划程序马上跑了 {folder}{args.name}：过一会儿看 javmem schedule status")
     return EXIT_OK
-
-
-def plan_commands(plan: Plan, log_dir: Path) -> dict[str, Sequence[str]]:
-    return {task.name: run_args(task, plan, log_dir) for task in plan.tasks}

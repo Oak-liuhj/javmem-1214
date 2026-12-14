@@ -1,7 +1,8 @@
 """m29 只读审阅以后修（D248 按时跑）：schedule 这一半的五条。一律用假的任务计划程序、假的子进程、假的钟；路径、账户、
 单子、来源的指纹都是编的。
 
-- 中等 2：数据目录换了地方（恢复、搬过去、拷一份）以后，install、remove 说的话和做的事：照提示做，最后只有一套；
+- 中等 2：数据目录换了地方（恢复、搬过去、拷一份）以后，install、remove 说的话和做的事：照提示做，最后只有一套（认搬过来、
+  拷来的在额外那一份，那几条搬进了 tests/extra/test_m29_schedule_moved.py；同一个目录换个写法装的留在这里）；
 - 中等 3：跑的命令退出 3（忙）以后隔一会儿再跑一回，一轮、备份撞上的两边都顾到；
 - 中等 4：status 把让开了的那一回照实报（跑了、让开了、等了多久、试了几回）；
 - 低 1：清旧日志只删自己写的两种名字，这一条的目录是链接、联接的一个都不删；
@@ -13,11 +14,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import shutil
-import subprocess
 import time
 import xml.etree.ElementTree as ET
-from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -432,86 +430,6 @@ def test_m3_still_retrying_is_not_called_stuck(tmp_path: Path, fixed: Path) -> N
 # ---------- 中等 2：数据目录换了地方 ----------
 
 
-def test_m2_copied_data_dir_leaves_the_original_tasks_and_says_remove_there_first(world: World, tmp_path: Path,
-                                                                               files: dict[str, Path],
-                                                                               fixed: Path) -> None:
-    """复现 9：拷了一份（原来那个还在）。照提示先到原来那里拿掉，再在这里装：最后只有一套。"""
-    fake = FakeScheduler(other_task(), _foreign("versions"))
-    plan = write_plan(tmp_path, plan_text(files, tasks=TWO))
-    assert install(world.settings, plan, fake, "--yes")[0] == 0
-    old_data = world.settings.data_dir
-    old_log = old_data / "logs" / "schedule"
-    old_source = source_for(old_data)
-    new_data = tmp_path / "restored" / "data"
-    shutil.copytree(old_data, new_data)
-    copied = new_data / "logs" / "schedule" / "installed.json"
-    record = json.loads(copied.read_text(encoding="utf-8"))
-    record.pop("data_dir", None)  # 以前装的记录没有这一项：照日志目录推
-    copied.write_bytes(json.dumps(record, ensure_ascii=False).encode("utf-8"))
-    new = replace(world.settings, data_dir=new_data)
-    command = f"javmem schedule remove --log-dir {subprocess.list2cmdline([str(old_log)])} --yes"
-
-    code, said = install(new, plan, fake, "--yes")
-    assert code == 2
-    assert _sources(fake) == {"javmem-embed": "", "versions": ANOTHER, "round": old_source, "patrol": old_source}
-    text = "\n".join(said)
-    assert str(old_data) in text and command in text, text
-    assert "单子里写 folder" not in text
-
-    code, said = _remove(new, fake)
-    assert code == 2 and fake.deleted == []  # 拒绝动手的报 2（m30 主代理定的；原来是 1）
-    assert any(command in line for line in said), said
-    assert not any("清掉了" in line for line in said)
-    left = json.loads(copied.read_text(encoding="utf-8"))
-    assert [one["name"] for one in left["tasks"]] == ["round", "patrol"]
-
-    code, said = _remove(new, fake, log_dir=old_log)  # 照提示：先拿掉原来那里的
-    assert code == 0 and sorted(fake.deleted) == ["patrol", "round"]
-    code, said = install(new, plan, fake, "--yes")  # 再在这里装
-    assert code == 0, said
-    mine = source_for(new_data)
-    assert _sources(fake) == {"javmem-embed": "", "versions": ANOTHER, "round": mine, "patrol": mine}
-
-
-def _moved(world: World, tmp_path: Path) -> tuple[Settings, Path, Path]:
-    """搬过去：原来那个目录没了；原来那几条照旧按时跑，把原来的日志目录又建了出来（没有 installed.json）。"""
-    old_data = world.settings.data_dir
-    assert old_data is not None
-    new_data = tmp_path / "moved" / "data"
-    new_data.parent.mkdir()
-    shutil.move(str(old_data), str(new_data))
-    old_log = old_data / "logs" / "schedule"
-    (old_log / "round").mkdir(parents=True)
-    (old_log / "round" / "2031-03-04.log").write_text("x", encoding="utf-8")
-    (old_log / "status.json").write_text("{}", encoding="utf-8")
-    return replace(world.settings, data_dir=new_data), old_data, new_data
-
-
-def test_m2_moved_data_dir_takes_over_its_own_tasks(world: World, tmp_path: Path, files: dict[str, Path],
-                                                    fixed: Path) -> None:
-    fake = FakeScheduler(other_task(), _foreign("versions"))
-    assert install(world.settings, write_plan(tmp_path, plan_text(files, tasks=THREE)), fake, "--yes")[0] == 0
-    new, old_data, new_data = _moved(world, tmp_path)
-    code, said = install(new, write_plan(tmp_path, plan_text(files, tasks=TWO)), fake, "--yes")
-    assert code == 0, said
-    mine = source_for(new_data)
-    assert _sources(fake) == {"javmem-embed": "", "versions": ANOTHER, "round": mine, "patrol": mine}
-    assert fake.deleted == ["remind"]  # 原来那一份装的、单子里没有了的
-    assert any(str(old_data) in line for line in said)
-
-
-def test_m2_moved_data_dir_remove_takes_off_its_old_tasks(world: World, tmp_path: Path, files: dict[str, Path],
-                                                          fixed: Path) -> None:
-    fake = FakeScheduler(other_task(), _foreign("versions"))
-    assert install(world.settings, write_plan(tmp_path, plan_text(files, tasks=TWO)), fake, "--yes")[0] == 0
-    new, _, new_data = _moved(world, tmp_path)
-    code, said = _remove(new, fake)
-    assert code == 0, said
-    assert sorted(fake.deleted) == ["patrol", "round"] and set(fake.tasks) == {"javmem-embed", "versions"}
-    record = json.loads((new_data / "logs" / "schedule" / "installed.json").read_text(encoding="utf-8"))
-    assert record["tasks"] == []
-
-
 def test_m2_same_name_from_an_unknown_javmem_says_where_its_logs_are(world: World, tmp_path: Path,
                                                                     files: dict[str, Path], fixed: Path) -> None:
     arguments = ('-X utf8 -m javmem.schedule.quiet --log x -- powershell.exe -File Q:\\run.ps1 schedule run --name round '
@@ -552,31 +470,20 @@ def test_m2_same_place_status_and_start_still_see_the_tasks(world: World, tmp_pa
     assert fake.started == ["round"]
 
 
-def test_m2_moved_data_dir_start_says_install_first(world: World, tmp_path: Path, files: dict[str, Path],
-                                                    fixed: Path) -> None:
-    fake = FakeScheduler()
-    assert install(world.settings, write_plan(tmp_path, plan_text(files, tasks=TWO)), fake, "--yes")[0] == 0
-    new, old_data, _ = _moved(world, tmp_path)
-    said: list[str] = []
-    args = argparse.Namespace(schedule_command="start", name="patrol", folder=None, log_dir=None)
-    assert schedule_cli.run(args, new, out=said.append, scheduler=fake, platform="windows") == 2
-    assert fake.started == [] and any(str(old_data) in line and "install" in line for line in said)
+def test_a_query_service_running_for_days_is_not_called_past_its_limit(tmp_path: Path, fixed: Path) -> None:
+    """常驻查询程序（F2，H3.23 第四段）不限时（timeout_minutes 0）：开了几天还在跑，不报“过了时限还记着在跑”。"""
+    log_dir = tmp_path / "sched"
+    _record(log_dir, installed_at="2031-03-01T08:00:00+08:00", user=USER, source=MINE, tasks=[{
+        "name": "query-service", "when": ["登录时（等 2 分钟）"], "triggers": [{"kind": "logon", "at": None, "day": None, "delay_minutes": 2}],
+        "command": ["query-service"], "timeout_minutes": 0, "busy_retry_minutes": 0, "execute": "pythonw.exe", "arguments": "a"}])
+    run = {"started_at": "2031-03-01T09:02:00+08:00", "finished_at": None, "running": True, "tries": 1, "busy_tries": 0,
+           "waited_seconds": 0.0}
+    (log_dir / "status.json").write_bytes(json.dumps({"format": runlog.STATUS_FORMAT, "tasks": {"query-service": run}}).encode("utf-8"))
 
+    class Fake:
+        def list(self, folder: str) -> list[OsTask]:
+            return [OsTask("query-service", True, "running", MINE, "", "pythonw.exe", "a",
+                           datetime(2031, 3, 1, 9, 2, tzinfo=SHANGHAI), RUNNING, None)]
 
-def test_m2_status_says_the_record_came_from_elsewhere(world: World, tmp_path: Path, files: dict[str, Path],
-                                                       fixed: Path) -> None:
-    fake = FakeScheduler()
-    assert install(world.settings, write_plan(tmp_path, plan_text(files, tasks=TWO)), fake, "--yes")[0] == 0
-    old_data = world.settings.data_dir
-    copied = replace(world.settings, data_dir=tmp_path / "copy" / "data")
-    shutil.copytree(old_data, copied.data_dir)
-    args = argparse.Namespace(schedule_command="status", json=True, folder=None, log_dir=None)
-    said: list[str] = []
-    assert schedule_cli.run(args, copied, out=said.append, scheduler=fake, platform="windows") == 1
-    problems = json.loads(said[0])["problems"]
-    assert any(str(old_data) in line and "remove --log-dir" in line for line in problems), problems
-    new, _, _ = _moved(world, tmp_path)
-    said = []
-    assert schedule_cli.run(args, new, out=said.append, scheduler=fake, platform="windows") == 1
-    problems = json.loads(said[0])["problems"]
-    assert any(str(old_data) in line and "install" in line for line in problems), problems
+    found = gather(log_dir, scheduler=Fake(), folder=None, now=datetime(2031, 3, 5, 9, 0, tzinfo=SHANGHAI))  # type: ignore[arg-type]
+    assert found["problems"] == []

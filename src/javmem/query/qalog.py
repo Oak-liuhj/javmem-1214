@@ -37,7 +37,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from javmem.config import QUERY_LOG_SUFFIX, ConfigError, Settings, query_log_relative
+from javmem.config import QUERY_LOG_SUFFIX, ConfigError, Settings, inside_repo, query_log_relative
 
 FORMAT = "javmem-query-log/1"
 ROW_PREFIX = b'{"format": "javmem-query-log/'  # 每一行都这样开头（format 排第一）：开头不是这样的文件不往里写
@@ -458,8 +458,6 @@ def _foreign(path: Path, relative: str) -> None:
 def _check_place(data_dir: Path, relative: str) -> None:
     """这一本真正落在数据目录的 logs/ 底下、不在仓库里：logs（或者里面哪一层、这个文件自己）是链接、联接、指到别处的，
     不写（抛 NotAQueryLog）。配置时只核写法，配置以后才换成联接的要靠这里拦。"""
-    from javmem.scoring.run import inside_repo
-
     real = (data_dir / relative).resolve()
     if not real.is_relative_to(data_dir.resolve() / "logs") or inside_repo(real):
         raise NotAQueryLog(f"{relative} 真正落在数据目录的 logs/ 外面（logs 是链接、联接？）")

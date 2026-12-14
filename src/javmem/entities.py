@@ -502,35 +502,6 @@ def quotes_of(conn: sqlite3.Connection, entity_id: str, limit: int = 2, *, senda
     return found
 
 
-def sendable_of(conn: sqlite3.Connection, info: EntityInfo):  # -> samecheck.Sendable | None
-    """这个实体能送去问模型的：名字和叫法要在不是 private 的包里有出处（标准名没有的用有出处的叫法代替），原话不送
-    private 的。一个能送的名字都没有的返回 None。"""
-    from javmem.samecheck import QUOTES_PER_ENTITY, Sendable
-
-    names = [
-        row[0]
-        for row in conn.execute(
-            "SELECT DISTINCT a.alias FROM aliases AS a JOIN evidence AS v ON v.alias_id = a.alias_id"
-            " JOIN packets AS p ON p.packet_id = v.packet_id AND p.revision = v.revision"
-            " WHERE a.entity_id = ? AND p.privacy = 'normal' AND p.withdrawn_at IS NULL ORDER BY v.evidence_id",
-            (info.entity_id,),
-        )
-    ]
-    if not names:
-        return None
-    name = next((alias for alias in names if name_key(alias) == name_key(info.name)), names[0])
-    quotes = quotes_of(conn, info.entity_id, QUOTES_PER_ENTITY, sendable=True)
-    return Sendable(
-        name,
-        info.type,
-        tuple(alias for alias in dict.fromkeys(names) if alias != name),
-        info.facts,
-        info.first,
-        info.last,
-        tuple((quote.sentence_id, quote.packet_id, quote.day, quote.speaker, quote.text) for quote in quotes),
-    )
-
-
 def new_entity_id(proposal: Proposal) -> str:
     """合并以后的编号：按类型和标准名算（和 L5 照别名表对出来的一样）。"""
     return entity_id_of(proposal.type, name_key(proposal.name))

@@ -9,7 +9,14 @@
   限流退避、预算、记账，和 L3、L4 复核同一套规矩）。
 - `rules`：结论 → L5 的动作（纯函数，J4.4 写账时照它执行）：不动、暂停、结束、替代、进待确认。
 - `score`：拿复核过的答案对结论，出判对几题。
+- `verdicts`、`settings`：正式库也用的那一半（版本和指纹、shown_text、normal_date、soft.db 的开锁读清；SoftSettings）。
+  `claude`、`judge`、`cli`、`score` 在额外那一份里（D314 ③，正式库没调过 Claude 判软变化），`judge`、`claude` 照旧转手主包
+  那两份的名字。
 
 六种结论（06 p4 的 A 到 F）：A 仍然有效、B 暂停、C 结束或取消、D 改成新的、E 只是犹豫或条件，不改、F 判断不了。
 判不了的、没把握的、引文对不上的进待确认（软变化判不了）；碰不碰钱不单独分流（主人 11-16 定的），只记下来当参考。
 """
+
+from javmem import extend
+
+extend(__path__, __name__)  # 额外那一份里的 javmem/soft（claude、judge、cli、score）接在后面；没接上就什么都不做

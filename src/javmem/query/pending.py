@@ -39,7 +39,8 @@ ASK = {
     "correction_other": "只说了新的那一条：旧的那一条还算不算？",
 }
 # 和冻结的冲突里，原值那条没冻结、是主人原话说的那种（D204：外部内容后来说的不替代主人原话）：种类照旧，换这一句问
-OWNER_WORDS_ASK = "你说过的和后来外部内容（邮件、转发、附件）说的对不上：要不要照外部说的改？"
+# 主人点过照外部改的那一条也是这一句（D322）；哪封邮件、哪句话在 side 是 new 那一条的 evidence 里
+OWNER_WORDS_ASK = "你说过的、点过的和外部内容（邮件、转发、附件）说的对不上：要不要照外部说的改？问的时候说清是哪天、谁的哪封邮件、哪句话。"
 _ABOUT = ("manual_review", "correction", "correction_unmatched", "correction_other")
 
 
@@ -162,7 +163,7 @@ def pending_for(view: LedgerView, entity_id: str) -> list[dict[str, Any]]:
                           **{key: value for key, value in item.items() if key not in ("id", "kind")}})
         entry["items"] = items
         original = rows[0][0]
-        if kind == "frozen_conflict" and "relation_id" not in original.keys() and not original["frozen"]:  # type: ignore[union-attr]
+        if kind == "frozen_conflict" and not original["frozen"]:  # type: ignore[index]
             entry["ask"] = OWNER_WORDS_ASK
         if sentence is not None:
             entry["sentence"] = sentence_item(view.conn, sentence)

@@ -79,6 +79,39 @@ def test_tools_call_puts_the_answer_in_structured_content_and_text(qworld: World
     assert result["content"] == [{"type": "text", "text": json.dumps(expected, ensure_ascii=False)}]
 
 
+# 现行版客户端怎么验结果：照 qodercli 1.1.97 带的 MCP 库（12-09 从它的程序里查到的格式表）。
+# tools/list 要 ttlMs（不小于 0 的整数）和 cacheScope（public 或 private）；server/discover 也有这两项
+# （那个库缺了给默认值，这里照必填测）；tools/call 要 content，structuredContent、isError 可有可无；都是 resultType: complete。
+MODERN_REQUIRED = {
+    "server/discover": {"resultType", "ttlMs", "cacheScope", "supportedVersions", "capabilities"},
+    "tools/list": {"resultType", "ttlMs", "cacheScope", "tools"},
+    "tools/call": {"resultType", "content"},
+    "ping": {"resultType"},
+}
+
+
+def check_modern_result(method: str, result: dict) -> None:
+    missing = MODERN_REQUIRED[method] - set(result)
+    assert not missing, f"{method} 缺 {sorted(missing)}"
+    assert result["resultType"] == "complete"
+    if "ttlMs" in MODERN_REQUIRED[method]:
+        assert isinstance(result["ttlMs"], int) and not isinstance(result["ttlMs"], bool) and result["ttlMs"] >= 0
+        assert result["cacheScope"] in ("public", "private")
+
+
+@pytest.mark.parametrize(("method", "params"), [("server/discover", None), ("tools/list", None), ("ping", None),
+                                                ("tools/call", {"name": "raw_search", "arguments": {"query": "报价单"}})])
+def test_every_modern_result_has_what_a_2026_07_28_client_requires(qworld: World, method: str, params: dict | None) -> None:
+    check_modern_result(method, ask(server(qworld), method, params)["result"])
+
+
+def test_lists_may_be_cached_for_an_hour_by_this_caller_only(qworld: World) -> None:
+    """D294：缺了这两项，qodercli 1.1.97 整份 tools/list 不认，Property 列出来 0 个工具。结果跟身份走，所以 private。"""
+    for method in ("tools/list", "server/discover"):
+        result = ask(server(qworld), method)["result"]
+        assert (result["ttlMs"], result["cacheScope"]) == (3_600_000, "private")
+
+
 def test_a_tool_error_is_an_error_result_not_a_protocol_error(qworld: World) -> None:
     result = ask(server(qworld, caller=None), "tools/call", {"name": "entity_card", "arguments": {"entity": "老周"}})["result"]
     assert result["isError"] is True and result["structuredContent"]["error"]["code"] == "unknown_identity"
@@ -111,6 +144,7 @@ def test_legacy_handshake(qworld: World, asked: str | None, answered: str) -> No
     assert target.handle_line(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"})) is None
     listed = ask(target, "tools/list", modern=False, message_id="a")
     assert listed["id"] == "a" and "resultType" not in listed["result"]
+    assert set(listed["result"]) == {"tools"}  # 握手版照旧：不带现行版的缓存提示
     assert [tool["name"] for tool in listed["result"]["tools"]] == NAMES
     called = ask(target, "tools/call", {"name": "raw_search", "arguments": {"query": "报价单"}}, modern=False)["result"]
     assert called["isError"] is False and called["structuredContent"]["result"] == "hit"
@@ -205,6 +239,8 @@ def test_serve_over_stdio_from_start_to_end(qworld: World) -> None:
     assert [reply["id"] for reply in replies] == [1, 2, 3, 4]
     assert replies[0]["result"]["supportedVersions"] == list(SUPPORTED)
     assert [tool["name"] for tool in replies[1]["result"]["tools"]] == NAMES
+    for method, reply in zip(["server/discover", "tools/list", "tools/call", "tools/call"], replies, strict=True):
+        check_modern_result(method, reply["result"])
     raw = replies[2]["result"]["structuredContent"]
     assert (raw["result"], len(raw["items"]), raw["library"]) == ("hit", 2, "prod")
     found = replies[3]["result"]["structuredContent"]

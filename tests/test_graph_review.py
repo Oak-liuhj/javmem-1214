@@ -7,7 +7,7 @@ from datetime import timezone
 
 import pytest
 from helpers import World, build_packet
-from test_graph import PACKET_IDS, PACKETS, TZ, assert_matches_ledger, connect_graph, expected, ledger, rich_extract, run_sync
+from test_graph import PACKET_IDS, PACKETS, TZ, StopsHalfWay, assert_matches_ledger, connect_graph, expected, ledger, rich_extract, run_sync
 from test_write import day_packet, deliver, write
 
 from javmem.cli import main
@@ -73,6 +73,23 @@ def test_a_rebuild_cut_right_after_the_wipe_comes_back(world: World) -> None:
         run_sync(world, graph, mode="rebuild")
     run_sync(world, graph)
     assert graph.nodes[neo.FACT]
+    assert_matches_ledger(world, graph)
+
+
+def test_a_clearing_cut_half_way_is_taken_up_again(world: World) -> None:
+    """清空图清到一半停了（12-12 演练时，一批删太多，过了 Neo4j 的事务内存）：账本不当成清好了。停着的时候账本又变了，下一次同步从头接着清，
+    以前的东西一条不留。"""
+    graph = connect_graph(world, StopsHalfWay())
+    for packet in PACKETS:
+        deliver(world, packet)
+    write(world, rich_extract).close()
+    run_sync(world, graph)
+    graph.stop = True
+    with pytest.raises(neo.GraphUnavailable):
+        run_sync(world, graph, mode="rebuild")
+    assert graph.nodes[neo.FACT]
+    withdraw(world.settings, "prod", packets=[PACKET_IDS[1]])
+    run_sync(world, graph)
     assert_matches_ledger(world, graph)
 
 

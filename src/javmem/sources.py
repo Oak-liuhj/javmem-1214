@@ -1,6 +1,10 @@
 """来源登记表（packet-spec 第 11 节）。写在配置里，代码不写死任何 Bot 的名字。
 
 登记表写错了整个收件都停下，不搬任何文件。不然一个错字就会把所有包都当成来路不明的扔进 failed。
+
+点名共享（H3.4，D256 第 4 节 C）用的来源写 `share: true`：包由 javmem 自己写（`javmem share`），收进来只进原文层、
+不送模型抽（和 private 的一样记成 skipped），说法由 `javmem share` 照主人点头的那一份直接写账。登记表里最多一条；
+对话来源、区只能是 `general`（第一版只往通用区共享）、不带敏感标记（共享出去的不带标记）。
 """
 
 from __future__ import annotations
@@ -18,6 +22,7 @@ from javmem.yamlio import load_yaml
 DEFAULT_DOMAINS = ("business", "finance", "investment", "research", "dev", "personal")
 RESERVED_TAG = "private"
 SOURCE_ID = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*", re.ASCII)
+SHARE_ZONE = "general"  # 点名共享第一版只往通用区共享（H3.4）
 
 
 @dataclass(frozen=True)
@@ -30,12 +35,17 @@ class Source:
     note: str | None
     default_domain: tuple[str, ...]
     may_carry: frozenset[str]
+    share: bool = False  # 点名共享用的来源：只进原文层，不送模型抽（H3.4）
 
 
 @dataclass(frozen=True)
 class Registry:
     sources: Mapping[str, Source]
     domains: frozenset[str]
+
+    def share_source(self) -> Source | None:
+        """点名共享用的那一条来源（share: true），没有是 None。登记表读的时候核过最多一条。"""
+        return next((source for source in self.sources.values() if source.share), None)
 
 
 def _string_list(value: object, where: str) -> tuple[str, ...]:
@@ -79,6 +89,18 @@ def _parse_source(source_id: object, fields: object, domains: frozenset[str]) ->
     if RESERVED_TAG in may_carry:
         raise ConfigError(f"{where} 的 may_carry 不能写保留字 {RESERVED_TAG}")
 
+    share = fields.get("share", False)
+    if not isinstance(share, bool):
+        raise ConfigError(f"{where} 的 share 要写 true 或 false")
+    if share:
+        # 点名共享用的来源（H3.4）：包是 javmem 自己写的一句话，只进原文层。写成别的样子，共享出去的就不是主人点头的那样
+        if channel != "chat":
+            raise ConfigError(f"{where} 是点名共享用的来源，channel 要写 chat")
+        if default_domain != (SHARE_ZONE,):
+            raise ConfigError(f"{where} 是点名共享用的来源，default_domain 只能写 [{SHARE_ZONE}]（第一版只往通用区共享）")
+        if may_carry:
+            raise ConfigError(f"{where} 是点名共享用的来源，may_carry 要是空的（共享出去的不带敏感标记）")
+
     return Source(
         id=source_id,
         env=env,
@@ -88,6 +110,7 @@ def _parse_source(source_id: object, fields: object, domains: frozenset[str]) ->
         note=_optional_text(fields.get("note"), f"{where} 的 note"),
         default_domain=default_domain,
         may_carry=may_carry,
+        share=share,
     )
 
 
@@ -110,4 +133,7 @@ def load_registry(path: Path | None) -> Registry:
     if not isinstance(entries, Mapping) or not entries:
         raise ConfigError("来源登记表里一个来源都没有")
     sources = {source_id: _parse_source(source_id, fields, domains) for source_id, fields in entries.items()}
+    shared = sorted(source_id for source_id, source in sources.items() if source.share)
+    if len(shared) > 1:
+        raise ConfigError(f"点名共享用的来源（share: true）只能有一条，现在有 {len(shared)} 条：{'、'.join(shared)}")
     return Registry(sources=sources, domains=domains)

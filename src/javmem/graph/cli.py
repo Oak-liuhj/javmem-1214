@@ -32,6 +32,7 @@ from javmem.graph.config import ENV_SYNC, GraphSettings, GraphTarget
 from javmem.graph.hook import default_gate, embedding_recorder
 from javmem.graph.project import PROJECTION_VERSION
 from javmem.graph.sync import (
+    UNCLEAN,
     GraphBusy,
     GraphNotSetUp,
     RelationVectors,
@@ -47,7 +48,7 @@ from javmem.graph.sync import (
 )
 from javmem.ledger import LedgerError, open_ledger
 from javmem.pipeline.vectors import VectorCache
-from javmem.scoring.run import inside_repo
+from javmem.config import inside_repo
 
 EXIT_OK = 0
 EXIT_ATTENTION = 1
@@ -271,7 +272,8 @@ def _status(settings: Settings, library: str, out: Callable[[str], None]) -> int
     if not state.enabled:
         out("这本账还没接上图（javmem graph init）")
         return EXIT_ATTENTION
-    out(f"接上的图：标记 {str(state.marker_id)[:8]}…，图的样子 {state.projection or '还没整张同步过'}，检查 {state.gate or '-'}")
+    shape = "没清干净（里面可能还有以前的东西，下一次同步先清空）" if state.projection == UNCLEAN else state.projection or "还没整张同步过"
+    out(f"接上的图：标记 {str(state.marker_id)[:8]}…，图的样子 {shape}，检查 {state.gate or '-'}")
     out(f"上次同步：{state.synced_at or '还没有'}；上次整张同步：{state.rebuilt_at or '还没有（下一次同步是整张的）'}")
     names = (("fact", "事"), ("relation", "关系"), ("alias", "别名"), ("entity", "实体"), ("scope", "范围"))
     out("图里（上次写进去的）：" + "、".join(f"{label} {items.get(kind, 0)}" for kind, label in names))

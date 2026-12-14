@@ -86,6 +86,7 @@ from javmem.config import (
     Library,
     PatrolLimits,
     Settings,
+    inside_repo,
 )
 from javmem.intake import IntakeBusy, intake_lock
 from javmem.ledger import LedgerError, connect_readonly, latest_version, open_ledger
@@ -132,8 +133,15 @@ RETRY_SECONDS = 2.0
 # 巡检第 7 样）：备份拿着收件锁跑巡检，对账那几样一定是“没看”的（intake_busy，备份另外补上了），恢复出来的那一份照常看；
 # endpoint_unofficial（巡检报模型、版本变了）：看的是跑巡检的那个进程的环境变量，不在数据目录里，恢复核对可能在另一个环境里跑；
 # source_pending（发现新 Bot）：小帮手写单子（logs/sources-pending.json）不拿收件锁，备份拷完 logs/、跑巡检以前它正好记了、
-# 划了一条的话，清单里的巡检和拷走的单子对不上（它只是提醒，小帮手每一回都会再记）
-PATROL_NOT_COMPARED = frozenset({"disk_low", "checks_skipped", "endpoint_unofficial", "source_pending"})
+# 划了一条的话，清单里的巡检和拷走的单子对不上（它只是提醒，小帮手每一回都会再记）；
+# see_all_used、query_refused（H3.5 丁）：问答日志、被拒日志查询时不拿收件锁就往后加，备份拷完 logs/ 到记巡检之间正好来一问
+# 就对不上；watched_file_changed：盯着的文件在数据目录外，恢复核对时可能已经装了新版，或者在别的机器上跑；
+# watch_files_unreadable：看的是跑巡检的那个进程的环境变量（JAVMEM_WATCH_FILES），跟 endpoint_unofficial 一样
+# release_drop（H3.1）：照问答日志、一轮的状态（logs/cycle-status.json）算，两样都不拿收件锁就往后写，和 see_all_used 一样会
+# 对不上；release_watch 照 logs/release.json 和钟算（恢复核对钟拨到备份那一刻），照比
+PATROL_NOT_COMPARED = frozenset({"disk_low", "checks_skipped", "endpoint_unofficial", "source_pending",
+                                 "see_all_used", "query_refused", "watched_file_changed", "watch_files_unreadable",
+                                 "release_drop"})
 EXIT_OK, EXIT_ATTENTION, EXIT_CONFIG, EXIT_BUSY, EXIT_RUNTIME = 0, 1, 2, 3, 5
 _CHUNK = 1 << 20
 
@@ -432,8 +440,6 @@ def _inside(path: Path, folder: Path) -> bool:
 
 
 def _repo_check(path: Path, what: str) -> None:
-    from javmem.scoring.run import inside_repo
-
     if inside_repo(path):
         raise ConfigError(f"{what}在仓库里：备份里有原文，要放仓库外")
 

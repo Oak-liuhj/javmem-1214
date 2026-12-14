@@ -162,13 +162,25 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _opener_for(base_url: str) -> urllib.request.OpenerDirector:
+    """不走代理、不跟重定向的打开器。本机的 http 服务不建 https 那一套：建它要载系统的证书，每回约 0.08 秒，查询每问一句都要
+    建一回（H3.23 第四段量的）。https 的照旧（build_opener 带的那一套）。"""
+    if base_url.lower().startswith("https://"):
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    opener = urllib.request.OpenerDirector()
+    for handler in (urllib.request.ProxyHandler({}), urllib.request.UnknownHandler(), urllib.request.HTTPHandler(),
+                    urllib.request.HTTPDefaultErrorHandler(), _NoRedirect(), urllib.request.HTTPErrorProcessor()):
+        opener.add_handler(handler)
+    return opener
+
+
 class OpenAIEmbeddings(Embedder):
     """真实的服务。不走代理：本机的服务，环境变量里的代理设置管不着它。也不跟重定向。"""
 
     def __init__(self, settings: EmbeddingSettings) -> None:
         self.settings = settings
         self.name = settings.model
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        self._opener = _opener_for(settings.base_url)
 
     def embed(self, texts: Sequence[str]) -> EmbeddingReply:
         if not 1 <= len(texts) <= MAX_BATCH:

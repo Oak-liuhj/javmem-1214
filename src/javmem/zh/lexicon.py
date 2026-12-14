@@ -46,6 +46,8 @@ import hashlib
 import os
 import json
 import re
+import threading
+from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -487,6 +489,46 @@ def load_lexicon(path: Path | None) -> Lexicon:
     if data["format"] != FORMAT_V2:
         raise ConfigError(f"别名表的 format 只认 {FORMAT_V2}")
     return _v2(data, records)
+
+
+# ---------- 查询留着读好的别名表（H3.23 第四段） ----------
+
+KEEP_LEXICONS = 4  # 一个程序里留几份（一般只有一份别名表）
+_KEPT: OrderedDict[tuple[str, str, str], Lexicon] = OrderedDict()
+_KEPT_LOCK = threading.Lock()
+
+
+def lexicon_fingerprint(path: Path) -> tuple[str, str, str] | None:
+    """别名表和旁边的合并记录现在的内容指纹（路径、两个 sha256；没有合并记录的算空的）。读不了回 None。"""
+    try:
+        text = path.read_bytes()
+        merges = merges_path(path)
+        records = merges.read_bytes() if merges.exists() else b""
+    except OSError:
+        return None
+    return str(path), hashlib.sha256(text).hexdigest(), hashlib.sha256(records).hexdigest()
+
+
+def load_lexicon_kept(path: Path | None) -> Lexicon:
+    """同 load_lexicon，只是别名表、旁边的合并记录一个字节都没变时，回上一回读好的那一份：查询每问一句都要它，常开的程序里
+    省得每回重新解析。认的是内容的指纹，不是改动时刻：大小一样、改动时刻摆回原样的改法也认得出（tests/test_speed_query_net.py）。
+    读的时候文件正在被改（读前、读后指纹不一样）的那一份不留；读不了、写错了照 load_lexicon 报，也不留。"""
+    if path is None:
+        return EMPTY
+    before = lexicon_fingerprint(path)
+    if before is not None:
+        with _KEPT_LOCK:
+            kept = _KEPT.get(before)
+            if kept is not None:
+                _KEPT.move_to_end(before)
+                return kept
+    lexicon = load_lexicon(path)
+    if before is not None and lexicon_fingerprint(path) == before:
+        with _KEPT_LOCK:
+            _KEPT[before] = lexicon
+            while len(_KEPT) > KEEP_LEXICONS:
+                _KEPT.popitem(last=False)
+    return lexicon
 
 
 # ---------- 合并记录（合并工具写的，javmem.entities，J3.6） ----------

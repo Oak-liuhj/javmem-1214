@@ -618,7 +618,7 @@ def fake_extract(user: str) -> dict[str, object]:
     return {"entities": [], "facts": facts, "relations": []}
 
 
-_FACTS_HEADING = "【要核的事实】\n"  # 和 javmem.pipeline.recheck.FACTS_HEADING 一样
+_FACTS_HEADING = "【要核的事实】\n"  # 和 javmem.pipeline.recheck_run.FACTS_HEADING 一样
 _FACT_LINE = re.compile(r"^(F\d+)（", re.MULTILINE)
 
 

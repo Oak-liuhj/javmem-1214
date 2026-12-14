@@ -22,6 +22,7 @@ from datetime import timedelta
 from javmem.config import Settings
 from javmem.intake import IntakeBusy, intake_lock
 from javmem.ledger import open_ledger, transaction
+from javmem.packet.model import ORIGIN_SAID
 from javmem.pipeline import answers
 from javmem.pipeline.write import (
     _DECISIONS,
@@ -32,12 +33,17 @@ from javmem.pipeline.write import (
     KEEP_HIDDEN,
     KEEP_NEW,
     SAME_TIME,
+    SHARE_ORIGIN_CHANGED,
+    SHARE_ORIGIN_GONE,
+    SHARE_ORIGIN_WITHDRAWN,
+    SHARE_REASONS,
     SOFT_VERDICTS,
     LedgerWriter,
     WriteBusy,
     WriteLock,
     _review_type,
 )
+from javmem.raw.search import SENTENCE_COLUMNS, evidence_of, masked_fields
 from javmem.timeutil import iso, parse_aware
 
 EXPIRE_DAYS = 30  # D6：30 天没人处理就两边都留
@@ -54,9 +60,13 @@ KIND_TEXT = {
     "correction": "纠正（财务投资的关系被纠正，先挡着等你说照改，J4.6）",
     "correction_unmatched": "纠正（抽取没抽出来、对上了一条现行关系，问你是不是说它，J4.6）",
     "correction_other": "纠正（只说了新的那一条，问你旧的那一条还算不算，J4.6）",
+    SHARE_ORIGIN_WITHDRAWN: "点名共享：原条撤回了，共享的那条先藏着（H3.4）",
+    SHARE_ORIGIN_CHANGED: "点名共享：原条被新说法替代了、结束了，共享的那条照旧在（H3.4）",
+    SHARE_ORIGIN_GONE: "点名共享：原条重抽以后没了，共享的那条照旧在（H3.4）",
     "other": "其他",
 }
 OWNER_WORDS_TEXT = "和主人原话的冲突（外部内容说的）"  # D204：种类照旧是 frozen_conflict，列出来时这样写
+RETOLD_TEXT = "和主人点过的冲突（点完以后 Bot、同事又说回来的）"  # 一样的种类，新说的那一边没有外部内容（D322）
 CHOICES = {KEEP_FROZEN: "frozen", KEEP_NEW: "new", KEEP_BOTH: "both", KEEP_HIDDEN: "hidden"}
 
 
@@ -82,15 +92,30 @@ class ReviewItem:
 
 
 def owner_words(item: ReviewItem) -> bool:
-    """和冻结的冲突里，原值那条是没冻结的事实：主人原话说的那种（D204，外部内容后来说的不替代它）。"""
+    """和冻结的冲突里，原值那条是没冻结的事实、关系：主人原话说的那种（D204，外部内容后来说的不替代它；关系是 H3.23 A9）。"""
     original = item.detail.get("frozen")
-    return (item.kind == "frozen_conflict" and isinstance(original, dict) and not original.get("frozen")
-            and not str(original.get("id") or "").startswith("R"))
+    return item.kind == "frozen_conflict" and isinstance(original, dict) and not original.get("frozen")
+
+
+def retold(item: ReviewItem) -> bool:
+    """和主人点过的冲突里，新说的那一边没有外部内容：是他点完以后，Bot、同事又把输的那一边说了一遍（D322）。"""
+    said: list[dict] = item.detail.get("said") or []  # type: ignore[assignment]
+    return owner_words(item) and bool(said) and all(one["origin"] in (None, ORIGIN_SAID) for one in said)
+
+
+def said_lines(item: ReviewItem, limit: int = 3) -> list[str]:
+    """新说的那一边照的是哪几句（_said）：一句一行，哪天、谁、哪封信、原句；多的只列最近几句。"""
+    said: list[dict] = item.detail.get("said") or []  # type: ignore[assignment]
+    found = []
+    for proof in said[:limit]:
+        subject = (proof.get("email") or {}).get("subject")
+        found.append(f"{str(proof['said_at'])[:16].replace('T', ' ')} {proof['speaker']}{f'《{subject}》' if subject else ''}：{proof['quote']}")
+    return found + ([f"一共 {len(said)} 句，只列了最近的 {limit} 句"] if len(said) > limit else [])
 
 
 def _fact(conn: sqlite3.Connection, fact_id: object) -> dict[str, object] | None:
     row = conn.execute(
-        "SELECT f.fact_id, f.content, f.attribute, f.value, f.status, f.frozen, f.as_of, f.superseded_by, f.withdrawn_at,"
+        "SELECT f.fact_id, f.content, f.attribute, f.value, f.status, f.frozen, f.as_of, f.superseded_by, f.withdrawn_at, f.owner_said,"
         " e.canonical_name AS subject FROM facts AS f LEFT JOIN entities AS e ON e.entity_id = f.subject_entity_id"
         " WHERE f.fact_id = ?",
         (fact_id,),
@@ -99,6 +124,7 @@ def _fact(conn: sqlite3.Connection, fact_id: object) -> dict[str, object] | None
         return None
     evidence = [r[0] for r in conn.execute("SELECT sentence_id FROM evidence WHERE fact_id = ? ORDER BY evidence_id", (fact_id,))]
     return {
+        "owner_said": bool(row["owner_said"]),
         "id": row["fact_id"],
         "content": row["content"],
         "subject": row["subject"],
@@ -126,6 +152,7 @@ def _relation(conn: sqlite3.Connection, relation_id: object) -> dict[str, object
         "SELECT sentence_id FROM relation_evidence WHERE relation_id = ? ORDER BY evidence_id", (relation_id,))]
     kind = f"{row['relation_type']}（{row['kinship']}）" if row["kinship"] else row["relation_type"]
     return {
+        "owner_said": bool(row["owner_said"]),
         "id": row["relation_id"],
         "content": f"{row['subject']} {kind} {row['object']}",
         "state": row["state"],
@@ -146,9 +173,21 @@ def _item(conn: sqlite3.Connection, item_id: object) -> dict[str, object] | None
     return _relation(conn, item_id) if isinstance(item_id, str) and item_id.startswith("R") else _fact(conn, item_id)
 
 
+def _said(conn: sqlite3.Connection, item_id: object) -> list[dict[str, object]]:
+    """这一条照的是哪几句话，后说的在前：哪天、谁、哪封信、原句（和查询接口的出处一样写）。里面有外部内容（邮件、转发、附件）的，只要
+    那几句：问主人的时候要说清是哪封邮件、哪句话（D322）。"""
+    table, column = ("relation_evidence", "relation_id") if str(item_id).startswith("R") else ("evidence", "fact_id")
+    rows = conn.execute(
+        f"SELECT {SENTENCE_COLUMNS} FROM raw_sentences AS s JOIN packets AS p ON p.packet_id = s.packet_id AND p.revision = s.revision"
+        f" WHERE s.withdrawn_at IS NULL AND EXISTS (SELECT 1 FROM {table} AS v WHERE v.{column} = ? AND v.sentence_id = s.sentence_id"
+        " AND v.revision = s.revision) ORDER BY s.said_at_epoch DESC, s.id DESC", (item_id,)).fetchall()
+    outside = [row for row in rows if row["origin"] not in (None, ORIGIN_SAID)]
+    return [evidence_of(row, masked_fields(conn, row)) for row in outside or rows]
+
+
 def _detail(conn: sqlite3.Connection, kind: str, claims: dict[str, object]) -> dict[str, object]:
     if kind == "frozen_conflict":
-        return {"frozen": _item(conn, claims.get("frozen")), "new": _item(conn, claims.get("new"))}
+        return {"frozen": _item(conn, claims.get("frozen")), "new": _item(conn, claims.get("new")), "said": _said(conn, claims.get("new"))}
     if kind == "ambiguous_entity":
         names = {
             row[0]: row[1]
@@ -202,6 +241,18 @@ def _detail(conn: sqlite3.Connection, kind: str, claims: dict[str, object]) -> d
         if "relation" in claims:  # 证据都撤回了的冻结关系（J4.4）
             return {"relation": _relation(conn, claims.get("relation")), "packets": claims.get("packets") or []}
         return {"fact": _fact(conn, claims.get("fact")), "packets": claims.get("packets") or []}
+    if kind in SHARE_REASONS:  # 点名共享（H3.4）：共享清单那一行，原条（还在的）、替代它的那条
+        share = conn.execute("SELECT * FROM shares WHERE share_id = ?", (claims.get("share"),)).fetchone()
+        if share is None:
+            return {"claims": claims}
+        origin = str(share["origin_id"])
+        changed = claims.get("changed")
+        return {
+            "share": int(share["share_id"]), "state": share["state"], "text": share["content"], "item": share["item_id"],
+            "origin_id": origin, "origin_zone": json.loads(share["origin_partitions"]),
+            "origin": _item(conn, origin), "changed": _item(conn, changed) if isinstance(changed, str) else None,
+            "partly": bool(claims.get("partly")),  # 原条靠别的包还在，撤回的是共享出去的那句话照着写的那几句（H3.23 B3）
+        }
     return {"claims": claims}
 
 
@@ -288,6 +339,7 @@ def freeze(settings: Settings, library_name: str, fact_ids: Sequence[str], *, fr
                 writer = _writer(conn)
                 for fact_id in changed:
                     writer.set_frozen(fact_id, frozen, now)
+                writer.follow_shares(now)  # 冻结、解除冻结以后原条可能被替代了（点名共享，H3.4）
             return changed
         finally:
             conn.close()
@@ -304,16 +356,37 @@ def decide(
         decision = choice
     if decision is None:
         raise ReviewError(f"不认识的决定：{choice}")
+    # 点名共享的待确认（H3.4）：放回来、删掉、收回要撤回、解除撤回小包（自己拿锁），转给 javmem.share 做
+    from javmem.share import decide as decide_share
+    from javmem.share import share_review
+
+    conn = open_ledger(settings.library(library_name))
+    try:
+        number = resolve(conn, review_id)
+        shared = share_review(conn, number)
+    finally:
+        conn.close()
+    if shared is not None:
+        from javmem.share import ShareError
+        from javmem.withdraw import WithdrawError
+
+        try:
+            decide_share(settings, library_name, number, decision)
+        except (ValueError, ShareError, WithdrawError) as error:  # 忙（IntakeBusy、WriteBusy、StoreBusy）照旧往上抛
+            raise ReviewError(str(error)) from None
+        return number
     data_dir = settings.require_data_dir()
     with intake_lock(data_dir), WriteLock(data_dir):
         conn = open_ledger(settings.library(library_name))
         try:
             with transaction(conn):
                 number = resolve(conn, review_id)
+                writer = _writer(conn)
                 try:
-                    _writer(conn).decide_review(number, decision, iso(settings.now()), at=at, condition=condition)
+                    writer.decide_review(number, decision, iso(settings.now()), at=at, condition=condition)
                 except ValueError as error:
                     raise ReviewError(str(error)) from None
+                writer.follow_shares(iso(settings.now()))  # 定了以后原条可能被替代了（点名共享，H3.4）
         finally:
             conn.close()
     return number
@@ -364,7 +437,10 @@ def remind(settings: Settings, library_name: str, *, force: bool = False) -> Rem
             conn = open_ledger(library)
             try:
                 with transaction(conn):
-                    expired = _writer(conn).expire_reviews(iso(now), iso(now - timedelta(days=EXPIRE_DAYS)))
+                    writer = _writer(conn)
+                    # 点名共享（H3.4）：每天一回兜底看一眼原条（恢复备份、整本重建以后漏掉的这里补上），再关 30 天没人管的
+                    writer.follow_shares(iso(now))
+                    expired = writer.expire_reviews(iso(now), iso(now - timedelta(days=EXPIRE_DAYS)))
             finally:
                 conn.close()
     except (IntakeBusy, WriteBusy):

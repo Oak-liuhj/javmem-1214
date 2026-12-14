@@ -28,6 +28,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from javmem.config import ConfigError
+from javmem.config import inside_repo  # noqa: F401 - 搬进 config 了（D314 ③）；j39_score_dev.py、额外那一份还从这里拿
 from javmem.scoring.common import ScoreInputError, Side, load_side
 from javmem.scoring.dates import TOLERANCE_DAYS
 from javmem.scoring.gold import SentenceIndex, load_gold, unit_files
@@ -70,14 +71,6 @@ def _pairs(values: Sequence[str], what: str) -> dict[str, Path]:
             raise ScoreInputError(f"{what} 的名字 {name} 写了两次")
         out[name] = Path(path)
     return out
-
-
-def inside_repo(path: Path) -> bool:
-    """输出目录在不在 javmem 的仓库里（有 .git、有 src/javmem 的那一层底下）：输出里有金标准的原话，不能进仓库。"""
-    for folder in (path.resolve(), *path.resolve().parents):
-        if (folder / ".git").exists() and (folder / "src" / "javmem").is_dir():
-            return True
-    return False
 
 
 def run(args: argparse.Namespace, out=print) -> int:  # noqa: A002

@@ -29,6 +29,7 @@ import sqlite3
 import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 
+from javmem.raw.sentences import sentence_order
 from javmem.soft import words as soft_words
 
 WORDS_VERSION = "correct-words-v5"  # v2：第一轮审阅（单独的“不是的”；“不对外”“并不”“not only”不算；带犹豫词的纠正词不算）
@@ -191,7 +192,7 @@ def message_rows(conn: sqlite3.Connection, key: MessageKey) -> list[sqlite3.Row]
 
 def correction_sentence(conn: sqlite3.Connection, proofs: Sequence[Mapping[str, object]]) -> str | None:
     """这一处说法是主人在纠正的话，返回带纠正词的那一句的编号；不是的返回 None（见开头）。proofs 是说法里存的证据。"""
-    for proof in sorted(proofs, key=lambda one: (int(one.get("said_epoch") or 0), str(one.get("sentence_id")))):  # type: ignore[call-overload]
+    for proof in sorted(proofs, key=lambda one: (int(one.get("said_epoch") or 0), sentence_order(str(one.get("sentence_id"))))):  # type: ignore[call-overload]
         row = _sentence(conn, str(proof["sentence_id"]), proof["revision"])
         if row is None or not owner_said(row):
             continue

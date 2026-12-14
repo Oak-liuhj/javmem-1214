@@ -17,7 +17,7 @@ from javmem.ledger import open_ledger, table_names, transaction
 from javmem.llm import FakeModel
 from javmem.pipeline.batch import load_queued
 from javmem.pipeline.extract import map_output, prepare
-from javmem.pipeline.merge import L5_VERSION, MULTI_VALUED, GroupFact, key_text, succession, usable_alias
+from javmem.pipeline.merge import L5_VERSION, MULTI_VALUED, GroupFact, Statement, key_text, succession, usable_alias
 from javmem.pipeline.store import ResultStore
 from javmem.pipeline.vectors import VectorCache
 from javmem.pipeline.verify import NO_RESULT, Checked, verify_window
@@ -304,7 +304,7 @@ def test_frozen_fact_is_not_replaced_and_the_newer_one_waits_for_review(world: W
 
 
 def _said(fact_id: str, *moments: int, frozen: bool = False) -> GroupFact:
-    return GroupFact(fact_id, tuple((moment, f"t{moment}") for moment in moments), frozen)
+    return GroupFact(fact_id, tuple(Statement(moment, f"t{moment}") for moment in moments), frozen)
 
 
 def test_succession_rules() -> None:

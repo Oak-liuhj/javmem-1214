@@ -31,7 +31,7 @@ from test_write import write as write_ledger
 from javmem import cli, intake, withdraw
 from javmem.ledger import connect, load_migrations, migrate
 from javmem.packet import Packet
-from javmem.pipeline.merge import GroupFact, Succession, succession
+from javmem.pipeline.merge import GroupFact, Statement, Succession, succession
 from javmem.review import decide, freeze
 from javmem.pipeline.vectors import text_sha256
 from javmem.pipeline.window import Window
@@ -552,7 +552,7 @@ def test_an_old_ledger_gets_the_vector_index(tmp_path: Path) -> None:
 
 
 def old_succession(facts: Sequence[GroupFact]) -> Succession:
-    """改以前的写法，拿来比。"""
+    """改以前的写法，拿来比（规矩照第四轮跟上了：最后那一段）。"""
     superseded: dict[str, tuple[str, str]] = {}
     conflicts: list[tuple[str, str]] = []
     for fact in sorted(facts, key=lambda item: item.fact_id):
@@ -560,7 +560,7 @@ def old_succession(facts: Sequence[GroupFact]) -> Succession:
             (moment, said, other.fact_id)
             for other in facts
             if other.fact_id != fact.fact_id
-            for moment, said in other.statements
+            for moment, said, *_ in other.statements
             if moment > fact.last
         )
         if not later:
@@ -573,6 +573,18 @@ def old_succession(facts: Sequence[GroupFact]) -> Succession:
             continue
         _, said, other = later[0]
         superseded[fact.fact_id] = (other, said)
+    asked: dict[str, set[str]] = {}  # 第四轮：等着问的那一条，不算被它等着的那一条（冻结的）又念一遍替代，接着往后看
+    for old, new in conflicts:
+        asked.setdefault(new, set()).add(old)
+    for fact in facts:
+        if superseded.get(fact.fact_id, ("", ""))[0] not in asked.get(fact.fact_id, ()):
+            continue
+        rest = sorted((moment, said, other.fact_id) for other in facts if other.fact_id != fact.fact_id and other.fact_id not in asked[fact.fact_id]
+                      for moment, said, *_ in other.statements if moment > fact.last)
+        if rest:
+            superseded[fact.fact_id] = (rest[0][2], rest[0][1])
+        else:
+            del superseded[fact.fact_id]
     return Succession(superseded, conflicts)
 
 
@@ -582,7 +594,7 @@ def random_group(rng: random.Random) -> list[GroupFact]:
     facts: list[GroupFact] = []
     for number in rng.sample(range(100), rng.randint(1, 30)):
         moments = {rng.randint(0, 40) for _ in range(rng.randint(1, 4))}
-        statements = tuple(sorted((moment, f"t{moment}{rng.choice('ab')}") for moment in moments))
+        statements = tuple(Statement(*one) for one in sorted((moment, f"t{moment}{rng.choice('ab')}") for moment in moments))
         fact_id = rng.choice(facts).fact_id if facts and rng.random() < 0.1 else f"F{number:02d}"
         facts.append(GroupFact(fact_id, statements, rng.random() < 0.2))
     return facts
@@ -602,7 +614,7 @@ def test_succession_without_statements_behaves_as_before() -> None:
     """一句说话时间都没有的事实（写账不会这样传）：组里还有别的句子时两种写法都报错，组里只有它时都算不出新旧。"""
     lonely = [GroupFact("F1", (), False)]
     assert succession(lonely) == old_succession(lonely) == Succession({}, [])
-    mixed = [GroupFact("F1", (), False), GroupFact("F2", ((5, "t5"),), False)]
+    mixed = [GroupFact("F1", (), False), GroupFact("F2", (Statement(5, "t5"),), False)]
     with pytest.raises(ValueError):
         old_succession(mixed)
     with pytest.raises(ValueError):
@@ -612,9 +624,9 @@ def test_succession_without_statements_behaves_as_before() -> None:
 def test_succession_with_an_empty_iso_at_the_same_moment() -> None:
     """一句的 ISO 写法是空的（只有手改过的决定文件导进来才会有：冻结的事实说法没了，按它的 as_of 算），又和别的事实
     同一时刻：以前只排比各自晚的句子，碰不上就照常算；现在全组一起排，也不能拿空的去和字符串比。"""
-    facts = [GroupFact("F1", ((100, None),), True), GroupFact("F2", ((100, "t100"),), False)]  # type: ignore[arg-type]
+    facts = [GroupFact("F1", (Statement(100, None),), True), GroupFact("F2", (Statement(100, "t100"),), False)]
     assert succession(facts) == old_succession(facts) == Succession({}, [])
-    earlier = [GroupFact("F0", ((50, "t50"),), False), *facts]
+    earlier = [GroupFact("F0", (Statement(50, "t50"),), False), *facts]
     with pytest.raises(TypeError):
         old_succession(earlier)  # 以前也有排到一起就报错的时候
     assert succession(earlier) == Succession({"F0": ("F1", None)}, [])  # type: ignore[arg-type]
@@ -646,7 +658,7 @@ for _name in ("__lt__", "__le__", "__gt__", "__ge__", "__eq__", "__ne__"):
 def test_succession_does_not_compare_every_pair() -> None:
     """一组 400 条事实，各说一次：原来每一条都和组里每一句比一遍（十几万次），现在排一次序、各自往后二分着找，比较的
     次数和 400 × log 400 一个量级。"""
-    facts = [GroupFact(f"F{number:03d}", ((Counted(1000 + number), f"t{number}"),), False) for number in range(400)]
+    facts = [GroupFact(f"F{number:03d}", (Statement(Counted(1000 + number), f"t{number}"),), False) for number in range(400)]
     random.Random(7).shuffle(facts)
     Counted.comparisons = 0
     result = succession(facts)
@@ -720,9 +732,9 @@ def old_supersede(writer: LedgerWriter, group: str, now: str) -> None:
         for claim in writer._claims_of(row["fact_id"]):
             for proof in json.loads(claim["proofs"]):
                 found.setdefault(int(proof["said_epoch"]), str(proof["said_at"]))
-        statements = tuple(sorted(found.items()))
+        statements = tuple(Statement(*one) for one in sorted(found.items()))
         if not statements and row["as_of_epoch"] is not None:
-            statements = ((row["as_of_epoch"], row["as_of"]),)
+            statements = (Statement(row["as_of_epoch"], row["as_of"]),)
         if statements:
             members.append(GroupFact(row["fact_id"], statements, bool(row["frozen"])))
     result = old_succession(members)

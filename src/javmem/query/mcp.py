@@ -5,6 +5,8 @@
 - **两代协议都认**（官方叫 dual-era，2026-07-28 版的 basic/versioning）：
   - 现行的 2026-07-28：没有握手，每个请求的 `params._meta` 里写版本（`io.modelcontextprotocol/protocolVersion`）；
     `server/discover` 回认哪几版、能做什么；结果都带 `resultType: "complete"`。版本不认、没写：`-32022`。
+    能缓存的结果（`tools/list`、`server/discover`）另带缓存提示 `ttlMs`、`cacheScope`（见 CACHE_HINTS）：
+    这一版里 `tools/list` 缺了它们，客户端整份不认（qodercli 1.1.97 就这样，列出来 0 个工具）。
   - 以前的握手版（2025-11-25、2025-06-18）：先 `initialize`，这个进程以后照握手版答。客户端要别的版本就回 2025-11-25
     （照那几版的规矩，客户端不认自己断开；`structuredContent` 是 2025-06-18 才有的）。
 - **只写协议的消息到标准输出：** 别的输出都改到标准错误。想不到的出错往标准错误写一行种类，不带查询词和内容。
@@ -20,8 +22,7 @@ from typing import Any, BinaryIO
 
 from javmem import __version__
 from javmem.config import Settings
-from javmem.pipeline.extract import RELATION_TYPES
-from javmem.query.tools import TOOLS
+from javmem.query.relation_types import RELATION_TYPES
 
 MODERN = "2026-07-28"
 LEGACY = ("2025-11-25", "2025-06-18")
@@ -29,6 +30,9 @@ SUPPORTED = (MODERN, *LEGACY)
 META_VERSION = "io.modelcontextprotocol/protocolVersion"
 META_SERVER = "io.modelcontextprotocol/serverInfo"
 SERVER_INFO = {"name": "javmem", "version": __version__}
+# 现行版能缓存的结果带的缓存提示。工具清单、认哪几版在一个进程里不会变（listChanged 是 false），
+# 一小时够省事，javmem 升级换了工具也最多旧一小时；一个进程只认一个身份，结果跟着身份走，所以 private。
+CACHE_HINTS = {"ttlMs": 3_600_000, "cacheScope": "private"}
 
 PARSE_ERROR = -32700
 INVALID_REQUEST = -32600
@@ -161,7 +165,9 @@ class Server:
 
     def __init__(self, settings: Settings, *, tools: Mapping[str, Callable[..., dict[str, Any]]] | None = None) -> None:
         self.settings = settings
-        self.tools = dict(TOOLS if tools is None else tools)
+        if tools is None:  # 用到才载（常驻查询程序的连接器只转工具调用，不载查询那一套：H3.23 第四段）
+            from javmem.query.tools import TOOLS as tools
+        self.tools = dict(tools)
         self.legacy: str | None = None  # 收到 initialize 以后是握手版的哪一版
 
     # ---------- 一条消息 ----------
@@ -212,7 +218,7 @@ class Server:
         if method == "ping":
             result: dict[str, Any] = {}
         elif method == "tools/list":
-            result = {"tools": TOOL_DEFINITIONS}
+            result = {"tools": TOOL_DEFINITIONS, **CACHE_HINTS} if modern else {"tools": TOOL_DEFINITIONS}
         elif method == "tools/call":
             result = self._call(params)
         else:
@@ -241,6 +247,7 @@ class Server:
         """现行版必须有的 server/discover：认哪几版、能做什么、是谁。"""
         return {
             "resultType": "complete",
+            **CACHE_HINTS,
             "supportedVersions": list(SUPPORTED),
             "capabilities": {"tools": {"listChanged": False}},
             "_meta": {META_SERVER: SERVER_INFO},

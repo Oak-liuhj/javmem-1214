@@ -215,7 +215,7 @@ class MemoryGraph:
             else:
                 raise ValueError(kind)
 
-    def wipe(self, batch: int = 10_000) -> None:
+    def wipe(self, batch: int = neo.WIPE_BATCH) -> None:
         self._write()
         for label in self.nodes:
             self.nodes[label].clear()

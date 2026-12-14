@@ -20,10 +20,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from javmem.access import (
+    SEE_ALL_REFUSED,
     Identity,
     UnknownIdentity,
     has_any_partition,
     load_identity,
+    see_all_allowed,
     visible_packet,
 )
 from javmem.config import ConfigError, Settings
@@ -372,6 +374,9 @@ def raw_search(arguments: Mapping[str, object], *, settings: Settings) -> dict[s
     except UnknownIdentity:
         log_denied(settings, settings.caller, TOOL, UNKNOWN_IDENTITY, as_of)
         return failure(TOOL, UNKNOWN_IDENTITY, "不认识这个身份。")
+    if not see_all_allowed(identity):  # 看全部的身份（JAVMEM_SEE_ALL）：拿读好的身份再核一回，直接调的也挡住（第四回专审第 3 条）
+        log_denied(settings, identity.name, TOOL, FORBIDDEN, as_of)
+        return failure(TOOL, FORBIDDEN, SEE_ALL_REFUSED)
 
     try:
         request = _parse_request(arguments, settings)

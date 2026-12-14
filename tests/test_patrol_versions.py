@@ -21,7 +21,7 @@ from javmem.cli import main
 from javmem.llm import Usage
 from javmem.patrol import patrol_report
 from javmem.pipeline.store import ResultStore
-from javmem.soft.judge import SoftStore
+from javmem.soft.verdicts import SoftStore
 
 VERSIONS = ["served_model_changed", "probe_changed", "probe_stale"]
 CHAT_DEFAULT_ID = "2026-11-08_2330_desk-bot"  # build_packet() 默认的包号
@@ -123,7 +123,7 @@ def test_a_broken_baseline_is_reported_and_the_comparisons_skipped(world: World)
     path = world.data / "logs" / versions.BASELINE_FILE
     path.parent.mkdir(parents=True, exist_ok=True)
     for text in ("{不是 JSON", '{"format": "something/9", "at": "2026-11-19T20:00:00+08:00"}', '["javmem-versions/1"]',
-                 json.dumps({"format": versions.FORMAT, "at": "昨天"})):
+                 json.dumps({"format": versions.FORMAT, "at": "昨天"}), "[" * 5000 + "]" * 5000):  # 套得太深的（提速七审阅 低 4）
         path.write_text(text, encoding="utf-8")
         report = patrol_report(world.settings)
         assert [item.kind for item in report.items] == ["versions_unreadable"], text
@@ -232,7 +232,7 @@ def test_a_broken_status_file_is_reported(world: World) -> None:
     world.intake()
     save_baseline()
     status_path = world.data / "logs" / versions.STATUS_FILE
-    for text in ("{坏了", json.dumps({"format": "something/9"})):
+    for text in ("{坏了", json.dumps({"format": "something/9"}), "[" * 5000 + "]" * 5000):  # 套得太深的（提速七审阅 低 4）
         status_path.write_text(text, encoding="utf-8")
         [item] = [one for one in patrol_report(world.settings).items if one.kind.startswith("probe_")]
         assert item.kind == "probe_stale" and "读不了" in item.message and "javmem versions --check" in item.message

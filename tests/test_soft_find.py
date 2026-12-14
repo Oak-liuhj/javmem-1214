@@ -197,7 +197,7 @@ def test_withdrawn_mail_senders_are_masked(world: World) -> None:
     from helpers import build_mail_packet, mail_header_block
 
     from javmem.ledger import connect_readonly
-    from javmem.soft.judge import render_case
+    from javmem.soft.verdicts import render_case
 
     first = mail_header_block(message_id='"<m1@example.org>"', thread_id='"<m1@example.org>"',
                               **{"from": '{name: "Tran Mai", addr: "tran.mai@example.org"}'},

@@ -18,7 +18,8 @@ relation_at 只查账本视图，不经过这里。
    写在后面的条件里。名次不用 Lucene 的分：它的词频统计里算着看不到的内容（“排序只在看得到的内容上算”），改用对上
    几个词、新旧。
 3. 向量：事、关系两个向量索引。5.26 的向量检索不能先滤再取：先取 200 条，滤完不够 80 条又还没取完就取 4 倍再来，最多
-   10,000 条（还不够的记一行日志、数进 stats）；余弦低于 θ 的不要，问记忆里没有的事时这一路是空的，不硬凑。
+   10,000 条（还不够的记一行日志、数进 stats）；余弦低于 θ 的不要，问记忆里没有的事时这一路是空的，不硬凑。余弦照存着的
+   向量现算，只给用得着的算（看得到的、近似分离 θ 不到 VECTOR_DELTA 的），别的拿索引给的近似分（H3.23 第四段，见 _vector_query）。
 4. 账本：账本视图自己找到的（ledger_hits，里面有图里没有的待确认、图慢一拍还没进图的），照它的名次。
 
 **合：** RRF，每一路第 r 名得 1 / (60 + r)，几路都有的加起来；一样的最近有人说起的在前（as_of_epoch），再按编号，每次
@@ -37,7 +38,7 @@ relation_at 只查账本视图，不经过这里。
 
 **问话的向量：** 本机向量服务，照 Qwen3-Embedding 查询的写法（Instruct: …\\nQuery:…），说明那一句和 J2.15 跑分用的
 一样。进程里记住最近 256 句。向量服务没配、没开、2 秒没回，这一次不走向量那一路（实体那一路照跳数、新旧排），别的照走，
-记一行日志，不报 degraded（接口文档里 degraded 只有 graph）。
+记一行日志；配了向量服务却没拿到向量的，回答的 degraded 里写 "vector"（H3.23 第四段，主人 12-13 定的；以前不说）。
 
 **快慢、出错：** 一次检索一个只读的会话，每一句查询一个只读事务。每一路都等它跑完，不因为慢就扔掉一路：扔不扔看那一刻
 机器忙不忙，同一句话几遍答的就不一样（D196）。整个这一步（核标记、几路、取时刻）的查询加起来最多 search_seconds 秒（只算
@@ -80,7 +81,7 @@ from javmem.graph.config import GraphSettings, GraphTarget, search_switch
 from javmem.graph.project import scope_of
 from javmem.pipeline.merge import OWNER_NAME, entity_id_of
 from javmem.pipeline.normalize import Scope
-from javmem.query.graphhook import GraphRequest, GraphUnavailable, Hit
+from javmem.query.graphhook import VECTOR, GraphRequest, GraphUnavailable, Hit
 from javmem.query.view import name_key_of
 from javmem.timeutil import epoch
 
@@ -445,15 +446,47 @@ SKIP $skip LIMIT $pool
 RETURN r.id AS id, {_RELATION_TEXT_OF} AS text, r.as_of_epoch AS said
 """
 # 向量：索引取最像的 k 条（5.26 不能先滤再取），在这里滤，回取到几条、最低的余弦、留下的（编号、余弦、新旧、那段字）。
-# 索引给的分是量化过的近似值（vector.quantization.enabled 默认开），θ 和名次用余弦函数现算的（和实体那一路一样，审阅第 3 条）
-_FACT_VECTOR = f"""
+# 索引给的分是量化过的近似值（vector.quantization.enabled 默认开），θ 和名次用余弦函数现算的（和实体那一路一样，审阅第 3 条）。
+# 现算要把每一条存着的向量（2,560 个数）读出来，取到上万条时一回要半秒多（H3.23 第四段量的）：所以只给用得着的现算——
+# 看得到的（留不留、怎么排要准的），和近似分离门槛不到 $delta 的（判“最低的低没低过门槛”、停不停要准的）。别的近似分已经
+# 离门槛老远，最低的那个拿近似分算，跟门槛比出来一样（近似分和准的量过最多差 0.0062）。取到上限那一回（$k >= $vector_max）
+# 本来就停，那一圈不算：只差在要不要记“取到上限还不够”那一行日志，门槛附近千分之几里才会不一样，不改答的。
+# drift：现算了的那几条里近似分和准的差得最多的；差过 VECTOR_DRIFT，那一回照老写法（全部现算）重来（_vector_route）。
+# 每一轮至少现算近似分最低的那一条（审阅 12-14 第 4 条）：一条都看不到、近似分又都离门槛 VECTOR_DELTA 以上的那一轮，原来一条
+# 都不现算，走样了也看不出来。它离门槛最近，现算了也不改停不停：近似分离门槛 VECTOR_DELTA 以上的，准的也在门槛以上。
+VECTOR_DELTA = 0.05
+VECTOR_DRIFT = VECTOR_DELTA / 2
+
+
+def _vector_query(head: str, var: str, keep_sql: str, item: str) -> str:
+    return f"""
+{head}
+WITH {var}, 2 * s - 1 AS approx, {keep_sql} AS visible
+WITH collect([{var}, approx, visible]) AS rows, min(approx) AS floor
+UNWIND rows AS row
+WITH row[0] AS {var}, row[1] AS approx, row[2] AS visible, floor
+WITH {var}, approx, visible,
+     CASE WHEN visible OR approx = floor OR ($k < $vector_max AND approx < $theta + $delta)
+          THEN 2 * vector.similarity.cosine({var}.vector, $vector) - 1 END AS cos
+RETURN count(*) AS fetched, min(coalesce(cos, approx)) AS lowest, max(abs(cos - approx)) AS drift,
+       collect(CASE WHEN visible AND cos >= $theta THEN {item} END) AS kept
+"""
+
+
+_FACT_VECTOR = _vector_query("CALL db.index.vector.queryNodes('jm_fact_vector', $k, $vector) YIELD node AS f, score AS s",
+                             "f", fact_filter("f"), "[f.id, cos, f.as_of_epoch, f.content]")
+_RELATION_VECTOR = _vector_query(
+    "CALL db.index.vector.queryRelationships('jm_relation_vector', $k, $vector) YIELD relationship AS r, score AS s",
+    "r", relation_filter("r"), f"[r.id, cos, r.as_of_epoch, {_RELATION_TEXT_OF}]")
+# 老写法：每一条都现算。近似分走样（drift 过了 VECTOR_DRIFT）的那一回照它重来
+_FACT_VECTOR_EXACT = f"""
 CALL db.index.vector.queryNodes('jm_fact_vector', $k, $vector) YIELD node AS f
 WITH f, 2 * vector.similarity.cosine(f.vector, $vector) - 1 AS cos
 WITH f, cos, cos >= $theta AND {fact_filter('f')} AS keep
 RETURN count(*) AS fetched, min(cos) AS lowest,
        collect(CASE WHEN keep THEN [f.id, cos, f.as_of_epoch, f.content] END) AS kept
 """
-_RELATION_VECTOR = f"""
+_RELATION_VECTOR_EXACT = f"""
 CALL db.index.vector.queryRelationships('jm_relation_vector', $k, $vector) YIELD relationship AS r
 WITH r, 2 * vector.similarity.cosine(r.vector, $vector) - 1 AS cos
 WITH r, cos, cos >= $theta AND {relation_filter('r')} AS keep
@@ -546,13 +579,15 @@ class GraphSearch:
     cooldown_seconds 秒里不再去查，直接抛 GraphUnavailable（不然 Neo4j 卡住时每一句都要等满超时）。"""
 
     def __init__(self, target: GraphTarget, *, marker_id: str, embedder: Embedder | None = None, timeout: float = 5.0,
-                 params: Params = GS2, say: Callable[[str], None] = log) -> None:
+                 params: Params = GS2, say: Callable[[str], None] = log, vectors_expected: bool | None = None) -> None:
         self.target = target
         self.marker_id = marker_id
         self.timeout = timeout
         self.params = params
         self.say = say
         self.vectors = QueryVectors(embedder, size=params.query_cache, say=say, cooldown=params.cooldown_seconds)
+        # 配了向量服务（模型跟图里的对不上、embedder 给的是 None 的也算）：这一次没拿到问话的向量，就记“少查了向量那一路”
+        self.vectors_expected = embedder is not None if vectors_expected is None else vectors_expected
         self.stats: Counter[str] = Counter()
         self._driver: Any = None
         self._lock = threading.Lock()
@@ -578,6 +613,27 @@ class GraphSearch:
                 self._driver.close()
                 self._driver = None
 
+    # ---------- 冷的时候先做慢的两样（H3.23 第四段） ----------
+
+    def prepare(self, request: GraphRequest) -> None:
+        """刚起的程序问头一句时，主图检索里慢的两样放到旁边先做：载驱动、建好驱动对象（载 neo4j 驱动约 0.35 秒；不连图，驱动到
+        第一句查询才连），算问话的向量（记进进程里的缓存）。服务在另一个线程里叫它，同时做账本那一路、载分词词典；检索时这两样
+        是现成的（建驱动拿着 _lock、载驱动拿着 import 的锁，检索要用时等它们做完），答的跟不先做时一字不差。图刚连不上还在歇着、
+        这个身份在图里什么都看不到的，什么都不做（跟检索时一样不算向量）。建驱动出的错这里不管：检索时 _session 照原样再来一回、
+        照原样出错；向量没算出来的照旧这一回不走向量那一路。"""
+        if not Filters.of(request).scopes or time.monotonic() < self._down_until:
+            return
+        if self._driver is None:
+            threading.Thread(target=self._load_driver, name="javmem-graph-driver", daemon=True).start()
+        self.vectors.vector(request.question)
+
+    def _load_driver(self) -> None:
+        try:
+            with self._session():
+                pass
+        except BaseException:  # noqa: BLE001 - 检索时照原样再来、照原样出错
+            pass
+
     # ---------- 一次检索 ----------
 
     def search(self, request: GraphRequest) -> list[Hit]:
@@ -590,6 +646,8 @@ class GraphSearch:
             self.stats["cooldown"] += 1
             raise GraphUnavailable("cooldown")
         vector = self.vectors.vector(request.question)
+        if vector is None and self.vectors_expected and request.skipped is not None:
+            request.skipped.append(VECTOR)  # 少查了向量那一路：回答里说出来（degraded，H3.23 第四段，主人 12-13 定的）
         hidden = Hidden(request.hidden_in)
         try:
             with self._session() as session:
@@ -753,10 +811,15 @@ class GraphSearch:
         p = self.params
         base = {**filters.params(), "vector": vector, "theta": p.theta}
         kept: list[Scored] = []
-        for kind, query in (("fact", _FACT_VECTOR), ("relation", _RELATION_VECTOR)):
+        for kind, query, exact in (("fact", _FACT_VECTOR, _FACT_VECTOR_EXACT), ("relation", _RELATION_VECTOR, _RELATION_VECTOR_EXACT)):
 
-            def fetch(k: int, kind: str = kind, query: str = query) -> tuple[int, float | None, list[Scored]]:
-                row = budget.run(query, k=k, **base)[0]
+            def fetch(k: int, kind: str = kind, query: str = query, exact: str = exact) -> tuple[int, float | None, list[Scored]]:
+                row = budget.run(query, k=k, vector_max=p.vector_max, delta=VECTOR_DELTA, **base)[0]
+                drift = row.get("drift")
+                if drift is not None and drift > VECTOR_DRIFT:  # 近似分走样了：这一回照老写法全部现算
+                    self.stats["vector_drift"] += 1
+                    self.say(f"向量索引给的近似分跟现算的差了 {drift:.3f}（{kind}），这一回全部现算")
+                    row = budget.run(exact, k=k, **base)[0]
                 rows = sorted(((str(one[0]), float(one[1]), one[2], str(one[3] or "")) for one in (row["kept"] or [])),
                               key=lambda one: (-one[1], -(one[2] if one[2] is not None else -NEVER), one[0]))
                 clean = set(hidden.first_clean([(kind, item_id, text) for item_id, _, _, text in rows], p.per_route))
@@ -829,13 +892,22 @@ def ledger_graph(settings: Settings, library: str) -> tuple[str, str | None] | N
     return state.marker_id, (None if model in ("", "-") else model)
 
 
+_EMBEDDERS: dict[EmbeddingSettings, OpenAIEmbeddings] = {}
+
+
 def query_embedder(env: Mapping[str, str] | None = None, *, seconds: float = GS2.embed_seconds) -> Embedder | None:
-    """算问话向量的本机向量服务（JAVMEM_EMBEDDING_*，和写账同一个），最多等 seconds 秒。没配回 None。"""
+    """算问话向量的本机向量服务（JAVMEM_EMBEDDING_*，和写账同一个），最多等 seconds 秒。没配回 None。设置一样的进程里只建
+    一个（H3.23 第四段：以前每问一句建一个）。"""
     try:
         embedding = EmbeddingSettings.from_env(env)
     except ConfigError:
         return None
-    return OpenAIEmbeddings(replace(embedding, timeout=min(embedding.timeout, seconds)))
+    wanted = replace(embedding, timeout=min(embedding.timeout, seconds))
+    with _SEARCHERS_LOCK:
+        embedder = _EMBEDDERS.get(wanted)
+        if embedder is None:
+            embedder = _EMBEDDERS[wanted] = OpenAIEmbeddings(wanted)
+    return embedder
 
 
 def open_graph_searcher(settings: Settings, library: str, *, env: Mapping[str, str] | None = None,
@@ -861,14 +933,16 @@ def open_graph_searcher(settings: Settings, library: str, *, env: Mapping[str, s
         return None
     marker_id, model = found
     embedder = query_embedder(env, seconds=params.embed_seconds)
+    expected = embedder is not None  # 配了向量服务：拿不到问话向量的那一次要说出来（模型对不上的也算）
     if embedder is not None and model is not None and embedder.name != model:
         _say_once("向量服务的模型和图里的向量不是同一个，不走向量那一路")
         embedder = None
-    key: tuple[object, ...] = (target, marker_id, graph.timeout, getattr(embedder, "settings", None), params)
+    key: tuple[object, ...] = (target, marker_id, graph.timeout, getattr(embedder, "settings", None), params, expected)
     with _SEARCHERS_LOCK:
         searcher = _SEARCHERS.get(key)
         if searcher is None:
-            searcher = GraphSearch(target, marker_id=marker_id, embedder=embedder, timeout=graph.timeout, params=params)
+            searcher = GraphSearch(target, marker_id=marker_id, embedder=embedder, timeout=graph.timeout, params=params,
+                                   vectors_expected=expected)
             _SEARCHERS[key] = searcher
     return searcher
 

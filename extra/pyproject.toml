@@ -1,0 +1,21 @@
+[build-system]
+# 和仓库根目录那份一样，装的时候照锁文件里的 setuptools（requirements/build.in），--no-build-isolation
+requires = ["setuptools>=77,<85"]
+build-backend = "setuptools.build_meta"
+
+# 额外那一份（D314 ③，H3.23 减肥）：正式库用不上的几样和离线工具的代码在 src/javmem/ 底下，和仓库根目录 src/javmem/ 是同一个
+# 包的两半。这里装的只有一个标记模块 javmem_extra：环境里找得到它，javmem 才把同一个检出里的这一半接上（见 src/javmem/__init__.py）。
+# 正式库不装它。开发机、CI 照锁文件装完 javmem 以后：
+#   python -m pip install --no-deps --no-build-isolation -e extra
+# 不装也行，PYTHONPATH 里带上 extra/src 一样接得上。依赖照旧写在根目录的 pyproject.toml（[side]、[claude] 两组），这里不另写。
+[project]
+name = "javmem-extra"
+version = "0.1.0"
+description = "javmem 的额外那一份：离线工具和正式库用不上的几样，正式库不装"
+requires-python = ">=3.12"
+license = "MIT"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+py-modules = ["javmem_extra"]
+packages = []

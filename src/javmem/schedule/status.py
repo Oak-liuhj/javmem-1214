@@ -188,7 +188,7 @@ def gather(log_dir: Path, *, scheduler: WindowsScheduler | None, folder: str | N
         code = run.get("exit")
         if entry["running"] and started is not None:
             limit = plan.get("timeout_minutes")
-            if isinstance(limit, (int, float)) and not isinstance(limit, bool):
+            if isinstance(limit, (int, float)) and not isinstance(limit, bool) and limit > 0:  # 0 是不限时（常驻查询程序）
                 limit = float(limit) + _number(plan.get("busy_retry_minutes"))  # 忙了再试的时间也算在里面
                 if now - started > timedelta(minutes=limit) + LATE_RUNNING:
                     problem(f"{iso(started)} 开始的那一回过了时限还记着“在跑”（多半被强停了）：看日志")

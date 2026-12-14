@@ -124,7 +124,7 @@ BEFORE_FRESH = timedelta(hours=4)  # 上一回让开了、它前面的程序跑�
 # 余地 15），盖得住；手动跑的、下一回按时跑的头一回本来就照跑
 BEFORE_OK, BEFORE_FAILED, BEFORE_SKIPPED = "ok", "failed", "skipped"  # cycle-status.json 记的前面的程序：跑成了、没成、跳过了
 UNRECORDED = frozenset({"ledger", "store", "interrupted"})  # 抽取摘要里写着这几种停下的：账可能没记全（本该报 5），不算收尾
-RECENT = 20  # cycle-status.json 留最近几回
+RECENT = 40  # cycle-status.json 留最近几回：盯换版本要拿换上以前 7 天和以后 7 天比（release.watch_items），一天两轮是 28 回，余下的给让开的那几笔
 BACKLOG_ROUNDS = 4  # 同一个库连着这么多回（一天两回，两天）都封顶、到点停下还欠着，算有要看的
 TRANSIENT_ROUNDS = 2  # 同一个库连着这么多回都有窗口网络出错、限流这类没抽成（没连着出错停下），算有要看的
 DEFAULT_MAX_MINUTES = 240.0
@@ -556,6 +556,14 @@ def _check(args: argparse.Namespace) -> Path | None:
                           "被强停以后没收尾的那一回，要按它最多能花的算进以后好几个月的每一天")
     if not 0 < args.before_minutes <= MAX_BEFORE_MINUTES:
         raise ConfigError(f"--before-minutes 要大于 0、最多 {MAX_BEFORE_MINUTES:g} 分钟（单子也最多这么久）")
+    if args.recheck:  # 模型复核在额外那一份里：没装就在收件以前停下，库一点没动（不然收完件、抽取才报没装）
+        from javmem.pipeline.recheck import recheck_half
+
+        recheck_half()
+    from javmem.pipeline import precheck
+
+    if precheck.enabled():  # 开着进图前检查（f1）：判事实的那一半也是，收件以前问（写错了的照旧到抽取时报）
+        precheck.precheck_half()
     if args.before is None:
         return None
     program = Path(args.before)
@@ -947,6 +955,11 @@ def _write(state: _Round, tag: str) -> int:
     packets_failed = _number(this.get("packets_failed"))
     problems = summary.get("problems") if isinstance(summary.get("problems"), list) else []
     without = _number(this.get("windows_without_result"))
+    broken = this.get("windows_write_failed")
+    if isinstance(broken, dict) and broken:  # H3.23 A6：一个窗口写账出错只停它那个包，别的照写
+        listed = "、".join(f"{what} {_number(count)}" for what, count in sorted(broken.items()))
+        state.look(f"写账出错，{sum(map(_number, broken.values()))} 个窗口没写（{listed}）：别的照写了，它们的包标成 failed、下一回再试；"
+                   "一直这样是程序的毛病，看上面写账那一段")
     if missing_vectors and code != EXIT_STOPPED:
         state.look(f"还有 {missing_vectors} 条事实没有向量（向量服务拒了这几段），下一回再补")
     if problems:
@@ -1011,7 +1024,7 @@ def _finish(state: _Round, data_dir: Path, started_at: datetime, clock: float, t
     old = _read_json(status_path)
     recent = [one for one in old.get("recent", []) if isinstance(one, dict)] if isinstance(old.get("recent"), list) else []
     if failed is not None and state.failed_start is not None and failed > state.failed_start:
-        state.look(f"{failed - state.failed_start} 个包新标成了 failed（重调也没用的窗口挡着，巡检会报）：看上面写账那一段")
+        state.look(f"{failed - state.failed_start} 个包新标成了 failed（重调也没用的窗口挡着，或者写账出错，巡检会报）：看上面写账那一段")
     # 连着几回只数真跑了的：让开了的（退出码 3）不算一回，也不打断前后连着的
     mine = [one for one in recent if one.get("library") == args.library and one.get("exit") != EXIT_BUSY]
     if state.transient and code not in STOP_NOW:

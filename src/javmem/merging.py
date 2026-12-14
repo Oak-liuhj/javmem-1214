@@ -19,11 +19,13 @@
 **不是同一个**（--apart）只管以后：合并工具不再提这一对，L5 按别名找到的候选里去掉它们，账本不重写（它们本来就是分开的）。
 **拆开**（--detach 实体 --alias 叫法）：记成“这个叫法不是这个实体”，再把这个实体的说法、这个叫法的出处所在的窗口重写。
 **撤销**（--undo 记录）：追加一条撤销记录，受影响的窗口照没有那一条的别名表重写；编号是按名字算的，旧实体重写出来还是
-原来的编号；跳转表里那几条删掉。
+原来的编号；跳转表照还算数的合并从头排一遍。合过两次的，哪一次都能撤：撤前一次的，说法这时都在后一次的名下，那些窗口也重写。
+主人定过的（H3.23 A9）跟着那几句话走：撤销、拆开以后人换了编号，照旧算数。
 
 **整本重建时：** L5 从一开始就读人写的别名表加合并记录，合并不用重放，重建出来就是合好的；写完账以后跑一次
-`javmem entities --sync`，按合并记录补上这本新账的 entity_merges、entity_redirects（受影响的窗口照样重写一遍，结果不变）。
-合并记录写了、账本没改成的（中途断了），--sync 也接着做。
+`javmem entities --sync`，按合并记录补上这本新账的 entity_merges、entity_redirects。规则表里登记过的别名表只有现在这一份的，就是从头照它
+写的：窗口不再重写（重写时看得见后来才学会的叫法，不相干的也会跟着换到别的名下，H3.23）。合并记录写了、账本没改成的（中途断了），
+只有一半是照这几条写的，--sync 照旧重写。
 """
 
 from __future__ import annotations
@@ -42,15 +44,25 @@ from javmem.intake import intake_lock
 from javmem.ledger import open_ledger, transaction
 from javmem.pipeline.batch import load_queued
 from javmem.pipeline.extract import PROMPT_FILE_PREFIX, PROMPTS, known_prompt, prompt_from_env
-from javmem.pipeline.merge import entity_id_of, group_key, load_owner_names, merge_key, name_key, relation_identity
-from javmem.pipeline.recheck import RECHECK_PROMPT_VERSION, apply_rechecks
+from javmem.pipeline.merge import L5_VERSION, entity_id_of, group_key, load_owner_names, merge_key, name_key, relation_identity
+from javmem.pipeline.recheck import RECHECK_PROMPT_VERSION, recheck_half
 from javmem.pipeline import correct, precheck
 from javmem.pipeline.reljudge import BLOCK, JudgeSpec, apply_judgments
 from javmem.pipeline.store import STORE_FILE, ResultStore
 from javmem.pipeline.vectors import VectorCache
 from javmem.pipeline.verify import L4_VERSION, Checked, verify_windows
 from javmem.pipeline.window import build_windows
-from javmem.pipeline.write import LedgerWriter, WriteLock, _json, _scope_of_row, _window_order, register_lexicon
+from javmem.pipeline.write import (
+    LEXICON_RULE,
+    SHARE_WINDOW_PREFIX,
+    LedgerWriter,
+    Thing,
+    WriteLock,
+    _json,
+    _scope_of_row,
+    _window_order,
+    register_lexicon,
+)
 from javmem.redaction import load_patterns
 from javmem.timeutil import iso
 from javmem.zh import lexicon as lex
@@ -82,6 +94,7 @@ class MergeReport:
     vectors_missing: int = 0  # 新事实里还没有向量的，下次 javmem write 补
     dry_run: bool = False
     merging: bool = False  # 这次有合并（“挂到新编号上”那一行这样说）；撤销、拆开的照“以前、现在”说
+    fresh: bool = False  # 这本账从头就是照这几条写的（整本重建）：窗口没重写，只记下来、补上跳转
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -90,6 +103,8 @@ class MergeReport:
         """卡片上“合并以后”那几行，命令行也打这几行。"""
         joined = max(self.facts_before - self.facts_after, 0)
         lines = [f"重写 {self.windows} 个窗口（从结果库，不调模型）"]
+        if self.fresh:
+            lines = ["这本账从头就是照这几条写的：窗口不用重写，只记下来、补上跳转"]
         if self.merging:
             lines.append(f"事实 {self.facts_after} 条挂到新编号上" + (f"，其中 {joined} 条和另一条合成了一条（同一个属性和值）" if joined else ""))
         else:
@@ -289,6 +304,8 @@ def _plan(conn: sqlite3.Connection, todo: Sequence[Mapping[str, object]], record
             plan.keys |= keys
             if record["kind"] == "merge":
                 plan.merged.update({str(old): str(target["new_id"]) for old in target.get("old_ids", [])})  # type: ignore[union-attr]
+            else:  # 合过以后又并到别的名下了（后一次还算数）：说法都在那个名下，它的窗口也要重写，不然说是撤了、什么都没变
+                plan.entities |= {str(row[0]) for row in conn.execute("SELECT new_id FROM entity_redirects WHERE old_id = ?", (target["new_id"],))}
         elif target.get("entity"):  # 拆开：这个实体，和那个叫法
             plan.entities.add(str(target["entity"]))
             plan.entities.add(entity_id_of(str(target["type"]), name_key(str(target["alias"]))))  # 拆出来的那个叫法自己的实体
@@ -339,6 +356,13 @@ def _plan(conn: sqlite3.Connection, todo: Sequence[Mapping[str, object]], record
             )
         }
     plan.windows.discard(None)  # type: ignore[arg-type]
+    shared = sorted(window for window in plan.windows if window.startswith(SHARE_WINDOW_PREFIX))
+    if shared:
+        # 点名共享（H3.4）写的说法不是从结果库来的，合并工具重写不了；共享出去的那句话、名字是主人照当时的人点的头，
+        # 人换了要主人重新看：先收回共享，合并、拆开做完再共享
+        numbers = "、".join(f"#{window[len(SHARE_WINDOW_PREFIX):]}" for window in shared)
+        raise MergeError(f"牵涉的实体出现在点名共享出去的那条里（共享 {numbers}）：先收回共享"
+                         "（javmem share --undo 编号），做完再共享")
     return plan
 
 
@@ -409,6 +433,22 @@ def _packets_of(conn: sqlite3.Connection, store: ResultStore, windows: Collectio
     return packets
 
 
+def missing_windows_error(missing: Sequence[str], problems: Sequence[tuple[str, str]]) -> str:
+    """要重写的窗口切不出来时报什么（审阅减肥块 2 低 3、块 3 低 5）。窗口编号是“包号#第几个”：属于取包时就没用上的包的
+    （比如邮件包、这台没装邮件那一半），照实说是哪个包、为什么，整本重建也一样做不出来；别的照旧叫先整本重建（包换了版本、
+    撤回了，或者切窗的规矩改了）。两种都有就两句都写。"""
+    reasons = dict(problems)
+    unusable = [window for window in missing if window.split("#", 1)[0] in reasons]
+    others = [window for window in missing if window not in unusable]
+    parts = []
+    if unusable:
+        why = "；".join(f"{packet_id}：{reasons[packet_id]}" for packet_id in dict.fromkeys(w.split("#", 1)[0] for w in unusable))
+        parts.append(f"这几个窗口重新切不出来了：{'、'.join(unusable)}；取包时没用上的包：{why}")
+    if others:
+        parts.append(f"这几个窗口重新切不出来了（包换了版本、撤回了，或者切窗的规矩改了）：{'、'.join(others)}；先整本重建")
+    return "。".join(parts)
+
+
 def _items(
     settings: Settings, library: str, store: ResultStore, conn: sqlite3.Connection, plan: _Plan, lexicon: lex.Lexicon
 ) -> tuple[list[Checked], _Written]:
@@ -421,7 +461,7 @@ def _items(
     built = [window for window in build_windows(batch.packets, context_pool=batch.context) if window.window_id in plan.windows]
     missing = sorted(plan.windows - {window.window_id for window in built})
     if missing:
-        raise MergeError(f"这几个窗口重新切不出来了（包换了版本、撤回了，或者切窗的规矩改了）：{'、'.join(missing)}；先整本重建")
+        raise MergeError(missing_windows_error(missing, batch.problems))
     patterns = load_patterns(settings.redaction_file)
     model = SimpleNamespace(cache_name=written.cache_name, name=written.cache_name.split("@")[0])
     checked = verify_windows(  # type: ignore[arg-type]
@@ -429,13 +469,13 @@ def _items(
         owner_names=load_owner_names(settings.owner_file),
     )
     if written.recheck is not None:
-        checked = apply_rechecks(checked, store, written.recheck, patterns)
+        checked = recheck_half().apply_rechecks(checked, store, written.recheck, patterns)  # 没装：报配置错误，什么都没写
     if written.judge is not None:  # 判断 C：照当初的设置用存下的判定
         # 照别名表加上这条合并记录重核，以前 R2 没过、没判过的关系可能这时才过：这条记录写成了 extract 才看得到，
         # 写完的包也不再抽，等不来。不让整个合并停下，这几条记 C:not_judged 挡下（D125：没把握的不进）
         checked = apply_judgments(checked, store, written.judge, patterns, unjudged=BLOCK)
     if written.facts is not None:  # 进图前检查（J5.3）：照当初的设置用存下的判定，没判过的事实一样记 C:not_judged 挡下
-        checked = precheck.apply(checked, store, written.facts, patterns, strict=correct.strict_partitions(), unjudged=BLOCK)
+        checked = precheck.precheck_half().apply(checked, store, written.facts, patterns, strict=correct.strict_partitions(), unjudged=BLOCK)
     bad = sorted(item.window.window_id for item in checked if item.check is None)
     if bad:
         raise MergeError(f"这几个窗口结果库里没有能用的结果（没抽过、打码没打干净、复核没判）：{'、'.join(bad)}；合并要从结果库重写")
@@ -475,6 +515,19 @@ def _relation_claims_in(conn: sqlite3.Connection, windows: Collection[str]) -> d
         found.update({row[0]: row[1] for row in conn.execute(
             f"SELECT claim_id, relation_id FROM relation_claims WHERE window_id IN ({_marks(chunk)})", chunk)})
     return found
+
+
+def _followed(before: Mapping[str, str], after: Mapping[str, str]) -> dict[str, str]:
+    """重写窗口前后，一处说法各在哪条事实（关系）上：旧的一条的说法全落在同一条新的上的，旧编号 → 新编号；落在几条上、有一处
+    没落下的，不猜。"""
+    news: dict[str, set[str]] = {}
+    lost: set[str] = set()
+    for claim_id, old in before.items():
+        if claim_id in after:
+            news.setdefault(old, set()).add(after[claim_id])
+        else:
+            lost.add(old)
+    return {old: next(iter(found)) for old, found in news.items() if len(found) == 1 and old not in lost}
 
 
 def _move_frozen_relations(
@@ -576,6 +629,34 @@ def _remap_reviews(conn: sqlite3.Connection, moved: Mapping[str, str], now: str,
                 continue
         conn.execute("UPDATE review_queue SET claims = ? WHERE review_id = ?", (_json(claims), row["review_id"]))
         report.reviews_moved += 1
+
+
+def _things_in(conn: sqlite3.Connection, writer: LedgerWriter, windows: Collection[str]) -> dict[str, tuple[Thing, set[tuple[str, str]]]]:
+    """这几个窗口里关系的说法 → 说的是哪样东西（主体、关系、客体）、照的是哪几句话（包号、指纹）。"""
+    return {str(row[0]): ((str(row[1]), str(row[2]), str(row[3])),
+                          {printed for proof in json.loads(row[4]) if (printed := writer._fingerprint(str(proof["sentence_id"]))) is not None})
+            for chunk in _chunks(sorted(windows)) for row in conn.execute(
+                "SELECT claim_id, subject_entity_id, relation_type, object_entity_id, proofs FROM relation_claims"
+                f" WHERE window_id IN ({_marks(chunk)})", chunk)}
+
+
+def _repoint_rulings(
+    conn: sqlite3.Connection, before: Mapping[str, tuple[Thing, set[tuple[str, str]]]], after: Mapping[str, tuple[Thing, set[tuple[str, str]]]]
+) -> None:
+    """重写以后那几句话说的人换了编号：主人定过的（H3.23 A9），定的是哪样东西照那几句话现在说的改写，不然定过的又问一遍。光靠跳转表不够：合并
+    以后才定的，记的是合并以后的编号，撤销合并、拆开叫法以后认不回来。before、after 是重写前后的 _things_in。"""
+    for review_id, text in conn.execute("SELECT review_id, claims FROM review_queue WHERE kind = 'frozen_conflict' AND decided_at IS NOT NULL"
+                                        " AND json_extract(claims, '$.about') IS NOT NULL").fetchall():
+        claims = json.loads(text)
+        said, things = {tuple(one) for one in claims["said"]}, {tuple(one) for one in claims["about"]}
+        now: set[Thing] = set()
+        for thing in things:
+            there = [claim for claim, (one, _) in before.items() if one == thing and claim in after]
+            quoted = [claim for claim in there if said & before[claim][1]]  # 外部那几句说的是谁；主人那一边不在里头，照说过它的每一处
+            now |= {after[claim][0] for claim in quoted or there} or {thing}
+        if now != things:
+            claims["about"] = [list(one) for one in sorted(now)]
+            conn.execute("UPDATE review_queue SET claims = ? WHERE review_id = ?", (_json(claims), review_id))
 
 
 def _repoint_claimless(conn: sqlite3.Connection, writer: LedgerWriter, merged: Mapping[str, str], now: str, report: MergeReport) -> set[str]:
@@ -682,7 +763,21 @@ def _close_ambiguities(
             report.reviews_closed += 1
 
 
+def _redirects(conn: sqlite3.Connection) -> dict[str, str]:
+    return {str(row[0]): str(row[1]) for row in conn.execute("SELECT old_id, new_id FROM entity_redirects")}
+
+
+def _redirect(conn: sqlite3.Connection, merge_id: str, new_id: str, olds: Iterable[str]) -> None:
+    """这一次合并的跳转：并掉的几个跳到 new_id，以前跳到它们的接着跳。"""
+    for old in olds:
+        if old != new_id:
+            conn.execute("UPDATE entity_redirects SET new_id = ? WHERE new_id = ?", (new_id, old))
+            conn.execute("INSERT OR REPLACE INTO entity_redirects (old_id, new_id, merge_id) VALUES (?, ?, ?)", (old, new_id, merge_id))
+    conn.execute("DELETE FROM entity_redirects WHERE old_id = new_id")
+
+
 def _bookkeeping(conn: sqlite3.Connection, plan: _Plan, now: str, report: MergeReport) -> None:
+    before = _redirects(conn)
     for record in plan.records:
         if record["kind"] == "merge":
             new_id, olds = str(record["new_id"]), [str(old) for old in record.get("old_ids", [])]  # type: ignore[union-attr]
@@ -690,15 +785,7 @@ def _bookkeeping(conn: sqlite3.Connection, plan: _Plan, now: str, report: MergeR
                 "INSERT OR REPLACE INTO entity_merges (merge_id, kind, new_id, old_ids, applied_at, undone_at) VALUES (?, 'merge', ?, ?, ?, NULL)",
                 (record["id"], new_id, json.dumps(olds), now),
             )
-            for old in olds:
-                if old == new_id:
-                    continue
-                conn.execute("UPDATE entity_redirects SET new_id = ? WHERE new_id = ?", (new_id, old))  # 以前跳到它的接着跳
-                conn.execute(
-                    "INSERT OR REPLACE INTO entity_redirects (old_id, new_id, merge_id) VALUES (?, ?, ?)", (old, new_id, record["id"])
-                )
-                report.redirects[old] = new_id
-            conn.execute("DELETE FROM entity_redirects WHERE old_id = new_id")
+            _redirect(conn, str(record["id"]), new_id, olds)
         elif record["kind"] == "apart":
             entity = [str(record["entity"])] if record.get("entity") else []
             conn.execute(
@@ -706,11 +793,16 @@ def _bookkeeping(conn: sqlite3.Connection, plan: _Plan, now: str, report: MergeR
                 (record["id"], json.dumps(entity), now),
             )
         else:
-            target = str(record["undoes"])
-            conn.execute("UPDATE entity_merges SET undone_at = ? WHERE merge_id = ?", (now, target))
-            report.redirects_dropped += [row[0] for row in conn.execute("SELECT old_id FROM entity_redirects WHERE merge_id = ? ORDER BY old_id", (target,))]
-            conn.execute("DELETE FROM entity_redirects WHERE merge_id = ?", (target,))
+            # 照这本账上还算数的合并从头排一遍：合过两次的，后一次把前一次的跳转改指了过去，只删这一次的指不回来（H3.23）
+            conn.execute("UPDATE entity_merges SET undone_at = ? WHERE merge_id = ?", (now, str(record["undoes"])))
+            conn.execute("DELETE FROM entity_redirects")
+            for row in conn.execute("SELECT merge_id, new_id, old_ids FROM entity_merges WHERE kind = 'merge' AND undone_at IS NULL"
+                                    " ORDER BY length(merge_id), merge_id").fetchall():
+                _redirect(conn, row["merge_id"], row["new_id"], json.loads(row["old_ids"]))
         report.records.append(str(record["id"]))
+    after = _redirects(conn)
+    report.redirects = {old: new for old, new in after.items() if before.get(old) != new}
+    report.redirects_dropped = sorted(set(before) - set(after))
 
 
 def _apply(
@@ -750,6 +842,8 @@ def _apply(
         lexicon=lexicon,
         precheck_on=written.facts is not None,
     )
+    things_before = _things_in(conn, writer, plan.windows)
+    writer.entity_moves = plan.merged  # 主人定过的按“说的是哪样东西”认（H3.23 A9）：跳转表最后才写，重写窗口时就要认得出
     # 先把这几个窗口以前写的一起清掉，再按时间一个一个写：不然还没轮到的窗口里旧的别名出处还在，先写的窗口会按它们
     # 对回去（撤销时“笔误的写法”又对到合并以后的实体上）。清掉的说法撑着的事实、碰过的实体，写完再重算、删没用了的
     # 清完先重算：说法清光了的事实删掉（冻结的留着），没用了的实体删掉，后面按名字对齐不会再对上它（撤销拆开时拆出来的那个）
@@ -773,15 +867,7 @@ def _apply(
     writer._drop_orphan_entities(cleared_entities)
     report.windows = len(items)
     # 冻结标记、决定按说法认回来
-    claims_after = _claims_in(conn, plan.windows)
-    news: dict[str, set[str]] = {}
-    lost: set[str] = set()
-    for claim_id, old in claims_before.items():
-        if claim_id in claims_after:
-            news.setdefault(old, set()).add(claims_after[claim_id])
-        else:
-            lost.add(old)
-    mapping = {old: next(iter(found)) for old, found in news.items() if len(found) == 1 and old not in lost}
+    mapping = _followed(claims_before, _claims_in(conn, plan.windows))
     groups: set[str] = set()
     for old in sorted(frozen_before):
         new = mapping.get(old)
@@ -806,9 +892,22 @@ def _apply(
         row = conn.execute("SELECT group_key FROM facts WHERE fact_id = ?", (fact_id,)).fetchone()
         if row is not None and row[0] is not None:
             groups.add(row[0])
+    writer.reviews_changed()
     for group in sorted(groups):
         writer._supersede(group, now)
-    _restore_conflicts(conn, open_conflicts, mapping, now, report)  # 冲突是上面重算新旧时才重新进队列的
+    # 关系也一样（H3.23 复核）：主人定过的冲突改指到新编号上，再算一遍——重写窗口时还指着旧编号，又进了一条没处理的
+    relation_claims_after = _relation_claims_in(conn, plan.windows)
+    relations = _followed(relation_claims_before, relation_claims_after)
+    renumbered = {old: new for old, new in relations.items() if old != new}
+    _remap_reviews(conn, renumbered, now, report)
+    things_after = _things_in(conn, writer, plan.windows)
+    _repoint_rulings(conn, things_before, things_after)
+    writer.reviews_changed()
+    again = {relation_claims_after[claim] for claim, (thing, _) in things_after.items() if claim in things_before and things_before[claim][0] != thing}
+    writer._refresh_relations({row[0] for new in again | set(renumbered.values()) for row in conn.execute(
+        "SELECT identity_key FROM relations WHERE relation_id = ?", (new,))}, set(), now)
+    # 冲突是上面重算新旧时才重新进队列的；关系的（和主人亲口说的对不上，H3.23 A9）在重写窗口时就重新进了
+    _restore_conflicts(conn, open_conflicts, {**mapping, **relations}, now, report)
     writer._drop_orphan_entities(touched_entities)
     _bookkeeping(conn, plan, now, report)
     register_lexicon(conn, lexicon, now)
@@ -826,6 +925,22 @@ def _apply(
         " AND f.fact_id IN (SELECT fact_id FROM fact_claims WHERE window_id IN (SELECT value FROM json_each(?)))",
         (json.dumps(sorted(plan.windows)),),
     ).fetchone()[0] if model else 0
+
+
+def _written_with(conn: sqlite3.Connection, lexicon: lex.Lexicon) -> bool:
+    """这本账从头到尾都是照现在这份别名表（人写的那份加合并记录）写的：每回写账都登记用的是哪一份、是哪一版 L5，登记过的只有这一份、只有现在这
+    一版。整本重建、写完账头一回 --sync 就是这样；中间换过别名表的、当场合过的，登记过两份以上。版本也比：J3.6 以前的代码（l5-v7 和更早）写账
+    不登记别名表，前头那些窗口光看别名表认不出来，可它们登记过自己那一版。别名表那一行的时间是最后一次用的时间，拿时间比不出来。"""
+    used = {(bool(row[0]), str(row[1])) for row in conn.execute("SELECT rule_id = ?, version FROM rules WHERE layer = 'L5'", (LEXICON_RULE,))}
+    return used == {(True, lexicon.fingerprint[:16]), (False, L5_VERSION)}
+
+
+def _only_record(conn: sqlite3.Connection, todo: Sequence[Mapping[str, object]], now: str, report: MergeReport) -> None:
+    """从头就是照这几条写的：说法早就在合好的名下，只记下这几条、补上跳转。调用方开事务。"""
+    merged = {str(record["new_id"]) for record in todo if record["kind"] == "merge"}
+    report.facts_before = report.facts_after = len(_facts_of(conn, merged))
+    _bookkeeping(conn, _Plan(list(todo)), now, report)
+    report.merging, report.fresh = bool(merged), True
 
 
 def run(
@@ -857,6 +972,10 @@ def run(
         try:
             todo = pending(conn, lexicon.records)
             if not todo:
+                return report
+            if record is None and _written_with(conn, lexicon):
+                with transaction(conn):
+                    _only_record(conn, todo, _now(settings), report)
                 return report
             plan = _plan(conn, todo, lexicon.records)
             needs_store = bool(plan.windows)

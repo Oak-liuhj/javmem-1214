@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 from helpers import CHAT_ID, CHAT_PACKET, MAIL_PACKET, World, build_packet, file_name
 
+import javmem
 from javmem.cli import main
 from javmem.llm import AUTH, PROXY, RATE_LIMIT, REFUSAL, SERVER, UNAVAILABLE, FakeModel, ModelError, ModelReply, Usage, fake_extract
 from javmem.packet import parse_packet
@@ -106,7 +107,8 @@ def test_prompt_is_chosen_by_config() -> None:
     assert DEFAULT_PROMPT == PROMPT_VERSION == "l3-v17"
     # l3-v20、v21：两条线加了预处理 A；l3-v22、v23：再加放进账本里的现有关系（J4.2 后一半）；l3-v24、v25：l3-v20、v21
     # 加隶属于（D210）
-    assert set(PROMPTS) == {"l3-v4", "l3-v16", "l3-v17", "l3-v20", "l3-v21", "l3-v22", "l3-v23", "l3-v24", "l3-v25"}
+    relations = {"l3-v22", "l3-v23"} if javmem.EXTRA is not None else set()  # 那两版在额外那一份里，接上了才登记（D314 ③）
+    assert set(PROMPTS) == {"l3-v4", "l3-v16", "l3-v17", "l3-v20", "l3-v21", "l3-v24", "l3-v25"} | relations
     assert prompt_from_env({"JAVMEM_L3_PROMPT": "l3-v20"}) == "l3-v20"
     assert prompt_from_env({}) == "l3-v17"
     assert prompt_from_env({"JAVMEM_L3_PROMPT": " l3-v16 "}) == "l3-v16"

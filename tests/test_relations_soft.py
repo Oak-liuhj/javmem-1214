@@ -27,9 +27,9 @@ from javmem.pipeline.window import Window
 from javmem.pipeline.write import LedgerWriter
 from javmem.review import remind
 from javmem.soft.cases import Case
-from javmem.soft.claude import SoftSettings
+from javmem.soft.settings import SoftSettings
 from javmem.soft.find import find_cases
-from javmem.soft.judge import PROMPT_VERSION, SoftStore, case_key, render_case
+from javmem.soft.verdicts import PROMPT_VERSION, SoftStore, case_key, render_case
 
 DAICHUAN = {"key": "e1", "mention": "岱川", "name": "岱川实业", "type": "公司或机构"}
 

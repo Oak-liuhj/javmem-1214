@@ -939,6 +939,41 @@ def test_patrol_flags_a_backup_that_stopped_being_pushed(stocked: World, tmp_pat
     assert [item for item in run_patrol(stocked.at(start + timedelta(hours=33)).settings) if item.kind == "backup_stale"] == []
 
 
+def test_patrol_flags_a_second_copy_that_stopped(stocked: World) -> None:
+    """推异地的程序推第二份（比如云盘）时每一回记在 logs/offsite-status.json：上一次推成超过 26 小时报 offsite_stale，
+    说最近一次没成是为什么；从没推成过的、记录读不了的也报；没有这个文件不报。backup_stale 不因为它报。"""
+    start = datetime(2031, 3, 7, 2, 30, tzinfo=SHANGHAI)
+
+    def kinds(hours: float, kind: str = "offsite_stale") -> list:
+        return [item for item in run_patrol(stocked.at(start + timedelta(hours=hours)).settings) if item.kind == kind]
+
+    logs = stocked.at(start).settings.logs_dir
+    logs.mkdir(parents=True, exist_ok=True)
+    path = logs / "offsite-status.json"
+
+    def record(ok: datetime | None, error: str | None, attempt: datetime = start) -> None:
+        path.write_text(json.dumps({"format": "javmem-offsite-status/1", "name": "云盘", "last_attempt_at": attempt.isoformat(),
+                                    "last_ok_at": ok.isoformat() if ok else None, "last_error": error}), encoding="utf-8")
+
+    assert kinds(1) == []  # 没推第二份：不报
+    record(start, None)
+    assert kinds(25) == []
+    items = kinds(27)
+    assert len(items) == 1 and items[0].library is None and "云盘" in items[0].message and "27 小时" in items[0].message
+    assert kinds(27, "backup_stale") == []  # 第一份那一条不因为第二份报
+    record(start, "timeout", attempt=start + timedelta(hours=24))
+    items = kinds(27)
+    assert "到了时限" in items[0].message and items[0].stats["last_error"] == "timeout"
+    record(None, "not_created")
+    items = kinds(1)
+    assert len(items) == 1 and "还没推成过一次" in items[0].message and "还没建" in items[0].message
+    record(start, "made-up-kind", attempt=start + timedelta(hours=24))
+    assert "原因没记下" in kinds(27)[0].message
+    path.write_text("{not json", encoding="utf-8")
+    items = kinds(1)
+    assert len(items) == 1 and "读不了" in items[0].message
+
+
 def test_checks_skipped_is_not_compared_after_restore(stocked: World, tmp_path: Path) -> None:
     """巡检“这一回没看的那几种”（checks_skipped）不比：备份拿着收件锁跑巡检，对账那几样一定是“没看”的（intake_busy），
     恢复出来的那一份没人拿着锁、照常看，两边这一条一定对不上。清单里记着它也不算巡检多了少了。"""

@@ -10,6 +10,8 @@
 - **先后：** 主体定了以后，事实、证据、新旧和写的先后无关。主体靠实体对齐：按名字对齐和先后无关；按别名对齐要看
   写的时候已经有哪些别名，所以先出现昵称、后出现全名的，按日期写是两个实体，倒过来写是一个。一批里的窗口按正文最早
   那句话的时间写（对话和邮件一起排），没用了的实体删掉，所以整本重建几次都一样，和按时间一批一批写的也一样。
+- **一个窗口写账出错（H3.23 A6）：** 只停它那个包：它的事务整个撤销，包标成 failed（原因 write_error，巡检报），别的窗口照写，
+  下一回写账再试。账本、磁盘自己出的错（锁住、磁盘满、库坏了）换一个窗口也一样，照旧整个停下。
 - **包重发（新 revision）：** 收件换版本的那个事务里调 remove_revision，删掉证据来自旧版本的说法、旧版本的别名出处
   和隔离，重算受影响的事实和组（intake.clear_derived_for_replacement）；删掉的说法里有别的包的证据的，那些包改回
   queued。撤回（J2.11）也可以照这样做。
@@ -35,16 +37,20 @@ import os
 import re
 import sqlite3
 import time
+import traceback
 import unicodedata
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
 from pathlib import Path
+from types import MappingProxyType
 
 from javmem.config import ConfigError, Settings
 from javmem.embedding import EMBEDDING_DIM, EmbedStats, Embedder, EmbeddingError, RecordCall, embed_all
 from javmem.ledger import transaction
+from javmem.names import name_spans
 from javmem.packet.model import ORIGIN_SAID, ROLE_BOT, ROLE_OWNER
 from javmem.pipeline.extract import ExtractOptions
 from javmem.pipeline.merge import (
@@ -61,11 +67,17 @@ from javmem.pipeline.merge import (
     SHELL_PREFIX,
     TimelineSegment,
     ClaimView,
+    Decided,
     GroupFact,
+    Place,
     RelationClaimView,
     RelationSummary,
+    Statement,
     alias_id_of,
+    as_decided,
+    asked_letter,
     base_status,
+    claim_order,
     date_bounds,
     entity_id_of,
     fact_id_of,
@@ -74,6 +86,7 @@ from javmem.pipeline.merge import (
     name_parts,
     owner_by_name,
     group_key,
+    key_text,
     latest,
     merge_key,
     name_key,
@@ -83,6 +96,8 @@ from javmem.pipeline.merge import (
     relation_merge_key,
     relation_timeline,
     representative,
+    said_after,
+    said_key,
     scope_key,
     succession,
     summarize_segment,
@@ -102,7 +117,7 @@ from javmem.pipeline.reljudge import write_audit
 from javmem.pipeline.verify import L4_VERSION, NO_RECHECK, NOT_SENT, RULES, Checked, FactCheck, Proof, fold_map, sentence_times
 from javmem.pipeline.window import Window
 from javmem.raw.index import copy_key, sentence_hash
-from javmem.raw.sentences import MASKED
+from javmem.raw.sentences import MASKED, sentence_order
 from javmem.soft import rules as soft_rules
 from javmem.soft import words as soft_words
 from javmem.timeutil import epoch, iso, parse_aware
@@ -114,14 +129,29 @@ else:
 
 LOCK_FILE = ".write.lock"
 
+# 点名共享（H3.4）写的说法：窗口编号是 share:共享编号，抽取写 owner-share、核的方式写 share-v1（javmem.share）
+SHARE_WINDOW_PREFIX = "share:"
+SHARE_EXTRACTED_BY = "owner-share"
+SHARE_CHECKED_BY = "share-v1"
+
+
+def _shared_window(window_id: object) -> bool:
+    """这一行（说法、证据）是点名共享写的。"""
+    return str(window_id or "").startswith(SHARE_WINDOW_PREFIX)
+
+
 # 待确认的决定（review_queue.decision）
 KEEP_FROZEN = "keep_frozen"  # 留原值；证据都撤回了的冻结事实：放回来留着
 KEEP_NEW = "keep_new"  # 用新值：解除冻结，照常按新旧；原值是主人原话的（D204，没冻结）：记着这一对照外部换
+_NOT_DONE = {"frozen": "（冻结着，没执行）"}  # 软变化判了没照着改的，写在留痕里
+OWNER_WORDS = "owner_words"  # 关系的冲突里，原值那条是主人亲口说的、没冻结（A9）：待确认的种类照旧是 frozen_conflict，这里分开只为一句话只问一次
 KEEP_BOTH = "keep_both"  # 两边都留（D6：30 天没人处理也这样）
 KEEP_HIDDEN = "keep_hidden"  # 证据都撤回了的冻结事实：接着藏着，不删也不放回来
 DROP = "drop"  # 证据都撤回了的冻结事实：删掉
 UNFROZEN = "unfrozen"  # 主人解除冻结时，和它有关的冲突这样关掉（定过的也补一行，再冻结时重新问）
 CLOSED_BY_FREEZE = "closed_by_freeze"  # 冻结新说法时自动关掉的冲突，claims 里记这一笔（D73 第 19 条）
+# 主人哪一刻定的：在对话里答的，是他说那句话的时候（answer 的 said_at，_apply_answer 记的），不是写账的时候；别的是点的时候
+RULED_AT = "coalesce(json_extract(answer, '$.said_at'), decided_at)"
 RESUPPORTED = "resupported"  # 证据都撤回了的冻结事实又有了新说法，放回来了，这条待确认自动关掉
 EVIDENCE_WITHDRAWN = "evidence_withdrawn"  # 待确认 other 的一种：冻结事实的证据都撤回了
 SAME_TIME = "same_time"  # 待确认 other 的一种：同一时间一个的关系，同一句话里说了两个（R12：A 或 B，J4.4）
@@ -146,6 +176,8 @@ _DECISIONS = {
     correct.OTHER: (KEEP_NEW, KEEP_HIDDEN),  # 只说了新的那一条：旧的不算了（结束）、还算（不改）
 }
 _EXPIRE = {
+    # 主人说过、点过的和外部内容说的对不上、没人点：和冻结的一样两边都留。要换成照主人说的算，改这一格（KEEP_FROZEN），两种都有测试
+    OWNER_WORDS: KEEP_BOTH,
     "frozen_conflict": KEEP_BOTH, "ambiguous_entity": KEEP_BOTH, EVIDENCE_WITHDRAWN: KEEP_HIDDEN, SAME_TIME: KEEP_BOTH,
     SOFT_CHANGE: soft_rules.EXPIRE_ACTION,  # 30 天没人管当成不改（D151）：旧的照旧，新说法留成打算
     MANUAL_REVIEW: KEEP_HIDDEN,  # 30 天没人管：接着搁着，不现行、不再提醒（D125：没把握的不进），不自动留也不删
@@ -155,6 +187,21 @@ _EXPIRE = {
     correct.UNMATCHED: KEEP_HIDDEN,
     correct.OTHER: KEEP_HIDDEN,
 }
+# 点名共享（H3.4，主人 12-09 第 2 件）：原条变了，共享出去的那条进待确认（kind 是 other，claims 是 {share, reason, ...}）。
+# 原条的证据都撤回了：共享的那条当场藏起来（小包跟着撤回），主人定放回来、删掉、接着藏着；原条被替代、关系结束了、
+# 重抽以后没了：共享的那条照旧留着，主人定照旧留着、收回。30 天没人管：撤回了的接着藏着，别的照旧留着（和冻结事实一样）。
+# 放回来、删掉、收回要撤回、解除撤回小包，走 javmem.share.decide（javmem review --decide 认出是共享的转过去）。
+SHARE_ORIGIN_WITHDRAWN = "share_origin_withdrawn"
+SHARE_ORIGIN_CHANGED = "share_origin_changed"
+SHARE_ORIGIN_GONE = "share_origin_gone"
+SHARE_REPLACED = "replaced"  # 原条被替代了、没了，问着的时候原条又撤回了：那一条这样关掉，换成“原条撤回了”那一条（审阅第 4 条）
+SHARE_REASONS = (SHARE_ORIGIN_WITHDRAWN, SHARE_ORIGIN_CHANGED, SHARE_ORIGIN_GONE)
+_DECISIONS.update({
+    SHARE_ORIGIN_WITHDRAWN: (KEEP_FROZEN, DROP, KEEP_HIDDEN),
+    SHARE_ORIGIN_CHANGED: (KEEP_FROZEN, DROP),
+    SHARE_ORIGIN_GONE: (KEEP_FROZEN, DROP),
+})
+_EXPIRE.update({SHARE_ORIGIN_WITHDRAWN: KEEP_HIDDEN, SHARE_ORIGIN_CHANGED: KEEP_FROZEN, SHARE_ORIGIN_GONE: KEEP_FROZEN})
 
 
 def _claim_id(item: Checked, relation: RelationCheck) -> str:
@@ -173,16 +220,17 @@ def _judge_hold(relation: RelationCheck) -> str | None:
 def _review_type(kind: str, claims: object) -> str:
     """待确认的种类，other 里再分一层：证据都撤回了的冻结事实、冻结关系；同一时刻两个的关系（J4.4）。manual_review 这一种再分出
     纠正的两种（J4.6）：财务投资的纠正先挡住的（correction）、抽取没抽出来的纠正（correction_unmatched）。"""
-    if kind == "other" and isinstance(claims, Mapping) and claims.get("reason") in (EVIDENCE_WITHDRAWN, SAME_TIME):
+    if kind == "other" and isinstance(claims, Mapping) and claims.get("reason") in (EVIDENCE_WITHDRAWN, SAME_TIME, *SHARE_REASONS):
         return str(claims["reason"])
     if kind == MANUAL_REVIEW and isinstance(claims, Mapping) and claims.get("reason") in correct.REASONS:
         return str(claims["reason"])
     return kind
 L5_RULES = {
     "L5-merge": "同一可见范围、主体、属性和值的说法合成一条事实，证据合在一起；值里数的标点留着；值只是一个金额或日期的按统一写法比",
-    "L5-supersede": "同一可见范围、主体、属性，值不同：按每一句，后说的替代先说的；同一时刻的、多值属性的、冻结的不替代；"
+    "L5-supersede": "同一可见范围、主体、属性，值不同：按每一句，后说的替代先说的（同一分钟里同一个包的两条消息照行号）；同一条消息里的、"
+    "多值属性的、冻结的不替代；"
     "外部内容后来说的不替代主人原话说的，进待确认（D204）",
-    "L5-entity": "实体按名字加类型对齐，对不上的按同一可见范围的别名，再按名字里拆出来的叫法、别名表里同组的名字，"
+    "L5-entity": "实体按名字加类型对齐（同一可见范围里用着的），对不上的按同一可见范围的别名，再按名字里拆出来的叫法、别名表里同组的名字，"
     "对上几个的进待确认；泛称不建实体；别名表第二版的组对到标准名算出来的编号，不建实体的名字照泛称办，"
     "按别名找到的候选里去掉记成不是同一个的",
     # 关系（J4.4）：规则编号都以 RELATION_RULE_PREFIX 开头，打分认这几条看这本账是不是写关系的代码写的
@@ -190,7 +238,8 @@ L5_RULES = {
     "两头照事实的实体对齐；一头不建实体（泛称、一个字的名字、别名表里不建实体的）、两头对成同一个的进隔离表",
     f"{RELATION_RULE_PREFIX}-segment": "中间写了结束的，后来又说起是另一段（D115、卡 3 的 D101）；后来说起的开始日子不晚于前一段的"
     "结束，归那一段；说的是现在这一段开始以前就结束了的，另起一段；没写开始日子又说它结束了的，结束日子写法和已经结束的哪一段一样，"
-    "归那一段（J4.6）",
+    "归那一段（J4.6）；外部内容说的不顶掉、不结束主人亲口说的那一段，他说结束了的也不因为外部内容又现行，写的日子也不拿来压他的话，进待确认"
+    "（D204、D322）",
     # J4.6 对话里纠正关系（D7；主人 11-17 选择卡定的五题）
     f"{RELATION_RULE_PREFIX}-correction": "主人在对话里纠正记着的关系（原话、纠正词，软变化优先）：纠正掉的那一段记着是哪一句，原话"
     "没写哪天的结束、开始日子空着；财务投资分区里的先挡住问主人，30 天没人管接着挡着；Bot 当场说错、主人紧接着纠正的不记"
@@ -234,9 +283,10 @@ def writer_options(settings: Settings) -> dict[str, object]:
         from javmem.sources import load_registry  # 只有写了 Bot 名单才要来源登记表
 
         listed = {name_key(name) for bot in lexicon.bots for name in bot.names}
+        # 点名共享用的来源（share: true，H3.4）不是 Bot：小包里只有主人说的一句，javmem 自己写的，不用进 Bot 名单
         missing = sorted(
             source.id for source in load_registry(settings.sources_file).sources.values()
-            if source.channel == "chat" and name_key(source.id) not in listed
+            if source.channel == "chat" and not source.share and name_key(source.id) not in listed
         )
         if missing:
             raise ConfigError(f"来源登记表里出包的 Bot 不在别名表的 Bot 名单里：{'、'.join(missing)}（来源编号）")
@@ -304,6 +354,7 @@ class WriteStats:
     corrections_other: int = 0  # 可以有几条的关系只说了新的那一条，问旧的那一条还算不算、进了待确认的
     chat_answers: int = 0  # 主人在对话里答了 Bot 问的待确认、认出来照答的定了的（D83，J4.6 第 2 段）
     chat_answers_unclear: int = 0  # 答了、编号也对得上，可答的话认不出来的（待确认照旧）
+    asking_dropped: int = 0  # Bot 带编号问主人的那一回里复述这一条待确认、不当证据丢掉的事实和关系（_without_questions）
     packets_done: int = 0
     vectors_filled: int = 0
     stale_claims: int = 0  # 写完的包里以前的窗口这一批已经没有了，只来自它的说法删掉
@@ -313,11 +364,6 @@ class WriteStats:
 
 def _now() -> str:
     return iso(datetime.now(timezone.utc).astimezone())
-
-
-def _claim_order(claim: RelationClaimView) -> tuple[int, str, str]:
-    """关系的说法按说的先后排（和 merge 走一遍的先后一样）。"""
-    return (claim.said_from_epoch, claim.anchor, claim.claim_id)
 
 
 def _moment_of(at: str, like: str) -> str:
@@ -361,8 +407,20 @@ def _position(row: sqlite3.Row) -> dict[str, object]:
     return {"section": section, "line": row["line_no"], "sentence": row["sentence_no"]}
 
 
-def _proof_order(proof: Mapping[str, object]) -> tuple[int, str]:
-    return (int(proof["said_epoch"]), str(proof["sentence_id"]))
+def _proof_order(proof: Mapping[str, object]) -> tuple[object, ...]:
+    """证据那几句按说的先后排：同一分钟里照在哪一行，按数比。"""
+    return (int(proof["said_epoch"]), sentence_order(str(proof["sentence_id"])))
+
+
+# 一组事实的证据里哪一句是谁说的：(事实, 句子) → (origin, 说话人身份, 哪封信：邮件才有)，照证据表（写证据时从原文索引抄的）
+SaidBy = Mapping[tuple[str, str], tuple[str | None, str | None, str | None]]
+
+
+def _place(proof: Mapping[str, object]) -> Place | None:
+    """证据那一句在哪一条消息里（包号、小节、行）。附件、邮件头的没有。"""
+    position = proof.get("position")
+    section, line = (position.get("section"), position.get("line")) if isinstance(position, Mapping) else (None, None)
+    return (str(proof["packet_id"]), section, line) if isinstance(section, int) and isinstance(line, int) else None
 
 
 def _scope_of_row(partitions: str, sensitive: str) -> Scope:
@@ -402,6 +460,63 @@ def _iso_day(text: str, said: date) -> str | None:
     return f"{yyyy:04d}-{month:02d}-{day:02d}" if day else f"{yyyy:04d}-{month:02d}"
 
 
+Thing = tuple[str, str, str]  # 一条关系说的是哪样东西：主体、关系、客体
+
+
+@dataclass(frozen=True)
+class OuterRuling:
+    """主人对外部内容的一句话定过的一回（你说过的关系和外部内容说的对不上，A9）：怎么定的、哪一刻（RULED_AT）、谁定的（30 天没人管的是 auto），
+    定的是哪几样（那一句里说的别的东西不算，H3.23 复核）。order：第几个定的。was：定的时候原来那一边是什么样（active、paused、ended）。"""
+
+    order: int
+    decision: str
+    decided_at: str
+    by: str
+    things: frozenset[Thing]
+    was: str | None = None
+
+    @property
+    def at(self) -> int | None:
+        moment = parse_aware(self.decided_at)
+        return epoch(moment) if moment is not None else None
+
+    @property
+    def his(self) -> bool:
+        """主人点过、答过“用新的”“留原来的”：赢的、输的分得清。"""
+        return self.by == "owner" and self.decision in (KEEP_NEW, KEEP_FROZEN) and self.at is not None
+
+
+@dataclass(frozen=True)
+class _Asked:
+    """Bot 带着编号问主人的一条待确认，问的是哪几样：两边各是哪条关系（和两头的叫法，比对写法），哪条事实（主体，属性、值、文字的比对写法，提到的
+    实体）。拿它认问话里哪几处说法是在复述这一条（_without_questions）。同一句话常常又抽成一条关系、又抽成一条事实，两样互相也认。"""
+
+    things: frozenset[Thing]
+    names: frozenset[str]
+    facts: tuple[tuple[str | None, str, str, str, frozenset[str]], ...]
+
+    def relation(self, subject: str | None, kind: str, target: str | None) -> bool:
+        """这条关系和问的是同一组（托管于、隶属于看主体，负责看客体，别的看两头），或者两头都在问的那条事实里。"""
+        ends = {subject, target}
+        return any(kind == one and (ends == {left, right} or ONE_AT_A_TIME.get(one) == "subject" and subject == left
+                                    or ONE_AT_A_TIME.get(one) == "object" and target == right) for left, one, right in self.things) or any(
+            ends <= entities for *_, entities in self.facts)
+
+    def fact(self, subject: str | None, raw: Mapping[str, object], mentioned: set[str]) -> bool:
+        """这条事实说的是问的那一条的主体，又是同一个属性、同一个值（写在值里、写在文字里都算）、同一句话；或者问的那条关系两头都提到了，又没写
+        值，值就是那两头的名字（“转到东岸证券”也算）：到期日、金额这些顺口说的新情况照收。"""
+        attribute, value, content = (key_text(str(raw.get(name) or "")) for name in ("attribute", "value", "text"))
+        where = value
+        for name in sorted(self.names, key=len, reverse=True):
+            where = where.replace(name, "")
+        return _WHERE.fullmatch(where) is not None and any({left, right} <= mentioned for left, _, right in self.things) or any(
+            subject == whose and (bool(attribute) and attribute == about or content == text or len(was) >= 2 and (value == was or was in content))
+            for whose, about, was, text, _ in self.facts)
+
+
+_WHERE = re.compile("[已经现在目前仍还改转移搬换到往给至由从放存托管于了]*")  # 值里去掉两头的名字，剩下的只有这些字：说的就是在哪家
+
+
 def _message_of(sentence_id: str) -> tuple[str, str, str] | None:
     """句子编号（包号#小节.行.句）是哪一条消息的：(包号, 小节, 行)。认不出的 None。"""
     packet, _, position = sentence_id.partition("#")
@@ -432,15 +547,17 @@ class LedgerWriter:
         它也空着是 finance、investment（correct.strict_partitions：每个写账本的地方读同一个配置，撤回、处理待确认时重算也一样）。
         precheck_on：写的窗口过了进图前检查（javmem.pipeline.precheck，J5.3）：说法记下谁认的（judged_by），转人工的事实写成
         说法（judge_hold），写判事实、转人工的留痕，转人工的进待确认。不给就照 JAVMEM_PRECHECK（撤回、处理待确认时重算也一样）。
-        没开的和以前一字不差。"""
+        没开的和以前一字不差。聊天里一句话算不算回答待确认，照 JAVMEM_CHAT_ANSWERS（answers.enabled，默认不算）。"""
         self.conn = conn
         self.checked_by = checked_by
         self.precheck_on = precheck.enabled() if precheck_on is None else precheck_on
+        self.chat_answers_on = answers.enabled()
         self.owner_names = frozenset(owner_names)
         self.lexicon = lexicon
         self.strict_partitions = frozenset(strict_partitions) if strict_partitions is not None else correct.strict_partitions()
         self.batch_windows: frozenset[str] | None = None  # 这一批的窗口编号，run_write 设；包写完时清它少掉的窗口
         self.touched_entities: set[str] = set()  # 撤回时说法、别名被删过的实体（javmem.withdraw 要看它们的标准名）
+        self.renamed_relations: dict[str, str] = {}  # 重算时换了编号的关系：旧的 → 新的（导回冻结标记时要跟着找，javmem.decisions）
         # 撤回时删掉了出处的别名：(实体, 别名的比对写法)。重新对齐只看这次删掉的出处里有没有标准名（D73 第 18 条）
         self.lost_names: set[tuple[str, str]] = set()
         self.extracted_by = extracted_by
@@ -456,6 +573,13 @@ class LedgerWriter:
         self._answer_ids: frozenset[str] | None = None
         # 有没有没处理的、进图前检查转人工的事实（J5.3）：关掉以后重写窗口，开着时留下的要清（审阅第 7 条；待确认表改了就作废）
         self._fact_holds_open: bool | None = None
+        # 主人定过的“你说过的关系和外部内容说的对不上”（A9），按外部那一句的指纹；有没有还没定的（待确认表改了就作废）
+        self._outer_lines: dict[tuple[str, str], list[OuterRuling]] | None = None
+        self._outer_things: set[Thing] = set()  # 上面那几回定的是哪几样东西：别的东西不用一句一句去认
+        self._fact_rulings: dict[str, dict[str, tuple[str, int, str]]] | None = None  # _rulings_on：事实 → 和它对不上的原值各是怎么定的（D322）
+        self.entity_moves: Mapping[str, str] = {}  # 正在合并的实体：旧编号 → 新编号（javmem.merging，跳转表最后才写）
+        self._redirects: dict[str, str] | None = None  # 合并过的实体跳到哪个编号（_entity_now）
+        self._relation_conflicts_open: bool | None = None
         if register:
             self._register_rules()
 
@@ -519,6 +643,9 @@ class LedgerWriter:
                 return False
             affected, touched, identities = self._clear_window(item)
             keys, ambiguous = self._entities(item, now)
+            item = self._without_questions(item, keys)
+            check = item.check
+            assert check is not None
             self.moved_facts = set()
             for fact in check.facts:
                 # 进图前检查转人工的（J5.3，只有开了才有）也写成说法，事实记成待确认；主人定过不要的照旧进隔离表
@@ -532,11 +659,13 @@ class LedgerWriter:
                 if hold is not None:
                     self.moved_facts.add((window.window_id, fact.index))
             identities |= self._relation_claims(item, keys, now)
+            # D83：主人在对话里答了 Bot 问的哪一条待确认，认得出就照答的定。先认回答，再照这个窗口的说法重算：“不用改，还在海港银行”这一句
+            # 自己也说了原来那一家，先算的话待确认就当“又有人说了一遍”收掉了，答的没处记，下一封又问（D322 的复核，中1）。也排在“抽取
+            # 没抽出来的纠正”前面：回答那一句又是否定的（“对，改吧，他根本没负责过”），定完那一条已经结束了，不再对上它多问一条（第 2 段
+            # 审阅第 3 条）
+            self._chat_answers(item, now)
             self._refresh(affected, vectors, ambiguous, now)
             self._refresh_relations(identities, ambiguous, now)
-            # D83：主人在对话里答了 Bot 问的哪一条待确认，认得出就照答的定。排在“抽取没抽出来的纠正”前面：回答那一句又是否定
-            # 的（“对，改吧，他根本没负责过”），定完那一条已经结束了，不再对上它多问一条（第 2 段审阅第 3 条）
-            self._chat_answers(item, now)
             self._unmatched_corrections(item, now)  # J4.6：抽取没抽出来的纠正，对得上唯一一条的进待确认
             self._other_corrections(item, now)  # 可以有几条的关系只说了新的那一条：问旧的那一条还算不算（复核 K12）
             self._reapply_kept(item, now)  # 主人认过“不算了”的、那一句在这个窗口里的：照它结束（排在两种问话改指以后）
@@ -549,6 +678,96 @@ class LedgerWriter:
             self._mark_done(done)
         self.stats.windows += 1
         return True
+
+    def _without_questions(self, item: Checked, keys: Mapping[str, str | None]) -> Checked:
+        """Bot 带着待确认编号问主人的那一回（一次回复拆成几条发的都算，answers.asking_turn），里头复述这一条待确认的几处说法不当证据：“货代
+        来信说 12-09 到港，要照来信改吗？（待确认 Q……）”，前一句抽出来就是“Bot 说 12-09”，主人还没答，账就先照邮件改了、待确认也收了
+        （D322 的复核，严1）。顺口说的别的事照收。问和答合起来抽成一处的，只去掉问的那几句。编号认不出是哪一条的（有一包晚到，整本重建以后
+        编号变了；那一条早不用问了）：账上已经有的那一条说法（_known），不当证据。去掉了几条记在 stats.asking_dropped。"""
+        window, check = item.window, item.check
+        assert check is not None
+        asked: dict[str, list[_Asked | None]] = {}  # 问的那几句 → 问的是哪几样；编号认不出的是 None
+        for packet_id, revision in sorted({(line.packet_id, line.revision) for line in window.targets}) if window.channel == "chat" else ():
+            if self.conn.execute("SELECT 1 FROM raw_sentences WHERE packet_id = ? AND revision = ? AND text LIKE '%待确认%' LIMIT 1",
+                                 (packet_id, revision)).fetchone() is None:
+                continue
+            messages = self._said_messages(packet_id, revision)
+            for index, message in enumerate(messages):
+                if message.role != ROLE_BOT or not (codes := answers.find_codes(message.text)):
+                    continue
+                about = self._asked_about(codes)
+                for one in answers.asking_turn(messages, index):
+                    for sentence in one.sentences:
+                        asked.setdefault(sentence, []).append(about)
+        if not asked:
+            return item
+
+        def rest(proofs: Sequence[Proof], retold: Callable[[_Asked], bool], known: Callable[[], bool]) -> list[Proof]:
+            return [proof for proof in proofs
+                    if not any(known() if about is None else retold(about) for about in asked.get(proof.sentence_id, ()))]
+
+        facts, relations = [], []
+        for fact in check.facts:
+            raw = fact.raw
+            subject = keys.get(str(raw.get("subject")))
+            mentioned = {entity for role in raw.get("entities") or [] if isinstance(role, Mapping)  # type: ignore[attr-defined]
+                         and (entity := keys.get(str(role.get("key")))) is not None} | ({subject} if subject is not None else set())
+            proofs = rest(fact.proofs, lambda about: about.fact(subject, raw, mentioned), lambda: self._known_fact(window.scope, subject, fact))
+            if proofs or not fact.proofs:
+                facts.append(fact if len(proofs) == len(fact.proofs) else replace(fact, proofs=proofs))
+            else:
+                self.stats.asking_dropped += 1
+        for relation in check.relations:
+            raw = relation.raw
+            thing = (keys.get(str(raw.get("subject"))), str(raw.get("relation")), keys.get(str(raw.get("object"))))
+            proofs = rest(relation.proofs, lambda about: about.relation(*thing), lambda: self._known_relation(window.scope, *thing))
+            if proofs or not relation.proofs:
+                relations.append(relation if len(proofs) == len(relation.proofs) else replace(relation, proofs=proofs))
+            else:
+                self.stats.asking_dropped += 1
+        return replace(item, check=replace(check, facts=facts, relations=relations))
+
+    def _known_fact(self, scope: Scope, subject: str | None, fact: FactCheck) -> bool:
+        """账上已经有这一条事实（这个窗口上回写的不算，那几处刚清掉；_without_questions）。"""
+        raw = fact.raw
+        attribute, value, content = (str(raw.get(name) or "").strip() for name in ("attribute", "value", "text"))
+        said = min(proof.said_at for proof in fact.proofs).date()
+        return self.conn.execute(
+            "SELECT 1 FROM facts AS f WHERE withdrawn_at IS NULL AND fact_id = ? AND EXISTS (SELECT 1 FROM fact_claims AS c"
+            " WHERE c.fact_id = f.fact_id)", (fact_id_of(merge_key(scope, subject, attribute or None, value or None, content, said=said)),),
+        ).fetchone() is not None
+
+    def _known_relation(self, scope: Scope, subject: str | None, kind: str, target: str | None) -> bool:
+        """账上已经有这一条关系（这个窗口上回写的不算；_without_questions）。"""
+        return self.conn.execute(
+            "SELECT 1 FROM relations AS r WHERE relation_type = ? AND scope_partitions = ? AND scope_sensitive = ? AND withdrawn_at IS NULL"
+            " AND subject_entity_id = ? AND object_entity_id = ? AND EXISTS (SELECT 1 FROM relation_claims AS c WHERE c.relation_id ="
+            " r.relation_id) LIMIT 1", (kind, _json(list(scope.partitions)), _json(list(scope.sensitive)), subject, target),
+        ).fetchone() is not None
+
+    def _asked_about(self, codes: Collection[str]) -> _Asked | None:
+        """这几个编号的待确认问的是哪几样（两边各是哪条关系、哪条事实）。有一个编号认不出是哪一条的返回 None。"""
+        self.fill_codes()
+        relation_ids, fact_ids, identities = set(), set(), set()
+        for code in codes:
+            row = self.conn.execute("SELECT kind, claims FROM review_queue WHERE code = ? ORDER BY review_id DESC LIMIT 1", (code,)).fetchone()
+            claims = json.loads(row["claims"]) if row is not None else None
+            if not isinstance(claims, dict):
+                return None
+            for value in (*(claims.get(name) for name in ("frozen", "new", "relation", "fact", "old")), *(claims.get("relations") or ())):
+                if isinstance(value, str) and value:
+                    (relation_ids if value.startswith("R") else fact_ids).add(value)
+            identities |= self._review_keys(_review_type(row["kind"], claims), claims)
+        things = {str(row[0]): (str(row[1]), str(row[2]), str(row[3])) for column, values in (("relation_id", relation_ids), ("identity_key", identities))
+                  for row in self.conn.execute("SELECT relation_id, subject_entity_id, relation_type, object_entity_id FROM relations"
+                                               f" WHERE {column} IN (SELECT value FROM json_each(?))", (_json(sorted(values)),)).fetchall()}
+        names = {key_text(name) for relation_id in things for name in self._side_names(relation_id)}
+        facts = [(row["subject_entity_id"], key_text(row["attribute"]), key_text(row["value"]), key_text(row["content"]),
+                  frozenset(self._fact_entities(row["fact_id"])))
+                 for row in self.conn.execute("SELECT fact_id, subject_entity_id, attribute, value, content FROM facts"
+                                              " WHERE fact_id IN (SELECT value FROM json_each(?))", (_json(sorted(fact_ids)),))]
+        return None if (relation_ids or fact_ids or identities) and not things and not facts else _Asked(
+            frozenset(things.values()), frozenset(names - {""}), tuple(facts))
 
     def already_written(self, item: Checked) -> bool:
         """这个窗口已经用同一个结果库的键、同一种核法（L4 的版本，加没加模型复核、复核用的哪个模型）、同一个抽取
@@ -565,6 +784,13 @@ class LedgerWriter:
     def mark_done(self, done: Iterable[tuple[str, int]]) -> None:
         with transaction(self.conn):
             self._mark_done(done)
+
+    def rolled_back(self, counted: WriteStats) -> None:
+        """一个窗口写到一半出错、它的事务撤掉了以后（H3.23 A6）：数也回到写它以前（counted 是那时抄的一份），从待确认表算出来
+        记着的几样作废，后面的窗口不照着没写进去的判。"""
+        for name, value in vars(counted).items():  # run_write 的 WriteRun 拿的就是这一个对象，不能换一个新的
+            setattr(self.stats, name, value)
+        self.reviews_changed()
 
     def _mark_done(self, done: Iterable[tuple[str, int]]) -> None:
         """包改成 done。batch_windows 给了（run_write 给），同一个事务里把这个包以前的、这一批里已经没有的窗口清掉：
@@ -780,7 +1006,7 @@ class LedgerWriter:
                 touched |= _relation_claim_entities(row)
                 others |= {proof["packet_id"] for proof in proofs} - {packet_id}
         rows = self.conn.execute(
-            "SELECT DISTINCT v.alias_id, a.entity_id, a.alias_key FROM evidence AS v JOIN aliases AS a USING (alias_id)"
+            "SELECT DISTINCT v.alias_id, a.entity_id, a.alias_key, v.window_id FROM evidence AS v JOIN aliases AS a USING (alias_id)"
             " WHERE v.packet_id = ? AND v.revision = ? AND v.alias_id IS NOT NULL",
             (packet_id, revision),
         ).fetchall()
@@ -789,7 +1015,9 @@ class LedgerWriter:
         )
         self._drop_bare_aliases(row["alias_id"] for row in rows)
         touched |= {row["entity_id"] for row in rows}
-        self.lost_names |= {(row["entity_id"], row["alias_key"]) for row in rows}
+        # 点名共享的小包给的出处（H3.4）不算丢了的名字：共享以前这个名字本来就没有这个出处，收回共享、原条撤回藏起来时
+        # 不该让原条那边的人改名、用到它的包改回排队（审阅第 3 条）
+        self.lost_names |= {(row["entity_id"], row["alias_key"]) for row in rows if not _shared_window(row["window_id"])}
         self.conn.execute("DELETE FROM quarantine WHERE packet_id = ? AND revision = ?", (packet_id, revision))
         # 抽取没抽出来的纠正（J4.6）那一句在这个包里的：认过的那一条重算——那一句不在了（撤回、换了）就不再照它结束；新版本
         # 还是那一句的，写到那个窗口时再照它结束。没处理的：整包撤回的删掉；包重发的留着，写新版本时照常认（还对得上的
@@ -918,7 +1146,7 @@ class LedgerWriter:
         aliases: list[str] = []
         for chunk in _chunks(ids):
             rows = self.conn.execute(
-                "SELECT v.evidence_id, v.alias_id, v.sentence_id, v.packet_id, v.revision, a.entity_id, a.alias_key"
+                "SELECT v.evidence_id, v.alias_id, v.sentence_id, v.packet_id, v.revision, a.entity_id, a.alias_key, v.window_id"
                 f" FROM evidence AS v JOIN aliases AS a USING (alias_id) WHERE v.alias_id IS NOT NULL AND v.sentence_id IN ({_marks(chunk)})",
                 chunk,
             ).fetchall()
@@ -927,7 +1155,8 @@ class LedgerWriter:
                     self.conn.execute("DELETE FROM evidence WHERE evidence_id = ?", (row["evidence_id"],))
                     aliases.append(row["alias_id"])
                     touched.add(row["entity_id"])
-                    self.lost_names.add((row["entity_id"], row["alias_key"]))
+                    if not _shared_window(row["window_id"]):  # 点名共享给的出处不算丢了的名字（同 remove_revision）
+                        self.lost_names.add((row["entity_id"], row["alias_key"]))
         self._drop_bare_aliases(aliases)
         for sentence_id in ids:  # 隔离的 payload 是 L3 的原样，引文就在里面
             self.conn.execute("DELETE FROM quarantine WHERE instr(payload, ?) > 0", (json.dumps(sentence_id, ensure_ascii=False),))
@@ -1427,7 +1656,7 @@ class LedgerWriter:
                 continue
             entity_id = entity_id_of(entity_type, key)
             parts = name_parts(name, entity_type)
-            if self.conn.execute("SELECT 1 FROM entities WHERE entity_id = ?", (entity_id,)).fetchone() is None:
+            if not self._used_in(entity_id, scope):  # 这个范围里还没用着：和没建过一样，先照这个范围的别名找
                 candidates = self._alias_candidates(key, entity_type, item.window.scope)
                 if not candidates:
                     candidates = self._other_name_candidates(key, parts, entity_type, item.window.scope)
@@ -1435,12 +1664,12 @@ class LedgerWriter:
                 if len(candidates) == 1:
                     entity_id = candidates[0]
                 else:
-                    self.conn.execute(
-                        "INSERT INTO entities (entity_id, canonical_name, type, created_at, updated_at, name_key)"
+                    cursor = self.conn.execute(  # 别的范围里先有了同名的，用的是同一行
+                        "INSERT OR IGNORE INTO entities (entity_id, canonical_name, type, created_at, updated_at, name_key)"
                         " VALUES (?, ?, ?, ?, ?, ?)",
                         (entity_id, name, entity_type, now, now, key),
                     )
-                    self.stats.entities_created += 1
+                    self.stats.entities_created += cursor.rowcount
                     if candidates:
                         self._ambiguous(entity_id, name, entity_type, candidates, item.window, now)
             if self._open_ambiguity(entity_id, scope):
@@ -1509,6 +1738,29 @@ class LedgerWriter:
         )
         self.stats.entities_created += cursor.rowcount
         return entity_id
+
+    def _used_in(self, entity_id: str, scope: Scope) -> bool:
+        """这个可见范围里用着这个实体没有：有它的事实、关系、别名的出处，或者没处理的歧义（和 _drop_orphan_entities 留不留一个
+        实体看的一样，只是只看这个范围的）。实体照名字算编号，几个范围共用一行：只在别的范围里有的，当这里没有，不然看不到的
+        一包话先用了同一个名字，就能把这边按别名认出来的一个人拆成两个（D30；H3.23 A3）。"""
+        mine = (entity_id, _json(list(scope.partitions)), _json(list(scope.sensitive)))
+        if self.conn.execute(
+            "SELECT 1 FROM facts WHERE subject_entity_id = ?1 AND scope_partitions = ?2 AND scope_sensitive = ?3"
+            " UNION ALL SELECT 1 FROM fact_entities AS x JOIN facts AS f ON f.fact_id = x.fact_id"
+            " WHERE x.entity_id = ?1 AND f.scope_partitions = ?2 AND f.scope_sensitive = ?3"
+            " UNION ALL SELECT 1 FROM relations WHERE subject_entity_id = ?1 AND scope_partitions = ?2 AND scope_sensitive = ?3"
+            " UNION ALL SELECT 1 FROM relations WHERE object_entity_id = ?1 AND scope_partitions = ?2 AND scope_sensitive = ?3"
+            " UNION ALL SELECT 1 FROM relations WHERE org_entity_id = ?1 AND scope_partitions = ?2 AND scope_sensitive = ?3"
+            " LIMIT 1",
+            mine,
+        ).fetchone():
+            return True
+        rows = self.conn.execute(
+            "SELECT DISTINCT p.partitions, p.sensitive FROM aliases AS a JOIN evidence AS v ON v.alias_id = a.alias_id"
+            " JOIN packets AS p ON p.packet_id = v.packet_id AND p.revision = v.revision WHERE a.entity_id = ?",
+            (entity_id,),
+        ).fetchall()
+        return any(_scope_of_row(row["partitions"], row["sensitive"]) == scope for row in rows) or self._open_ambiguity(entity_id, scope)
 
     def _alias_candidates(self, key: str, entity_type: str, scope: Scope) -> list[str]:
         """按别名找实体：只认出处和这个窗口可见范围一样的别名（D30：看不到的内容不能把两个叫法连起来）。"""
@@ -1733,6 +1985,549 @@ class LedgerWriter:
         self.stats.claims += 1
         return fact_id
 
+    # ---------- 点名共享（H3.4，javmem.share）：照主人点头的那一份直接写说法，不经 L3 ----------
+
+    def write_share_fact(
+        self,
+        *,
+        share_id: int,
+        packet_id: str,
+        revision: int,
+        content: str,
+        subject: str | None,
+        attribute: str | None,
+        value: str | None,
+        occurred_at: str | None,
+        time_precision: str,
+        entities: Sequence[tuple[str, str]],
+        names: Sequence[tuple[str, str]],
+        vectors: Mapping[str, bytes],
+        now: str,
+    ) -> str:
+        """共享出去的一条事实（D256 第 4 节 C）：小包（来源登记 share: true，收进来只进原文层）里的句子当证据，照主人点头的
+        那一份写一处说法，再照现成的那一套算事实、判新旧、写证据、向量。不自己开事务（javmem.share 把它和共享清单放在一个
+        事务里）。返回事实编号。
+
+        - 范围就是小包的范围（通用区、不带标记）：和原条不在一个范围，编号照通用区算，和原条不是一条；
+        - 实体照原条的编号（entities：(实体, 角色)），不按名字重新对：按名字对只认同一范围里的别名（D30），对不到原条的人。
+          主人在卡上认了这几个名字就是这几个人，所以 names（(实体, 名字)）记成别名，出处是小包里写着这个名字的那一句：
+          通用区的身份按出处看得到这些名字，看不到原条那边的别的叫法；
+        - 说法的窗口编号、结果库的键写 share:共享编号，抽取写 owner-share：重写窗口、按窗口清、合并工具都认不到它，
+          只有撤回这个小包（收回共享、原条撤回时藏起来）删得掉它。"""
+        sentences = self.conn.execute(
+            "SELECT s.* FROM raw_sentences AS s JOIN packets AS p ON p.packet_id = s.packet_id AND p.revision = s.revision"
+            " WHERE s.packet_id = ? AND s.revision = ? AND p.state = 'current' AND p.withdrawn_at IS NULL"
+            " AND s.withdrawn_at IS NULL ORDER BY s.id",
+            (packet_id, revision),
+        ).fetchall()
+        if not sentences:
+            raise sqlite3.IntegrityError("共享的小包不在原文索引里，或者撤回了")
+        window_id = f"{SHARE_WINDOW_PREFIX}{share_id}"
+        for entity_id, name in names:
+            self._share_alias(sentences, entity_id, name, window_id, now)
+        proofs = []
+        for row in sentences:
+            said = parse_aware(str(row["said_at"]))
+            proofs.append(
+                {
+                    "sentence_id": row["sentence_id"],
+                    "packet_id": packet_id,
+                    "revision": revision,
+                    "quote": row["text"],
+                    "position": _position(row),
+                    "said_at": iso(said),
+                    "said_epoch": epoch(said),
+                    "speaker": row["speaker"],
+                    "speaker_role": row["speaker_role"],
+                }
+            )
+        proofs.sort(key=_proof_order)
+        scope = _scope_of_row(*self.conn.execute(
+            "SELECT partitions, sensitive FROM packets WHERE packet_id = ? AND revision = ?", (packet_id, revision)
+        ).fetchone())
+        said_day = parse_aware(str(proofs[0]["said_at"])).date()
+        key = merge_key(scope, subject, attribute, value, content, said=said_day)
+        fact_id = fact_id_of(key)
+        self.conn.execute(
+            "INSERT OR IGNORE INTO facts (fact_id, content, status, scope_partitions, scope_sensitive, created_at, updated_at,"
+            " merge_key, group_key) VALUES (?, ?, 'inferred', ?, ?, ?, ?, ?, ?)",
+            (fact_id, content, _json(list(scope.partitions)), _json(list(scope.sensitive)), now, now, key,
+             group_key(scope, subject, attribute)),
+        )
+        first, last = proofs[0], proofs[-1]
+        roles = dict.fromkeys([(subject, "subject")] if subject is not None else [])
+        roles.update(dict.fromkeys((entity_id, role) for entity_id, role in entities if role in ("subject", "object", "mention")))
+        self.conn.execute(
+            "INSERT INTO fact_claims (claim_id, fact_id, window_id, cache_key, extracted_by, l4_version, content,"
+            " subject_entity_id, attribute, value, occurred_at, time_precision, certainty, status, speaker, speaker_role,"
+            " said_from, said_from_epoch, said_to, said_to_epoch, proofs, entities, notes, created_at, attributed_to,"
+            " soft_sentence, judge_hold, judged_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'stated', 'verified', ?, ?, ?, ?,"
+            " ?, ?, ?, ?, '[]', ?, ?, NULL, NULL, NULL)",
+            (
+                f"{window_id}#0",
+                fact_id,
+                window_id,
+                f"{SHARE_CHECKED_BY}:{share_id}",
+                SHARE_EXTRACTED_BY,
+                SHARE_CHECKED_BY,
+                content,
+                subject,
+                attribute,
+                value,
+                occurred_at,
+                time_precision,
+                first["speaker"],
+                first["speaker_role"],
+                first["said_at"],
+                first["said_epoch"],
+                last["said_at"],
+                last["said_epoch"],
+                _json(proofs),
+                _json([{"entity_id": entity_id, "role": role} for entity_id, role in roles]),
+                now,
+                OWNER_NAME,
+            ),
+        )  # 谁认的（judged_by）空着：说法那一栏只收 local、llm；算事实是谁认的时，共享写的说法算主人认的（_judged_of）
+        self.stats.claims += 1
+        self._refresh({fact_id}, vectors, set(), now)
+        self.fill_codes()  # 判新旧时进了待确认的（通用区里和冻结的冲突这类）记下编号
+        return fact_id
+
+    def write_share_relation(
+        self,
+        *,
+        share_id: int,
+        packet_id: str,
+        revision: int,
+        subject: str,
+        relation_type: str,
+        target: str,
+        kinship: str | None,
+        state: str,
+        valid_from: str | None,
+        valid_to: str | None,
+        valid_from_precision: str,
+        valid_to_precision: str,
+        names: Sequence[tuple[str, str]],
+        now: str,
+    ) -> str:
+        """共享出去的一条关系（第 5 步）：照 write_share_fact，证据是小包里的句子，两头照原条的实体，照主人点头的那一份写一处
+        关系的说法（主体、关系、客体、亲属的具体说法、状态、开始结束的日子），再照现成的那一套算关系（分段、证据、来源、
+        判新旧）。不自己开事务。返回这一处说法现在挂在哪条关系上。"""
+        sentences = self.conn.execute(
+            "SELECT s.* FROM raw_sentences AS s JOIN packets AS p ON p.packet_id = s.packet_id AND p.revision = s.revision"
+            " WHERE s.packet_id = ? AND s.revision = ? AND p.state = 'current' AND p.withdrawn_at IS NULL"
+            " AND s.withdrawn_at IS NULL ORDER BY s.seq",
+            (packet_id, revision),
+        ).fetchall()
+        if not sentences:
+            raise sqlite3.IntegrityError("共享的小包不在原文索引里，或者撤回了")
+        window_id = f"{SHARE_WINDOW_PREFIX}{share_id}"
+        for entity_id, name in names:
+            self._share_alias(sentences, entity_id, name, window_id, now)
+        proofs = []
+        for row in sentences:
+            said = parse_aware(str(row["said_at"]))
+            proofs.append({"sentence_id": row["sentence_id"], "packet_id": packet_id, "revision": revision, "quote": row["text"],
+                           "position": _position(row), "said_at": iso(said), "said_epoch": epoch(said),
+                           "speaker": row["speaker"], "speaker_role": row["speaker_role"]})
+        proofs.sort(key=_proof_order)
+        scope = _scope_of_row(*self.conn.execute(
+            "SELECT partitions, sensitive FROM packets WHERE packet_id = ? AND revision = ?", (packet_id, revision)
+        ).fetchone())
+        identity = relation_identity(scope, subject, relation_type, target, kinship=kinship)
+        first, last = proofs[0], proofs[-1]
+        existing = self.conn.execute(
+            "SELECT r.relation_id FROM relations AS r WHERE r.identity_key = ? AND r.frozen = 0"
+            " AND EXISTS (SELECT 1 FROM relation_claims AS c WHERE c.relation_id = r.relation_id) ORDER BY r.relation_id LIMIT 1",
+            (identity,),
+        ).fetchone()
+        if existing is not None:
+            relation_id = str(existing[0])
+        else:
+            key = relation_merge_key(identity, str(first["sentence_id"]))
+            relation_id = relation_id_of(key)
+            self.conn.execute(
+                "INSERT OR IGNORE INTO relations (relation_id, subject_entity_id, relation_type, object_entity_id, kinship,"
+                " state, status, scope_partitions, scope_sensitive, merge_key, identity_key, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, 'active', 'inferred', ?, ?, ?, ?, ?, ?)",
+                (relation_id, subject, relation_type, target, kinship, _json(list(scope.partitions)), _json(list(scope.sensitive)),
+                 key, identity, now, now),
+            )
+        claim_id = f"{window_id}#0"
+        self.conn.execute(
+            "INSERT INTO relation_claims (claim_id, relation_id, window_id, cache_key, extracted_by, l4_version,"
+            " subject_entity_id, relation_type, object_entity_id, kinship, state, valid_from, valid_to,"
+            " valid_from_precision, valid_to_precision, certainty, status, speaker, speaker_role, attributed_to,"
+            " said_from, said_from_epoch, said_to, said_to_epoch, proofs, notes, created_at, identity_key, paused_at,"
+            " paused_at_precision, soft_sentence, judge_hold, correction, judged_by)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'stated', 'verified', ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, NULL,"
+            " 'unknown', NULL, NULL, NULL, NULL)",
+            (
+                claim_id, relation_id, window_id, f"{SHARE_CHECKED_BY}:{share_id}", SHARE_EXTRACTED_BY, SHARE_CHECKED_BY,
+                subject, relation_type, target, kinship, state, valid_from, valid_to, valid_from_precision, valid_to_precision,
+                first["speaker"], first["speaker_role"], OWNER_NAME, first["said_at"], first["said_epoch"], last["said_at"],
+                last["said_epoch"], _json(proofs), now, identity,
+            ),
+        )  # 谁认的空着（同 write_share_fact）：算关系是谁认的时，共享写的说法算主人认的
+        self.stats.relation_claims += 1
+        self._refresh_relations({identity}, set(), now)
+        self.fill_codes()
+        found = self.conn.execute("SELECT relation_id FROM relation_claims WHERE claim_id = ?", (claim_id,)).fetchone()
+        return str(found[0]) if found is not None else relation_id
+
+    def _share_alias(self, sentences: Sequence[sqlite3.Row], entity_id: str, name: str, window_id: str, now: str) -> None:
+        """共享带出去的一个名字记成别名，出处是小包里写着它的第一句（照比对写法找，宁可少认，
+        照 javmem.names.name_spans：“email”“Mai2026年”里的 Mai 都不算）。找不到不记。"""
+        needle, _ = fold_map(name)
+        if not needle or not usable_alias(name):
+            return
+        for row in sentences:
+            spans = name_spans(str(row["text"]), needle)
+            if not spans:
+                continue
+            start, end = spans[0]
+            key = name_key(name)
+            alias_id = alias_id_of(entity_id, key)
+            cursor = self.conn.execute(
+                "INSERT OR IGNORE INTO aliases (alias_id, entity_id, alias, status, created_at, alias_key)"
+                " VALUES (?, ?, ?, 'verified', ?, ?)",
+                (alias_id, entity_id, name, now, key),
+            )
+            self.stats.aliases_created += cursor.rowcount
+            existing = self.conn.execute(
+                "SELECT alias_id FROM aliases WHERE alias_id = ? OR (entity_id = ? AND alias = ?) ORDER BY alias_id = ? DESC",
+                (alias_id, entity_id, name, alias_id),
+            ).fetchone()
+            if existing is None:
+                return
+            self.conn.execute(
+                "INSERT OR IGNORE INTO evidence (alias_id, packet_id, revision, sentence_id, quote, position, created_at, window_id,"
+                " source, origin, speaker_role, sentence_hash, message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    existing["alias_id"],
+                    row["packet_id"],
+                    row["revision"],
+                    row["sentence_id"],
+                    str(row["text"])[start:end],
+                    _json(_position(row)),
+                    now,
+                    window_id,
+                    *self._evidence_meta(row["packet_id"], row["revision"], row["sentence_id"]),
+                ),
+            )
+            return
+
+    # ---------- 点名共享：跟着原条（H3.4，主人 12-09 第 2 件） ----------
+
+    def follow_shares(self, now: str) -> list[str]:
+        """共享着的每一条看一眼原条（撤回、彻底删除、写账、处理待确认、合并、每天的提醒以后都调；没有共享的只跑一句）：
+
+        - 原条没了或者藏起来了、它共享那时的证据句又都撤回了：原条撤回了。小包跟着撤回（照撤回的规矩删掉共享出去的那条、
+          带出去的名字），共享清单记成藏着，进待确认（放回来、删掉、接着藏着）；
+        - 原条靠别的包还在，可它共享那时的证据句有撤回了的，现在说的又和共享出去的那句不一样了（H3.23 B3）：共享出去的那句照的是撤回了
+          的话，别处都查不到了，一样藏起来、进待确认。主人改写过的那句看不出照的是哪几句，有撤回了的就算；
+        - 原条没了、证据没撤回（重抽、包重发以后编号变了）：照证据的指纹在原条那个范围里认回来；认不出的进待确认
+          （照旧留着、收回），共享的那条照旧留着；
+        - 原条被替代了（关系结束了，第 5 步）：照旧留着，进待确认。主人定过照旧留着的，同一个样子不再问；主人放回来过的
+          （主人担保了）不再跟。
+        共享清单和账本也在这里对上（审阅第 1、7 条：别让“清单说收回了、别的 Bot 还看得到”这种样子留着）：
+        - 共享着、小包却撤回了的（有人直接撤回了小包、恢复备份时照撤回清单又撤了一遍）、原条又没撤回：记成收回了；
+        - 共享着、说法却没了、小包那几句也撤回了的（有人按事实撤回了共享出去的那条）：记成收回了；
+        - 没写完的（小包收了、说法没写）：原条撤回了、小包撤回了，都作罢，记成收回了；
+        - 收回了、彻底删除了、藏着的，小包还看得到的（以前断在中间的收回、断在中间的放回来）：小包撤回。
+        不自己开事务。返回这一次跟着撤回的小包（撤回命令后面清结果库、向量、问答日志时带着它们）。"""
+        exists = self.conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'shares'").fetchone()
+        if exists is None:
+            return []
+        hidden: list[str] = []
+        asked = False
+        for share in self.conn.execute("SELECT * FROM shares WHERE state = 'active' ORDER BY share_id").fetchall():
+            followed = json.loads(share["followed"] or "{}")
+            packet_gone = not self._share_packet_live(share)
+            if packet_gone or not self._share_claim_live(share):
+                origin = self._share_origin(share)
+                if followed.get("vouched") or not (
+                    (origin is None or origin["withdrawn_at"] is not None) and self._origin_withdrawn(share)
+                ):
+                    # 小包、或者共享出去的那条被直接撤回了，原条又没撤回（或者主人担保过）：收回了
+                    self._share_undone(share, now)
+                    continue
+            if followed.get("vouched"):
+                continue
+            origin = self._share_origin(share)
+            if origin is None or origin["withdrawn_at"] is not None:
+                if self._origin_withdrawn(share):
+                    packet = self._hide_share(share, now)
+                    asked = True
+                    if packet is not None:
+                        hidden.append(packet)
+                    continue
+                if origin is None:
+                    origin = self._relink_origin(share, now)
+                if origin is None or origin["withdrawn_at"] is not None:
+                    asked |= self._ask_share(share, SHARE_ORIGIN_GONE, {"gone": share["origin_id"]}, followed, now)
+                    continue
+            if self._origin_withdrawn(share, any) and not self._share_still_said(share, origin):
+                packet = self._hide_share(share, now, partly=True)
+                asked = True
+                if packet is not None:
+                    hidden.append(packet)
+                continue
+            ended = origin["superseded_by"] or (origin["state"] if "state" in origin.keys() and origin["state"] == "ended" else None)
+            if ended:
+                asked |= self._ask_share(share, SHARE_ORIGIN_CHANGED, {"changed": str(ended)}, followed, now)
+        for share in self.conn.execute("SELECT * FROM shares WHERE state = 'pending' ORDER BY share_id").fetchall():
+            # 没写完的：原条撤回了就作罢（不再共享出去），小包被撤回了也作罢
+            if self._origin_withdrawn(share) or self._share_packet_withdrawn(share):
+                self._share_undone(share, now)
+        for share in self.conn.execute(
+            "SELECT * FROM shares WHERE state IN ('undone', 'purged', 'hidden') ORDER BY share_id"
+        ).fetchall():
+            packet = self._withdraw_share_packet(share, now)  # 断在中间的收回、放回来：小包还看得到的撤回
+            if packet is not None:
+                hidden.append(packet)
+            if share["state"] == "hidden" and self._replace_share_reviews(share, now):  # 老代码留下的，见 _hide_share
+                asked |= self._ask_share(share, SHARE_ORIGIN_WITHDRAWN, {"origin": share["origin_id"]}, {}, now)
+        if asked:  # 新进的待确认当时就记下编号（D83）；没进的一句都不多跑
+            self.fill_codes()
+        return hidden
+
+    def _share_undone(self, share: sqlite3.Row, now: str) -> None:
+        """记成收回了；这一条共享开着的待确认没什么要定的了，照“删掉”关掉（decided_by auto）。主人正在用 review --decide
+        收回的那一条也是这里先关的，主人那一下接着记成主人定的（close_share_review 认这种）。"""
+        self.conn.execute("UPDATE shares SET state = 'undone', undone_at = ?, updated_at = ? WHERE share_id = ?",
+                          (now, now, share["share_id"]))
+        for review in self.conn.execute(
+            "SELECT review_id FROM review_queue WHERE kind = 'other' AND decided_at IS NULL AND json_extract(claims, '$.share') = ?",
+            (int(share["share_id"]),),
+        ).fetchall():
+            self.close_share_review(int(review["review_id"]), DROP, now, by="auto", done=True)
+
+    def _share_packet_live(self, share: sqlite3.Row) -> bool:
+        """小包现行、没撤回，至少还有一句没撤回。"""
+        return self.conn.execute(
+            "SELECT 1 FROM raw_sentences AS s JOIN packets AS p ON p.packet_id = s.packet_id AND p.revision = s.revision"
+            " WHERE s.packet_id = ? AND p.state = 'current' AND p.withdrawn_at IS NULL AND s.withdrawn_at IS NULL LIMIT 1",
+            (share["packet_id"],),
+        ).fetchone() is not None
+
+    def _share_packet_withdrawn(self, share: sqlite3.Row) -> bool:
+        return self.conn.execute(
+            "SELECT 1 FROM withdrawn_packets WHERE packet_id = ?1 UNION ALL SELECT 1 FROM packets WHERE packet_id = ?1"
+            " AND state = 'current' AND withdrawn_at IS NOT NULL LIMIT 1",
+            (share["packet_id"],),
+        ).fetchone() is not None
+
+    def _share_claim_live(self, share: sqlite3.Row) -> bool:
+        """共享写的那一处说法还在。"""
+        table = "relation_claims" if share["kind"] == "relation" else "fact_claims"
+        return self.conn.execute(
+            f"SELECT 1 FROM {table} WHERE window_id = ? LIMIT 1", (f"{SHARE_WINDOW_PREFIX}{share['share_id']}",)
+        ).fetchone() is not None
+
+    def _withdraw_share_packet(self, share: sqlite3.Row, now: str) -> str | None:
+        """小包撤回（和按包撤回一样记），共享出去的那条照撤回的规矩删掉。返回撤回的小包；没收进来、早就撤回了的是 None。"""
+        packet_id = str(share["packet_id"])
+        row = self.conn.execute(
+            "SELECT revision, withdrawn_at FROM packets WHERE packet_id = ? AND state = 'current'", (packet_id,)
+        ).fetchone()
+        if row is None or row["withdrawn_at"] is not None:
+            return None
+        self.conn.execute("UPDATE packets SET withdrawn_at = ? WHERE packet_id = ? AND withdrawn_at IS NULL", (now, packet_id))
+        self.conn.execute("INSERT OR IGNORE INTO withdrawn_packets (packet_id, withdrawn_at) VALUES (?, ?)", (packet_id, now))
+        self.conn.execute("UPDATE patrol_warnings SET resolved_at = ? WHERE packet_id = ? AND resolved_at IS NULL", (now, packet_id))
+        self.remove_revision(packet_id, int(row["revision"]))
+        return packet_id
+
+    def _share_origin(self, share: sqlite3.Row) -> sqlite3.Row | None:
+        """原条现在的样子（共享清单记着的那个编号）。"""
+        if share["kind"] == "relation":
+            return self.conn.execute(
+                "SELECT relation_id AS item_id, withdrawn_at, superseded_by, kinship, state, valid_from, valid_to, valid_from_precision,"
+                " valid_to_precision FROM relations WHERE relation_id = ?", (share["origin_id"],)
+            ).fetchone()
+        return self.conn.execute(
+            "SELECT fact_id AS item_id, withdrawn_at, superseded_by, content, value, occurred_from AS occurred_at, time_precision"
+            " FROM facts WHERE fact_id = ?", (share["origin_id"],)
+        ).fetchone()
+
+    def _share_still_said(self, share: sqlite3.Row, origin: sqlite3.Row) -> bool:
+        """原条现在说的还是共享出去的那些（B3）：事实的文字、值、日子都一样；关系的状态、日子、亲属的说法都一样，那一句也没改写过（默认照
+        两头和关系写；主人改写过的看不出照的是哪几句，算不是），带出去的两头的名字在原条那个范围里都还有话写着（H3.23 复核：全名只有
+        撤回了的那一包写过的，名字也撤回了）。"""
+        shape = json.loads(share["shape"] or "{}")
+        if share["kind"] == "relation":
+            return not share["rewritten"] and all(origin[name] == shape.get(name) for name in (
+                "kinship", "state", "valid_from", "valid_to", "valid_from_precision", "valid_to_precision")) and all(
+                self._name_still_said(share, str(one["entity_id"]), str(one["name"])) for one in json.loads(share["names"] or "[]"))
+        return str(origin["content"]).strip() == share["content"] and all(
+            origin[name] == shape.get(name) for name in ("value", "occurred_at", "time_precision"))
+
+    def _name_still_said(self, share: sqlite3.Row, entity_id: str, name: str) -> bool:
+        """带出去的这个名字，原条那个可见范围里还有没撤回的话写着它（共享的小包在通用区，它自己写的不算：就是照着带出去的）。"""
+        scope = _scope_of_row(share["origin_partitions"], share["origin_sensitive"])
+        rows = self.conn.execute(
+            "SELECT DISTINCT p.partitions, p.sensitive FROM aliases AS a JOIN evidence AS v ON v.alias_id = a.alias_id"
+            " JOIN packets AS p ON p.packet_id = v.packet_id AND p.revision = v.revision AND p.state = 'current'"
+            " JOIN raw_sentences AS s ON s.sentence_id = v.sentence_id AND s.revision = v.revision"
+            " WHERE a.entity_id = ? AND a.alias_key = ? AND a.withdrawn_at IS NULL AND p.withdrawn_at IS NULL AND s.withdrawn_at IS NULL",
+            (self._entity_now(entity_id), name_key(name))).fetchall()
+        return any(_scope_of_row(row["partitions"], row["sensitive"]) == scope for row in rows)
+
+    def _origin_withdrawn(self, share: sqlite3.Row, how: Callable[[Iterable[bool]], bool] = all) -> bool:
+        """原条共享那时的证据句是不是都（how 是 any 的：有没有）撤回了（包撤回、句子撤回，彻底删除的也算）。一句都没记的不算。"""
+        prints = json.loads(share["origin_prints"] or "[]")
+        return bool(prints) and how(self._print_withdrawn(*one) for one in prints)
+
+    def _print_withdrawn(self, packet_id: str, revision: int, sentence_id: str, digest: str, message_id: str | None) -> bool:
+        if self.conn.execute(
+            "SELECT 1 FROM withdrawn_packets WHERE packet_id = ?1 UNION ALL SELECT 1 FROM packets WHERE packet_id = ?1"
+            " AND state = 'current' AND withdrawn_at IS NOT NULL LIMIT 1",
+            (packet_id,),
+        ).fetchone() is not None:
+            return True
+        rows = self.conn.execute(
+            "SELECT s.sentence_id, s.speaker, s.text, s.withdrawn_at FROM raw_sentences AS s JOIN packets AS p"
+            " ON p.packet_id = s.packet_id AND p.revision = s.revision WHERE s.packet_id = ? AND p.state = 'current'",
+            (packet_id,),
+        ).fetchall()
+        same = [row for row in rows if digest and sentence_hash(row["speaker"], row["text"]) == digest]
+        if same:  # 这一句还在原文索引里（包重发挪了位置也认得出）：撤回了没有照它
+            return all(row["withdrawn_at"] is not None for row in same)
+        record = self.conn.execute(
+            "SELECT 1 FROM withdrawn_sentences WHERE packet_id = ? AND sentence_hash = ? AND (message_id = '' OR message_id = ?)"
+            " LIMIT 1",
+            (packet_id, digest, message_id or ""),
+        ).fetchone()
+        return record is not None
+
+    def _relink_origin(self, share: sqlite3.Row, now: str) -> sqlite3.Row | None:
+        """原条编号变了（重抽、包重发、合并）：在原条那个范围里，照共享那时的证据指纹、主体、属性认回来（只剩一条才算）。
+        认出来的改记新的编号，返回它；认不出的 None。关系照同一个范围、两头、关系和证据的指纹认（重新分段以后编号会变）。"""
+        shape = json.loads(share["origin_shape"] or "{}")
+        digests = {str(one[3]) for one in json.loads(share["origin_prints"] or "[]") if one[3]}
+        if not digests:
+            return None
+        if share["kind"] == "relation":
+            found = self.conn.execute(
+                "SELECT DISTINCT r.relation_id FROM relations AS r JOIN relation_evidence AS v ON v.relation_id = r.relation_id"
+                " WHERE r.scope_partitions = ? AND r.scope_sensitive = ? AND r.withdrawn_at IS NULL"
+                f" AND v.sentence_hash IN ({_marks(sorted(digests))})"
+                " AND r.subject_entity_id = ? AND r.relation_type = ? AND r.object_entity_id = ? ORDER BY r.relation_id",
+                (share["origin_partitions"], share["origin_sensitive"], *sorted(digests), shape.get("subject"),
+                 shape.get("relation_type"), shape.get("object")),
+            ).fetchall()
+            if len(found) != 1:
+                return None
+            return self._origin_moved(share, str(found[0][0]), now)
+        found = self.conn.execute(
+            "SELECT DISTINCT f.fact_id FROM facts AS f JOIN evidence AS v ON v.fact_id = f.fact_id"
+            " WHERE f.scope_partitions = ? AND f.scope_sensitive = ? AND f.withdrawn_at IS NULL"
+            f" AND v.sentence_hash IN ({_marks(sorted(digests))})"
+            " AND f.subject_entity_id IS ? AND f.attribute IS ? ORDER BY f.fact_id",
+            (share["origin_partitions"], share["origin_sensitive"], *sorted(digests), shape.get("subject"), shape.get("attribute")),
+        ).fetchall()
+        if len(found) != 1:
+            return None
+        return self._origin_moved(share, str(found[0][0]), now)
+
+    def _origin_moved(self, share: sqlite3.Row, origin_id: str, now: str) -> sqlite3.Row | None:
+        self.conn.execute("UPDATE shares SET origin_id = ?, updated_at = ? WHERE share_id = ?", (origin_id, now, share["share_id"]))
+        return self._share_origin(self.conn.execute("SELECT * FROM shares WHERE share_id = ?", (share["share_id"],)).fetchone())
+
+    def _hide_share(self, share: sqlite3.Row, now: str, *, partly: bool = False) -> str | None:
+        """原条撤回了：小包跟着撤回（和按包撤回一样记），共享出去的那条照撤回的规矩删掉，共享清单记成藏着，进待确认（partly：原条
+        靠别的包还在，撤回的是共享出去的那句话照着写的那几句，B3）。
+        这一条共享原来开着的别的待确认（原条被替代了、没了，问的是“照旧留着还是收回”）关掉，换成撤回这一条：不然主人定了
+        “照旧留着”，它就一直藏着、没有一条能放回来（审阅第 4 条）。返回撤回的小包；小包早就撤回了的是 None。"""
+        withdrawn = self._withdraw_share_packet(share, now)
+        self.conn.execute("UPDATE shares SET state = 'hidden', hidden_at = ?, updated_at = ? WHERE share_id = ?",
+                          (now, now, share["share_id"]))
+        self._replace_share_reviews(share, now)
+        self._ask_share(share, SHARE_ORIGIN_WITHDRAWN, {"origin": share["origin_id"], **({"partly": True} if partly else {})}, {}, now)
+        return withdrawn
+
+    def _replace_share_reviews(self, share: sqlite3.Row, now: str) -> bool:
+        """这一条共享开着的、问“照旧留着还是收回”的待确认（原条被替代了、没了）关掉（decided_by auto，记成 replaced），
+        原条撤回了就换成问“放回来、删掉、接着藏着”的那一条。返回关没关。"""
+        cursor = self.conn.execute(
+            "UPDATE review_queue SET decision = ?, decided_at = ?, decided_by = 'auto' WHERE kind = 'other' AND decided_at IS NULL"
+            " AND json_extract(claims, '$.share') = ? AND json_extract(claims, '$.reason') != ?",
+            (SHARE_REPLACED, now, int(share["share_id"]), SHARE_ORIGIN_WITHDRAWN),
+        )
+        return cursor.rowcount > 0
+
+    def _ask_share(self, share: sqlite3.Row, reason: str, marker: Mapping[str, object], followed: Mapping[str, object],
+                   now: str) -> bool:
+        """进一条待确认（不带原文）。这一条共享已经有一条没处理的、主人对同一个样子定过照旧的，不再进。返回进没进。"""
+        if followed.get(reason) == dict(marker):
+            return False
+        if self.conn.execute(
+            "SELECT 1 FROM review_queue WHERE kind = 'other' AND decided_at IS NULL AND json_extract(claims, '$.share') = ?",
+            (int(share["share_id"]),),
+        ).fetchone() is not None:
+            return False
+        claims = {"share": int(share["share_id"]), "reason": reason, "kind": share["kind"], **marker}
+        self.conn.execute(
+            "INSERT INTO review_queue (kind, claims, quotes, created_at) VALUES ('other', ?, '[]', ?)", (_json(claims), now)
+        )
+        return True
+
+    def close_share_review(self, review_id: int, decision: str, now: str, *, by: str = "owner", done: bool = False) -> int:
+        """定一条点名共享的待确认（只改账本：待确认、共享清单、留痕）。要撤回、解除撤回小包的那几种（放回来、删掉、收回）
+        由 javmem.share.decide 先做完撤回那一半，再 done=True 调这里；没做的（直接调、30 天到了）只认接着藏着、照旧留着。
+        已经关了的不能再定；只有一种例外：收回的时候撤回里跟着原条那一步先照“删掉”关了（auto），主人这一下（done=True、
+        也是删掉）接着记成主人定的。不自己开事务。返回共享编号。"""
+        row = self.conn.execute(
+            "SELECT kind, claims, decided_at, decision, decided_by FROM review_queue WHERE review_id = ?", (review_id,)
+        ).fetchone()
+        if row is None or (
+            row["decided_at"] is not None
+            and not (done and decision == DROP and row["decision"] == DROP and row["decided_by"] == "auto" and by != "auto")
+        ):
+            raise ValueError("没有这条待确认，或者已经定过了")
+        claims = json.loads(row["claims"])
+        reason = _review_type(row["kind"], claims)
+        if reason not in SHARE_REASONS:
+            raise ValueError("这一条不是点名共享的待确认")
+        if decision not in _DECISIONS[reason]:
+            raise ValueError(f"这种待确认不能这样定（可以定成：{'、'.join(_DECISIONS[reason])}）")
+        light = (reason == SHARE_ORIGIN_WITHDRAWN and decision == KEEP_HIDDEN) or (
+            reason != SHARE_ORIGIN_WITHDRAWN and decision == KEEP_FROZEN
+        )
+        if not light and not done:
+            raise ValueError("放回来、删掉、收回要撤回或者解除撤回小包：用 javmem review --decide（会转给 javmem share 做）")
+        share_id = int(claims["share"])
+        share = self.conn.execute("SELECT * FROM shares WHERE share_id = ?", (share_id,)).fetchone()
+        followed = json.loads(share["followed"] or "{}") if share is not None else {}
+        if reason == SHARE_ORIGIN_WITHDRAWN and decision == KEEP_FROZEN:  # 放回来：主人担保，以后不再跟着原条
+            followed["vouched"] = now
+            self.conn.execute("UPDATE shares SET state = 'active', hidden_at = NULL, followed = ?, updated_at = ? WHERE share_id = ?",
+                              (_json(followed), now, share_id))
+        elif decision == DROP:  # 删掉、收回：小包已经撤回了（javmem.share.decide 做的）
+            self.conn.execute(
+                "UPDATE shares SET state = 'undone', undone_at = coalesce(undone_at, ?), updated_at = ? WHERE share_id = ? AND state != 'purged'",
+                (now, now, share_id),
+            )
+        elif reason != SHARE_ORIGIN_WITHDRAWN:  # 照旧留着：同一个样子不再问
+            followed[reason] = {name: value for name, value in claims.items() if name not in ("share", "reason", "kind")}
+            self.conn.execute("UPDATE shares SET followed = ?, updated_at = ? WHERE share_id = ?", (_json(followed), now, share_id))
+        self.conn.execute(
+            "UPDATE review_queue SET decision = ?, decided_at = ?, decided_by = ? WHERE review_id = ?", (decision, now, by, review_id)
+        )
+        self.conn.execute(
+            "INSERT INTO audit_log (check_kind, item_kind, item_id, trusted, basis, created_at, tier, judge)"
+            " VALUES ('share', 'review', ?, ?, ?, ?, ?, ?)",
+            (str(review_id), decision, f"共享 #{share_id}：{reason}", now, "owner" if by == "owner" else "rule", f"share #{share_id}"),
+        )
+        if reason != SHARE_ORIGIN_WITHDRAWN and decision == KEEP_FROZEN and share is not None and share["state"] == "hidden":
+            # 老代码留下的：问“照旧留着”的那一条还开着，原条后来又撤回了、共享的那条藏着。照旧留着它也藏着，换成问
+            # “放回来、删掉、接着藏着”的那一条，免得没有一条能放回来（审阅第 4 条）
+            if self._ask_share(share, SHARE_ORIGIN_WITHDRAWN, {"origin": share["origin_id"]}, {}, now):
+                self.fill_codes()
+        return share_id
+
     # ---------- 事实：从它的说法算 ----------
 
     def _claims_of(self, fact_id: str) -> list[sqlite3.Row]:
@@ -1910,7 +2705,8 @@ class LedgerWriter:
                 if str(row["claim_id"]) not in held:
                     tiers.append(precheck.BY_OWNER)
                 continue
-            tiers.append(row["judged_by"])
+            # 点名共享写的说法（H3.4）是主人点了头的：算主人认的（说法那一栏只收 local、llm，空着）
+            tiers.append(precheck.BY_OWNER if str(row["window_id"]).startswith(SHARE_WINDOW_PREFIX) else row["judged_by"])
         return precheck.strongest(tiers)
 
     def _fact_reviews(self, fact_id: str, rows: Sequence[sqlite3.Row], held: Mapping[str, tuple[str, str]], now: str) -> None:
@@ -2124,8 +2920,8 @@ class LedgerWriter:
         if relation_type == KINSHIP:
             return "\n".join(("kin", scope_key(window.scope), subject, target))
         identity = relation_identity(window.scope, subject, relation_type, target)
-        org = (self._employer(subject, _json(list(window.scope.partitions)), _json(list(window.scope.sensitive)))
-               if relation_type == "负责" else None)
+        org = (self._employer(subject, _json(list(window.scope.partitions)), _json(list(window.scope.sensitive)), outside=False)
+               if relation_type == "负责" else None)  # 主人正在纠正的那一组：他在哪家只有外部内容说的不算（_employer）
         return relation_group_key(window.scope, relation_type, subject, target, org_id=org, identity=identity)
 
     def _on_spot(self, proofs: Sequence[Mapping[str, object]], fix: str | None) -> list[int]:
@@ -2234,17 +3030,10 @@ class LedgerWriter:
         else:
             key = relation_merge_key(identity, str(first["sentence_id"]))
             relation_id = relation_id_of(key)
-            clash = self.conn.execute(
-                "SELECT frozen, state, superseded_by, withdrawn_at FROM relations WHERE relation_id = ?", (relation_id,)
-            ).fetchone()
-            said = parse_aware(str(first["said_at"]))
-            bounds = date_bounds(relation.valid_to)
-            closes = state == "ended" or (bounds is not None and said is not None and bounds[1] <= said.date())
-            guarded = clash is not None and clash["frozen"] and (clash["state"] != "ended" or clash["superseded_by"] is not None)
-            if clash is not None and (clash["withdrawn_at"] is not None or (guarded and closes)):
-                # 编号撞上了藏着的、冻结着没结束的那一行（包重发时同一个位置的句子编号不变）：说结束的、或者藏着的，不先挂上去，
-                # 不然就当成它原来的说法了（第二轮审阅 S1）；挂在自己的一行上，走一遍时再看接不接上
-                key = relation_merge_key(identity, f"{first['sentence_id']}\n{claim_id}")
+            if self.conn.execute("SELECT 1 FROM relations WHERE relation_id = ? AND frozen = 1", (relation_id,)).fetchone():
+                # 编号撞上了冻结着的那一行（藏着的也是；包重发时同一个位置的句子编号不变）：不先挂上去，不然就当成它原来的说法了
+                # （第二轮审阅 S1）；另占一行，走一遍时再看是不是它自己原来那几句（_back_to_frozen）、接不接上
+                key = relation_merge_key(identity, f"{first['sentence_id']}\n{claim_id}\n先占着")
                 relation_id = relation_id_of(key)
             self.conn.execute(
                 "INSERT OR IGNORE INTO relations (relation_id, subject_entity_id, relation_type, object_entity_id, kinship,"
@@ -2352,10 +3141,23 @@ class LedgerWriter:
                 return chosen
         return fresh[0][0] if soft and fresh else None
 
+    def _relation_said_by(self, rows: Sequence[sqlite3.Row]) -> dict[tuple[str, int], tuple[str | None, str | None, str | None]]:
+        """这几处关系的说法，证据那几句的 (origin, 说话人身份, 哪封信)，照原文索引（D204：是不是外部内容、有没有主人自己的话；一封
+        信里的几行不分先后）。一组一句 SQL：证据表这时还没写，不能从那里抄。"""
+        wanted = sorted({str(proof["sentence_id"]) for row in rows for proof in json.loads(row["proofs"])})
+        return {(str(one[0]), int(one[1])): (one[2], one[3], one[4]) for chunk in _chunks(wanted) for one in self.conn.execute(
+            "SELECT sentence_id, revision, origin, speaker_role, message_id FROM raw_sentences"
+            f" WHERE sentence_id IN ({_marks(chunk)})", chunk)}
+
     @staticmethod
-    def _relation_view(row: sqlite3.Row) -> RelationClaimView:
+    def _relation_view(
+        row: sqlite3.Row, said_by: Mapping[tuple[str, int], tuple[str | None, str | None, str | None]] = MappingProxyType({})
+    ) -> RelationClaimView:
+        """一处说法照 relation_claims 读出来的样子。said_by 给了的另认是不是主人说的、是不是全是外部内容（origin 不知道的不算）。"""
         proofs = json.loads(row["proofs"])
+        told = [said_by.get((str(proof["sentence_id"]), int(proof["revision"])), (None, None, None)) for proof in proofs]
         first = min(proofs, key=_proof_order) if proofs else None
+        letter = told[proofs.index(first)][2] if first is not None else None
         said = parse_aware(str(first["said_at"])) if first is not None else parse_aware(str(row["said_from"]))
         return RelationClaimView(
             claim_id=row["claim_id"],
@@ -2384,6 +3186,9 @@ class LedgerWriter:
             pause_condition=row["pause_condition"],
             sentences=tuple(dict.fromkeys(str(proof["sentence_id"]) for proof in proofs)),
             correction=row["correction"],
+            owner=any(origin == ORIGIN_SAID and role == ROLE_OWNER for origin, role, _ in told),
+            external=bool(told) and all(origin is not None and origin != ORIGIN_SAID for origin, _, _ in told),
+            place=_place(first) if first is not None and letter is None else None,
         )
 
     @staticmethod
@@ -2501,40 +3306,59 @@ class LedgerWriter:
             )
         }
 
-    def _employer(self, subject: str, partitions: str, sensitive: str) -> str | None:
-        """负责的“代表哪一家”还没有（D118）：先看这个人在账本里任职于哪家（同一个可见范围、没结束的），每一家顺着隶属于往上
-        找到最上面那家（D210、D215：同一家公司的部门、分公司算一家；_top_unit），去掉重复的只剩一家，就是它；看不出的
-        （主人这边的人、Bot、几家都有）当成主人这边（D153 第 2 条）。主人自己记了任职于哪家，也算主人这边。"""
+    def _sides(self, templates: Mapping[str, sqlite3.Row], views: Mapping[str, Sequence[RelationClaimView]],
+               vouched: Collection[str]) -> dict[str, str | None]:
+        """一样东西的几条负责，各代表哪一家（_employer）。先不看只由外部内容说的“他在哪家”分一遍：分在一起的里面有主人说过、点过的（vouched
+        是他点过的、冻结的那几处说法），就这样算——不然他换掉的人，一封邮件的签名就能把新换的那个分到另一家去，换掉的又现行了，他否过的
+        人也会自己现行（D322）；没有的，照旧拿签名分。"""
+        things = {(str(one["subject_entity_id"]), "负责", str(one["object_entity_id"])) for one in templates.values()}
+
+        def his(claim: RelationClaimView) -> bool:
+            if claim.owner or claim.shell or claim.claim_id.removeprefix(DIRECTIVE_PREFIX) in vouched:
+                return True
+            ruling = self._outer_ruling(things, claim.sentences)
+            return ruling is not None and ruling.decision == KEEP_NEW
+
+        def side(identity: str, outside: bool) -> str | None:
+            one = templates[identity]
+            return self._employer(one["subject_entity_id"], one["scope_partitions"], one["scope_sensitive"], outside=outside)
+
+        inner = {identity: side(identity, False) for identity in views}
+        settled = {inner[identity] for identity, claims in views.items() if any(his(claim) for claim in claims)}
+        return {identity: org if org in settled else side(identity, True) for identity, org in inner.items()}
+
+    def _employer(self, subject: str, partitions: str, sensitive: str, *, outside: bool = True) -> str | None:
+        """负责的“代表哪一家”还没有（D118）：先看这个人在账本里现行的任职于是哪家（同一个可见范围；还没定有没有这回事的不算，主人说
+        留了才算，H3.23 A7：以前判断 C 拿不准的一句也算，能把他现行的负责顶掉；主人亲口说过他在哪家的，只有外部内容说的别家不算，
+        不然一封邮件随口一句就看不出他代表谁了），每一家顺着隶属于往上找到最上面那家（D210、D215：同一家公司的部门、分公司算一家；
+        _top_unit），去掉重复的只剩一家，就是它；看不出的（主人这边的人、Bot、几家都有）当成主人这边（D153 第 2 条）。主人自己记了
+        任职于哪家，也算主人这边。outside 是假的：他在哪家、那个部门归哪家，只有外部内容说的都不算（_sides）。"""
         if subject == entity_id_of("人", OWNER_NAME):
             return None
-        rows = {
-            self._top_unit(str(one[0]), partitions, sensitive)
-            for one in self.conn.execute(
-                "SELECT DISTINCT object_entity_id FROM relations WHERE subject_entity_id = ? AND relation_type = '任职于'"
-                " AND scope_partitions = ? AND scope_sensitive = ? AND state != 'ended' AND withdrawn_at IS NULL",
-                (subject, partitions, sensitive),
-            )
-        }
+        rows = {self._top_unit(one, partitions, sensitive, outside)
+                for one in self._current_objects(subject, "任职于", partitions, sensitive, outside)}
         return next(iter(rows)) if len(rows) == 1 else None
 
-    def _parents(self, unit: str, partitions: str, sensitive: str) -> set[str]:
-        """这个部门、分公司现在归哪家：同一个可见范围里现行的隶属于（没结束、没撤回、没被替代、不是待确认的）的客体。"""
-        return {
-            str(one[0])
-            for one in self.conn.execute(
-                "SELECT DISTINCT object_entity_id FROM relations WHERE subject_entity_id = ? AND relation_type = ?"
-                " AND scope_partitions = ? AND scope_sensitive = ? AND state != 'ended' AND withdrawn_at IS NULL"
-                " AND superseded_by IS NULL AND status <> 'pending'",
-                (unit, PART_OF, partitions, sensitive),
-            )
-        }
+    def _current_objects(self, subject: str, kind: str, partitions: str, sensitive: str, outside: bool = True) -> set[str]:
+        """同一个可见范围里，这个主体现行的这种关系（没结束、没撤回、没被替代，不是还没定有没有这回事的）的客体。待确认只因为名字
+        对得上几家的（ambiguous_entity）也算：有这回事，只是没认清是哪家，当成单独一家（H3.23 复核）。有主人亲口说的、他认了的，只有
+        外部内容说的不算；outside 是假的，一律不算。"""
+        rows = self.conn.execute(
+            "SELECT object_entity_id, owner_said = 1 OR judged_by IS 'owner' AS owned, secondhand FROM relations"
+            " WHERE subject_entity_id = ? AND relation_type = ? AND scope_partitions = ? AND scope_sensitive = ? AND state != 'ended'"
+            " AND withdrawn_at IS NULL AND superseded_by IS NULL"
+            " AND (status <> 'pending' OR pending_reason NOT IN ('manual_review', 'soft_change', 'frozen_conflict'))",
+            (subject, kind, partitions, sensitive),
+        ).fetchall()
+        said = not outside or any(row["owned"] for row in rows)
+        return {str(row["object_entity_id"]) for row in rows if row["owned"] or not (said and row["secondhand"])}
 
-    def _top_unit(self, unit: str, partitions: str, sensitive: str) -> str:
+    def _top_unit(self, unit: str, partitions: str, sensitive: str, outside: bool = True) -> str:
         """顺着现行的隶属于一层层往上，找到最上面那家（D215）：最多走 PART_OF_DEPTH 层；没有上级、同时写着归两家（看不出是
         哪一家）、绕回走过的，就停在这一层。没有隶属于的就是它自己（和以前一样）。"""
         seen = [unit]
         for _ in range(PART_OF_DEPTH):
-            parents = self._parents(seen[-1], partitions, sensitive)
+            parents = self._current_objects(seen[-1], PART_OF, partitions, sensitive, outside)
             if len(parents) != 1:
                 break
             parent = parents.pop()
@@ -2569,10 +3393,58 @@ class LedgerWriter:
             )
         }
 
+    def _back_to_frozen(self, existing: Mapping[str, sqlite3.Row], rows: Sequence[sqlite3.Row]) -> dict[str, str]:
+        """没有说法了的冻结关系，它自己原来那几句又写进来了（包重发、窗口重写；整本重建导回来）：这几处说法挂回它上面（H3.23 B1）。
+        返回挂回去的：说法编号 → 那一行。
+
+        认法：证据句句都在它记着的证据里（包号、指纹、哪封信），说的也对得上——它没结束的，认没说结束的；它已经结束的，认结束日子写得
+        一样的，同一句话里有几处这样的只认一处（算出来就是它那个编号的先）。对不上的是别的话，照新说的算（第二轮审阅 S1）。以前一律当
+        新说的：原来那几句另起一行，编号还会和它撞上、写不下去。"""
+        having = {row["relation_id"] for row in rows}
+        bare = [row for row in existing.values() if row["frozen"] and row["relation_id"] not in having]  # 藏着的没有证据，认不回来
+        found: dict[str, str] = {}
+        for frozen in bare:
+            known = {tuple(one) for one in self.conn.execute(
+                "SELECT packet_id, sentence_hash, message_id FROM relation_evidence WHERE relation_id = ? AND sentence_hash IS NOT NULL",
+                (frozen["relation_id"],))}
+            ended: dict[frozenset[tuple[object, ...]], list[tuple[bool, tuple[object, ...], str]]] = {}
+            for row in rows if known else ():
+                if row["identity_key"] != frozen["identity_key"] or row["claim_id"] in found or existing[row["relation_id"]]["frozen"]:
+                    continue
+                prints = frozenset((str(proof["packet_id"]), *self._evidence_meta(
+                    str(proof["packet_id"]), int(proof["revision"]), str(proof["sentence_id"]))[3:]) for proof in json.loads(row["proofs"]))
+                if not prints or not prints <= known:
+                    continue
+                claim = self._relation_view(row)
+                if frozen["state"] != "ended":
+                    if not claim.closes:
+                        found[claim.claim_id] = frozen["relation_id"]
+                elif claim.closes and claim.valid_to == frozen["valid_to"]:
+                    own = frozen["relation_id"] in (relation_id_of(relation_merge_key(row["identity_key"], claim.anchor)),
+                                                    relation_id_of(relation_merge_key(row["identity_key"], f"{claim.anchor}\n{claim.claim_id}")))
+                    ended.setdefault(prints, []).append((not own, claim_order(claim), claim.claim_id))
+            found.update({min(twins)[2]: frozen["relation_id"] for twins in ended.values()})
+        self.conn.executemany("UPDATE relation_claims SET relation_id = ? WHERE claim_id = ?",
+                              [(relation_id, claim_id) for claim_id, relation_id in sorted(found.items())])
+        return found
+
+    def set_claims_aside(self, relation_id: str, now: str) -> None:
+        """把挂在这一行上的说法挪到同一条关系先占着的另一行上（没冻结的）。整本重建导回冻结标记以前用（H3.23 B2）：新账本写账时还没冻结，
+        别人后来说它结束了的那几处也并在这一行上；哪几处是它自己原来的，重算时照证据认（_back_to_frozen），别的照没冻结过的说法算。"""
+        row = self.conn.execute("SELECT identity_key FROM relations WHERE relation_id = ?", (relation_id,)).fetchone()
+        key = relation_merge_key(row["identity_key"], f"{relation_id}\n先占着")
+        self.conn.execute(
+            "INSERT INTO relations (relation_id, subject_entity_id, relation_type, object_entity_id, kinship, org_entity_id, state,"
+            " status, scope_partitions, scope_sensitive, merge_key, identity_key, created_at, updated_at)"
+            " SELECT ?, subject_entity_id, relation_type, object_entity_id, kinship, org_entity_id, 'active', 'inferred',"
+            " scope_partitions, scope_sensitive, ?, identity_key, ?, ? FROM relations WHERE relation_id = ?",
+            (relation_id_of(key), key, now, now, relation_id))
+        self.conn.execute("UPDATE relation_claims SET relation_id = ? WHERE relation_id = ?", (relation_id_of(key), relation_id))
+
     def _refresh_family(self, identities: set[str], ambiguous: set[str], now: str) -> None:
         """一组关系按说法重算（见 merge 的“关系”一节）：走一遍分段、谁顶掉谁，每段一行 relations、证据、来源和信任；
-        冻结的不被顶掉，和它冲突的、同一时刻两个的进待确认。说法都没了的删掉（冻结的留着，和事实一样，等主人处理）。
-        冻结标记跟着说法走：一段的编号变了，标记、替代、待确认改指到新的那一行。"""
+        冻结的不被顶掉，和它冲突的、同一时刻两个的进待确认。说法都没了的删掉（冻结的留着，和事实一样，等主人处理；它自己那几句
+        又写进来的挂回去，_back_to_frozen）。冻结标记跟着说法走：一段的编号变了，标记、替代、待确认改指到新的那一行。"""
         marks = _marks(sorted(identities))
         existing = {
             row["relation_id"]: row
@@ -2588,7 +3460,7 @@ class LedgerWriter:
         templates: dict[str, sqlite3.Row] = {}
         for row in existing.values():
             templates.setdefault(row["identity_key"], row)
-        before = {row["claim_id"]: row["relation_id"] for row in rows}
+        before = {row["claim_id"]: row["relation_id"] for row in rows} | self._back_to_frozen(existing, rows)
         by_claim = {row["claim_id"]: row for row in rows}
         frozen_claims = {claim_id for claim_id, relation_id in before.items() if existing[relation_id]["frozen"]}
         # 冻结着、没结束的那几行上原来的说法：一直现行，不被别人说的结束结束掉（见 merge 的“关系”一节）
@@ -2596,8 +3468,9 @@ class LedgerWriter:
                           or existing[before[claim_id]]["superseded_by"] is not None}
         with_claims = set(before.values())
         views: dict[str, list[RelationClaimView]] = {}
+        said_by = self._relation_said_by(rows) if len(rows) > 1 else {}  # 只有一处说法的没什么好比，不查
         for row in rows:
-            views.setdefault(row["identity_key"], []).append(self._relation_view(row))
+            views.setdefault(row["identity_key"], []).append(self._relation_view(row, said_by))
         hidden_shells: dict[str, list[sqlite3.Row]] = {}
         for row in existing.values():  # 没有说法的冻结关系：看得到的放进去走（冲突、接上）；藏着的等下面看接不接上
             if not row["frozen"] or row["relation_id"] in with_claims:
@@ -2617,15 +3490,21 @@ class LedgerWriter:
         soft = soft_all  # 判过的照结论（冻结的那几行上的也照判的样子：重建导回以后和原来一样）
         decided = self._soft_decided("relation", [(sentence, by_claim[claim_id]["identity_key"]) for claim_id, sentence in soft.items()])
         candidates = set(soft) - frozen_claims  # 主人冻结的那几行上的不挡
+        quiet = self._refused_before(views, soft, decided)  # 他答过“照旧”的说法，外部内容又说一遍：照旧挡着，不再问
         forced: set[str] = set()  # 判了结束、放出来的：照判的结束现在这一段（merge.relation_timeline 的 forced）
+        answered: list[tuple[int, str, str, str]] = []  # 他自己答了要改的：哪一刻、哪一处说法、怎么改、改的是哪条关系
         for claim_id, sentence in sorted(soft.items()):
             identity = str(by_claim[claim_id]["identity_key"])
-            record = decided.get((sentence, identity))
+            record = decided.get((sentence, identity)) if claim_id not in quiet else None
             action = record.get("action") if record else None
             if not isinstance(action, Mapping) or action.get("kind") not in soft_rules.CHANGES:
                 continue
             old_identity = str(record.get("old_identity") or identity)  # type: ignore[union-attr]
             changed = _soft_view(next(one for one in views[identity] if one.claim_id == claim_id), action)
+            moment = parse_aware(str(record.get("ruled_at"))) if record.get("judge") == "owner" else None  # type: ignore[union-attr]
+            if moment is not None:
+                here = claim_id if action.get("kind") == soft_rules.REPLACE or old_identity == identity else DIRECTIVE_PREFIX + claim_id
+                answered.append((epoch(moment), here, str(action.get("kind")), old_identity))
             if action.get("kind") == soft_rules.REPLACE or old_identity == identity:
                 views[identity] = [changed if one.claim_id == claim_id else one for one in views[identity]]
                 candidates.discard(claim_id)
@@ -2641,17 +3520,51 @@ class LedgerWriter:
         kept = self._held_decided(MANUAL_REVIEW, judged_pairs.values())
         holds = {claim_id for claim_id, pair in judged_pairs.items() if (kept.get(pair) or {}).get("decision") != KEEP_NEW}
         kind = next(iter(templates.values()))["relation_type"]
+        # 主人自己点过头的就算他说的，谁说的都一样（D322）：软变化主人自己答了的、判断 C 拿不准主人说留下的
+        vouched = {claim_id for claim_id, sentence in soft.items()
+                   if (decided.get((sentence, str(by_claim[claim_id]["identity_key"]))) or {}).get("judge") == "owner"}
+        vouched |= {claim_id for claim_id in judged if claim_id not in holds}
+        sides = self._sides(templates, views, vouched | frozen_claims) if kind == "负责" else {}
         partitions: dict[str | None, set[str]] = {}
         group_of: dict[str, str] = {}  # 每条关系判新旧的组（纠正挡住的待确认按组认：一句话结束旧的、开始新的只问一次）
         for identity in sorted(views):
             template = templates[identity]
-            org = template["org_entity_id"]
-            if kind == "负责" and org is None:
-                org = self._employer(template["subject_entity_id"], template["scope_partitions"], template["scope_sensitive"])
+            org = template["org_entity_id"] or sides.get(identity)
             partitions.setdefault(org, set()).add(identity)
             group_of[identity] = relation_group_key(
                 _scope_of_row(template["scope_partitions"], template["scope_sensitive"]), kind, template["subject_entity_id"],
                 template["object_entity_id"], org_id=org, identity=identity)
+        # 外部内容不顶掉主人亲口说的（D204，A9）。定过用它的、上面的 vouched 都当主人说的；冻结的那几行上的照冻结那一套。外部内容说的、
+        # 定过留原来的、两边都留的交给时间线（relation_timeline 的 rejected、both）
+        things = {org: frozenset((str(templates[one]["subject_entity_id"]), kind, str(templates[one]["object_entity_id"])) for one in members)
+                  for org, members in partitions.items()}
+        rejected: dict[str, str] = {}
+        both: set[str] = set()
+        for org, members in partitions.items():
+            rulings: dict[str, OuterRuling] = {}  # 问过他的那几处说法（外部的，和冻结的对不上的不管谁说的）→ 他最后怎么定的
+            for identity in members:
+                for number, claim in enumerate(views[identity]):
+                    real = claim.claim_id.removeprefix(DIRECTIVE_PREFIX)
+                    if claim.shell:
+                        continue
+                    if real in frozen_claims:
+                        views[identity][number] = replace(claim, external=False)
+                        continue
+                    ruling = self._outer_ruling(things[org], claim.sentences)
+                    if ruling is not None:
+                        rulings[claim.claim_id] = ruling
+                    if claim.owner:
+                        continue
+                    refused = ruling is not None and (ruling.decision == KEEP_FROZEN or ruling.decision == KEEP_BOTH and ruling.by == "owner")
+                    if not (claim.external and refused) and (real in vouched or ruling is not None and ruling.decision == KEEP_NEW):
+                        views[identity][number] = replace(claim, external=False, owner=True)
+            self._as_decided({identity: views[identity] for identity in members}, rulings, answered, templates, kind, frozen_claims)
+            for claim in (claim for identity in members for claim in views[identity] if claim.external and claim.claim_id in rulings):
+                ruling = rulings[claim.claim_id]
+                if ruling.decision == KEEP_FROZEN:
+                    rejected[claim.claim_id] = ruling.decided_at
+                elif ruling.decision == KEEP_BOTH and ruling.by == "owner":
+                    both.add(claim.claim_id)
         # 主人在对话里答待确认的那几句自己抽出来的、和那一条同一条关系（同一组）的说法（D83）：照主人定的算，不再因为软变化、
         # 财务投资挡一遍
         confirmed = self._confirmed_claims(views, group_of)
@@ -2683,6 +3596,8 @@ class LedgerWriter:
                 forced=forced,
                 finance=finance,
                 cut_only=set(fixes) if kinship_mode else None,
+                rejected=rejected,
+                both=both,
             )
             placed += [(org, segment, timeline) for segment in timeline]
         # 每一段的编号：放进去的冻结关系在哪一段，就用它的编号；别的按“同一条关系 + 这一段最早那一句”
@@ -2692,7 +3607,7 @@ class LedgerWriter:
         summaries: dict[int, RelationSummary] = {}
         for number, (_, segment, _) in enumerate(placed):
             shells = [claim.claim_id[len(SHELL_PREFIX):] for claim in segment.members if claim.shell]
-            summaries[number] = summarize_segment(segment.members)
+            summaries[number] = summarize_segment(segment.members, segment.cut[0] if segment.cut and segment.cut[2] is None else None)
             keys[number] = relation_merge_key(segment.identity, summaries[number].anchor)
             if shells:
                 ids[number] = max(shells, key=lambda one: (existing[one]["as_of_epoch"] or 0, one))
@@ -2703,7 +3618,7 @@ class LedgerWriter:
         # 它最后被说起以后有人说过结束的：后来又说起的是结束以后的另一段，不是它，接着藏着等主人定（审阅第 3 条）
         for identity, shells in sorted(hidden_shells.items()):
             last = max((number for number, (_, segment, _) in enumerate(placed) if segment.identity == identity),
-                       key=lambda number: min((claim.said_from_epoch, claim.anchor) for claim in placed[number][1].members),
+                       key=lambda number: min(claim_order(claim) for claim in placed[number][1].members),
                        default=None)
             if last is None:
                 continue
@@ -2720,21 +3635,22 @@ class LedgerWriter:
             ids[last] = chosen["relation_id"]
             owned.add(last)
         # 编号不撞（审阅第 1 条）：同一条关系的两段从同一句开始的（L3 在一个窗口里把它给了两次，一处写了结束、一处没写），
-        # 或者撞上了冻结关系自己的编号：冻结关系的那段、早说的那段留着这个编号，后面的键里再加它最早那处说法的编号
+        # 或者撞上了冻结关系自己的编号：冻结关系的那段、早说的那段留着这个编号，后面的键里再加它最早那处说法的编号；还撞（冻结着的
+        # 正是照这样算出来的那一行）就再加一个数，直到不撞（H3.23 B1：以前在这里报错，这个包以后每一轮都写不进去）
         taken: set[str] = set()
         # 冻结的、藏着的那几行，只给原来就挂在它上面的说法（或者放进去走的它自己）那一段用：别的段算出来的编号碰巧一样的
         # （包重发时同一个位置的句子编号不变），另算，不然那一行就被别的说法盖掉、藏着的被放出来（第二轮审阅 S1）
         protected = {one for one, row in existing.items() if row["frozen"] or row["withdrawn_at"] is not None}
-        for number in sorted(ids, key=lambda one: (one not in owned, min(_claim_order(claim) for claim in placed[one][1].members))):
+        for number in sorted(ids, key=lambda one: (one not in owned, min(claim_order(claim) for claim in placed[one][1].members))):
             segment = placed[number][1]
-            foreign = (ids[number] in protected and number not in owned
-                       and not any(before.get(claim.claim_id) == ids[number] for claim in segment.members if not claim.pseudo))
-            if ids[number] in taken or foreign:
-                first = min((claim for claim in placed[number][1].members if not claim.pseudo), key=_claim_order)
-                keys[number] = relation_merge_key(placed[number][1].identity, f"{summaries[number].anchor}\n{first.claim_id}")
+            own = {before.get(claim.claim_id) for claim in segment.members if not claim.pseudo}
+            tries = 0
+            while ids[number] in taken or (ids[number] in protected and number not in owned and ids[number] not in own):
+                tries += 1
+                first = min((claim for claim in segment.members if not claim.pseudo), key=claim_order)
+                keys[number] = relation_merge_key(segment.identity, "\n".join(
+                    (summaries[number].anchor, first.claim_id, *([str(tries)] if tries > 1 else []))))
                 ids[number] = relation_id_of(keys[number])
-            if ids[number] in taken:
-                raise RuntimeError(f"关系分段的编号撞了：{ids[number]}")
             taken.add(ids[number])
         index_of = {id(segment): number for number, (_, segment, _) in enumerate(placed)}
         after: dict[str, str] = {}
@@ -2765,6 +3681,7 @@ class LedgerWriter:
             moved = sorted(after[claim_id] for claim_id, relation_id in before.items() if relation_id == old_id)
             if moved:
                 renamed[old_id] = max(set(moved), key=lambda one: (moved.count(one), one))
+        self.renamed_relations.update(renamed)
         hidden_before = {old_id for old_id, row in existing.items() if row["withdrawn_at"] is not None}
         for old_id, new_id in sorted(renamed.items()):
             if existing[old_id]["frozen"]:
@@ -2792,13 +3709,22 @@ class LedgerWriter:
             status, reason = summary.status, None
             if segment.pending is not None and segment.conflict_with is not None:
                 other = ids[index_of[id(timeline[segment.conflict_with])]]
-                if segment.pending == "frozen_conflict":
-                    decided = self._frozen_decision(other, relation_id)
-                    if decided is None:
+                same = timeline[segment.conflict_with].identity == segment.identity  # 说的就是那一条关系，不是说在别家
+                if segment.pending == "frozen_conflict" and not timeline[segment.conflict_with].frozen:
+                    # 原值是主人亲口说的（A9）：按外部那几句话、说的是哪样东西认。留原来的、照它改的走一遍时就放好了，这里只剩两边都留的
+                    ruling = self._outer_ruling(things[org], [one for claim in segment.members for one in claim.sentences])
+                    if ruling is None or ruling.decision != KEEP_BOTH:
+                        status, reason = "pending", "frozen_conflict"
+                        conflicts.append((OWNER_WORDS, other, relation_id))
+                    elif same and state != "ended":  # 主人那一条停没停、哪天开始的（D322）：两种说法没法都算，照他说的，外部说的不算
+                        state, superseded_by, superseded_at = "ended", other, ruling.decided_at
+                elif segment.pending == "frozen_conflict":
+                    kept_as = self._frozen_decision(other, relation_id)
+                    if kept_as is None:
                         status, reason = "pending", "frozen_conflict"
                         conflicts.append(("frozen_conflict", other, relation_id))
-                    elif decided[0] == KEEP_FROZEN and timeline[segment.conflict_with].identity != segment.identity:
-                        state, superseded_by, superseded_at = "ended", other, decided[1]  # 主人留原值：新的算被冻结的那条替代了
+                    elif state != "ended" if same else kept_as[0] == KEEP_FROZEN:
+                        state, superseded_by, superseded_at = "ended", other, kept_as[1]  # 主人留原值：新的算被冻结的那条替代了
                     # 同一条关系、说冻结的那条结束了的：主人留原值，这一段照它自己的（已结束），不算谁替代谁
                 elif not self._same_time_decided(relation_id, other):
                     status, reason = "pending", "other"  # R12：同一句话里两个（A 或 B），都进待确认
@@ -2808,10 +3734,11 @@ class LedgerWriter:
                 status, reason = "pending", "ambiguous_entity"
             if segment.held:  # 软变化先挡住的（判了再照结论）、判断 C 拿不准的（等主人）：待确认
                 status, reason = "pending", str(segment.pending)
-                held.append((relation_id, segment.members[0]))
+                if segment.pending != SOFT_CHANGE or segment.members[0].claim_id not in quiet:
+                    held.append((relation_id, segment.members[0]))
             paused = state == "paused"
             # 亲属的具体说法按比对写法认（大小写不同的是同一条）：存的写法取这一段最早说的那一处，和写的先后无关（审阅第 6 条）
-            first_real = min((claim for claim in segment.members if not claim.pseudo), key=_claim_order)
+            first_real = min((claim for claim in segment.members if not claim.pseudo), key=claim_order)
             kinship = by_claim[first_real.claim_id]["kinship"] if template["relation_type"] == KINSHIP else template["kinship"]
             fixed = segment.corrected_by if state == "ended" else None  # 被主人纠正掉的（J4.6）：说那一句的时间、那一句
             # 谁认的（J5.3 进图的口子看它）：照这一段的说法，判断 C 拿不准、主人还没说留下的不算，说留下的算主人认的；冻结的是主人
@@ -2824,7 +3751,8 @@ class LedgerWriter:
                     if claim.claim_id not in holds:
                         tiers.append(precheck.BY_OWNER)
                     continue
-                tiers.append(member["judged_by"])
+                # 点名共享写的说法（H3.4）是主人点了头的：算主人认的（说法那一栏只收 local、llm，空着）
+                tiers.append(precheck.BY_OWNER if str(member["window_id"]).startswith(SHARE_WINDOW_PREFIX) else member["judged_by"])
             self.conn.execute(
                 "UPDATE relations SET kinship = ?, valid_from = ?, valid_from_precision = ?, valid_from_basis = ?, valid_to = ?,"
                 " valid_to_precision = ?, valid_to_basis = ?, state = ?, pause_condition = ?, paused_at = ?, paused_at_precision = ?,"
@@ -2863,7 +3791,7 @@ class LedgerWriter:
             if row["frozen"]:
                 continue  # 冻结的是主人定的，说法没了也不自动删（和事实一样）：证据还指着原来那几句
             self._forget_relation(old_id)
-        self._conflict_reviews(conflicts, now)
+        self._conflict_reviews(conflicts, set(existing) | new_ids, now)
         if fixes:
             # 主人纠正成了 R12（同一句话里两个）那一对里的一个：这一对重算以后不再是“A 或 B”，没处理的那条删掉（第二轮
             # 审阅第 5 条）。只在组里有纠正时看，别的照 J4.4
@@ -2894,37 +3822,116 @@ class LedgerWriter:
         self._unhold(MANUAL_REVIEW, None, identities, still_c)
         self._unhold(MANUAL_REVIEW, "relation", set(group_of.values()), still_f, reason=correct.CORRECTION)
 
+    @staticmethod
+    def _as_decided(views: Mapping[str, list[RelationClaimView]], rulings: Mapping[str, OuterRuling],
+                    answered: Sequence[tuple[int, str, str, str]], templates: Mapping[str, sqlite3.Row], kind: str,
+                    frozen_claims: Collection[str]) -> None:
+        """一起走一遍的那几条关系（views），主人点过、答过“用新的”“留原来的”的照他定的算（merge.as_decided），改在 views 里。rulings：问过他的那
+        几处说法 → 他怎么定的。一句话说了两头（“从甲转到乙”）、只问了其中一样的，另一半不是问的那一处。answered：软变化他自己答了要改的（哪一刻、
+        哪一处说法、怎么改、改的是哪条关系），当“用新的”。"""
+        thing = {identity: (str(templates[identity]["subject_entity_id"]), kind, str(templates[identity]["object_entity_id"])) for identity in views}
+        asked: dict[int, list[tuple[str, RelationClaimView]]] = {}  # 第几个定的 → 问的那几处说法，各是哪条关系
+        for identity, claims in views.items():
+            for claim in claims:
+                if (ruling := rulings.get(claim.claim_id)) is not None and ruling.his and thing[identity] in ruling.things:
+                    asked.setdefault(ruling.order, []).append((identity, claim))
+        if not asked and not answered:
+            return
+        decided = []
+        for _, letters in sorted(asked.items()):
+            ruling = rulings[letters[0][1].claim_id]
+            others = ruling.things - {thing[identity] for identity, claim in letters if not claim.closes}  # 没说它在的那几样：原来的
+            rivals = {identity for identity in views if thing[identity] in others} if kind in ONE_AT_A_TIME else {identity for identity, _ in letters}
+            decided.append(Decided(ruling.at or 0, ruling.decision == KEEP_NEW, ruling.was,
+                                   frozenset(claim.claim_id for _, claim in letters), frozenset(rivals)))
+        home = {claim.claim_id: identity for identity, claims in views.items() for claim in claims}
+        for at, claim_id, how, old in answered:
+            if claim_id in home and (how != soft_rules.REPLACE or old != home[claim_id] and old in views):
+                decided.append(Decided(at, True, "active", frozenset({claim_id}), frozenset() if how == soft_rules.PAUSE else frozenset({old}),
+                                       later_his=True))
+        decided.sort(key=lambda one: one.at)
+        as_decided(views, decided, frozen_claims, {identity for identity, claims in views.items() for claim in claims
+                                                   if claim.claim_id in rulings and rulings[claim.claim_id].decision == KEEP_BOTH})
+
+    def _refused_before(self, views: Mapping[str, Sequence[RelationClaimView]], soft: Mapping[str, str],
+                        decided: Mapping[tuple[str, str], Mapping[str, object]]) -> set[str]:
+        """软变化里，主人答过“照旧”“还没定”的那个说法，外部内容又说一遍的几处（D322：否过一回就不再问）。同一个说法：同一条关系、同一个样子
+        （先停、结束了、还在），他、Bot、同事最后说的也没变过；写的日子比他答的那天还晚的是新的事，不算。"""
+        if not any(record.get("judge") == "owner" for record in decided.values()):
+            return set()
+        told = [(identity, claim) for identity, claims in views.items() for claim in claims]
+        his = {claim.claim_id: (str((record.get("action") or {}).get("kind")), parse_aware(str(record.get("decided_at"))))  # type: ignore[attr-defined]
+               for identity, claim in told if claim.claim_id in soft
+               and (record := decided.get((soft[claim.claim_id], identity))) is not None and record.get("judge") == "owner"}
+        firm: tuple[object, ...] | None = None  # 说到这一处时，主人、Bot、同事最后说的是什么（说得不干脆的、外部内容说的不算）
+        meant: dict[str, tuple[object, ...]] = {}
+        for identity, claim in sorted(told, key=lambda one: claim_order(one[1])):
+            if claim.claim_id in soft:
+                meant[claim.claim_id] = (identity, claim.closes, claim.state, firm)
+            if his.get(claim.claim_id, ("",))[0] in soft_rules.CHANGES if claim.claim_id in soft else not claim.external:
+                firm = (identity, claim.closes, claim.state)
+        refused: dict[tuple[object, ...], date] = {}
+        for claim_id, (kind, at) in his.items():
+            if kind == soft_rules.KEEP and at is not None:
+                refused[meant[claim_id]] = max(at.date(), refused.get(meant[claim_id], at.date()))
+        return {claim.claim_id for _, claim in told if claim.claim_id in soft and claim.claim_id not in his and claim.external
+                and (day := refused.get(meant[claim.claim_id])) is not None
+                and ((stated := claim.end if claim.closes else claim.start) is None or stated <= day)}
+
     def _soft_facts(
-        self, claims_of: Mapping[str, Sequence[sqlite3.Row]]
-    ) -> tuple[dict[str, tuple[str, str]], set[str], dict[tuple[str, str], str]]:
-        """一组事实里软变化的候选（J4.4 第 4 段，javmem.soft.rules 的表）。按说的先后一处一处看：
+        self, claims_of: Mapping[str, Sequence[sqlite3.Row]], said_by: SaidBy
+    ) -> tuple[dict[str, tuple[str, str]], set[str], dict[tuple[str, str], str], set[str], set[str]]:
+        """一组事实里软变化的候选（J4.4 第 4 段，javmem.soft.rules 的表）。按说的先后（merge.said_after，和判新旧一样）一处一处看：
         - 候选那一处，这句话以前组里说过别的值（别的事实）、这一刻组里最后说的不是它自己的（只是又说了一遍现在的值的不挡，
           第三轮审阅 N1），先挡住：不参加新旧，这条事实只有挡住的说法的是待确认；判了不改（A、E、30 天没人管）的记成打算，
           照旧挡着（不参加新旧，D151）
-        - 判了暂停的：这一处另记的事实和旧的同时现行（D153 第 4 条：事实不加“暂停”），不替代别的（后来说的别的值照常替代它）
+        - 判了暂停的：这一处另记的事实和旧的同时现行（D153 第 4 条：事实不加“暂停”），不替代别的（后来说的别的值照常替代它）；外部内容
+          说的、旧的是主人说的，先问他（D322，在 _supersede 里）
         - 判了结束、换新的：放出来照常新旧，这一处替代旧的那一次，替代时间取判的那天（只这一次，第三轮审阅 N7）
-        返回 (挡住的说法 → (候选句, 事实), 和旧的同时现行的说法, (事实, 那一句说话的时刻) → 判的那天写成的时刻)。"""
+        - 主人答过“照旧”“还没定”的那个说法（或者干脆的那一句他否过），外部内容又说一遍：照旧挡着、不再问，模型判了要改的也一样（D322）；他、
+          Bot、同事最后说的值变过了的照问。干脆的那一句他否过的，Bot、同事说得不干脆了也不问
+        返回 (挡住的说法 → (候选句, 事实), 和旧的同时现行的说法, (事实, 那一句说话的时刻) → 判的那天写成的时刻, 主人自己答了要改的说法,
+        挡住了、不用再问的说法)。"""
         soft = {str(claim["claim_id"]): (str(claim["soft_sentence"]), fact_id)
                 for fact_id, claims in claims_of.items() for claim in claims if claim["soft_sentence"]}
         if not soft:
-            return {}, set(), {}
+            return {}, set(), {}, set(), set()
         decided = self._soft_decided("fact", soft.values())
         rows = {str(claim["claim_id"]): claim for claims in claims_of.values() for claim in claims}
-        seen: dict[str, int] = {}  # 事实 → 它第一处照常参加新旧的说法什么时候说的
+        seen: dict[str, Statement] = {}  # 事实 → 它第一处照常参加新旧的说法什么时候说的
         last_fact: str | None = None  # 这一刻组里最后说的（照常参加新旧的）那条
         held: dict[str, tuple[str, str]] = {}
         parallel: set[str] = set()
         judged_at: dict[tuple[str, str], str] = {}
-        ordered = sorted(((int(claim["said_from_epoch"]), str(claim["claim_id"]), fact_id)
-                          for fact_id, claims in claims_of.items() for claim in claims))
+        answered: set[str] = set()
+        ordered = sorted(((self._statements(fact_id, [claim], said_by)[0], str(claim["claim_id"]), fact_id)
+                          for fact_id, claims in claims_of.items() for claim in claims), key=lambda item: (*said_key(item[0]), *item[1:]))
+        judged = {claim_id: str((record.get("action") or {}).get("kind")) for claim_id, pair in soft.items()  # type: ignore[attr-defined]
+                  if (record := decided.get(pair)) is not None}
+        paused = {soft[claim_id][1] for claim_id, kind in judged.items() if kind == soft_rules.PAUSE}
+        his = {claim_id: kind for claim_id, kind in judged.items() if decided[soft[claim_id]].get("judge") == "owner"}  # 主人自己答的
+        firm: str | None = None  # 说到这一处时，主人、Bot、同事最后说的是哪一条（说得不干脆的、外部内容说的不算）
+        against: dict[str, str | None] = {}
+        for said, claim_id, fact_id in ordered:
+            if claim_id in soft:
+                against[claim_id] = firm
+            if his.get(claim_id) in (soft_rules.END, soft_rules.REPLACE) if claim_id in soft else not said.external:
+                firm = fact_id
+        refused = {(soft[claim_id][1], against[claim_id]) for claim_id, kind in his.items() if kind == soft_rules.KEEP}
+        quiet = {claim_id for said, claim_id, fact_id in ordered if claim_id in soft and claim_id not in his and (
+            said.external and (fact_id, against[claim_id]) in refused
+            or not said.owner and judged.get(claim_id) not in soft_rules.CHANGES  # 干脆的那一句他否过的：Bot、同事说得不干脆了也不问
+            and self._rulings_on(fact_id).get(str(against[claim_id]), ("", 0, ""))[::2] == (KEEP_FROZEN, "owner"))}
         for said, claim_id, fact_id in ordered:
             if claim_id not in soft:
                 seen.setdefault(fact_id, said)
                 last_fact = fact_id
                 continue
-            record = decided.get(soft[claim_id])
+            record = decided.get(soft[claim_id]) if claim_id not in quiet else None
             action = record.get("action") if record else None
             kind = action.get("kind") if isinstance(action, Mapping) else None
+            if kind in soft_rules.CHANGES and record.get("judge") == "owner":  # type: ignore[union-attr]
+                answered.add(claim_id)
             if kind in (soft_rules.END, soft_rules.REPLACE):
                 seen.setdefault(fact_id, said)
                 last_fact = fact_id
@@ -2936,12 +3943,16 @@ class LedgerWriter:
             if kind == soft_rules.PAUSE:
                 parallel.add(claim_id)
                 continue
-            if any(other != fact_id and first < said for other, first in seen.items()) and last_fact != fact_id:
+            taken = self._taken_at(fact_id)  # 主人点过用它（旧的那时冻结着，没轮到这里问）：不再问一遍是不是要改（D322）
+            changes = any(other != fact_id and said_after(said, first) for other, first in seen.items()) and last_fact != fact_id
+            if changes and not (taken is not None and said.epoch <= taken):
                 held[claim_id] = soft[claim_id]
+            elif changes and fact_id in paused:
+                parallel.add(claim_id)  # 点过的是先停：更早说过的几句一样并排，不把原来的顶掉
             else:
                 seen.setdefault(fact_id, said)
                 last_fact = fact_id
-        return held, parallel, judged_at
+        return held, parallel, judged_at, answered, quiet
 
     def _fingerprint(self, sentence_id: str) -> tuple[str, str] | None:
         """候选句的指纹：哪个包、sentence_hash(说话人, 原句)（这个包现在那一版的那一句）。句子编号按位置算，包重发时同一个
@@ -2972,7 +3983,8 @@ class LedgerWriter:
         condition, order = ("IS NOT NULL", "decided_at, review_id") if decided else ("IS NULL", "review_id")
         out: dict[tuple[str, str], sqlite3.Row] = {}
         for row in self.conn.execute(
-            f"SELECT review_id, decision, decided_by, created_at, claims FROM review_queue WHERE kind = ? AND decided_at {condition}"
+            f"SELECT review_id, decision, decided_at, {RULED_AT} AS ruled_at, decided_by, created_at, claims FROM review_queue WHERE kind = ?"
+            f" AND decided_at {condition}"
             f" ORDER BY {order}",
             (kind,),
         ):
@@ -2995,9 +4007,10 @@ class LedgerWriter:
                 for pair, row in self._held_lookup(kind, None, pairs, decided=True).items()}
 
     def _soft_decided(self, item: str, pairs: Iterable[tuple[str, str]]) -> dict[tuple[str, str], dict[str, object]]:
-        """定过的软变化（主人、模型、30 天没人管）：(候选句, 键) → 那条待确认记下的 claims（action 是照哪个结论做）。
+        """定过的软变化（主人、模型、30 天没人管）：(候选句, 键) → 那条待确认记下的 claims（action 是照哪个结论做），加上哪天定的。
         键：关系是同一条关系的键（identity_key），事实是事实编号。"""
-        return {pair: json.loads(row["claims"]) for pair, row in self._held_lookup(SOFT_CHANGE, item, pairs, decided=True).items()}
+        return {pair: {**json.loads(row["claims"]), "decided_at": row["decided_at"], "ruled_at": row["ruled_at"]}
+                for pair, row in self._held_lookup(SOFT_CHANGE, item, pairs, decided=True).items()}
 
     def _hold_review(self, kind: str, item: str | None, owner: str, item_id: str, claim_id: str, sentence: str, key: str,
                      extra: Mapping[str, object], now: str, *, reason: str | None = None) -> bool:
@@ -3091,6 +4104,9 @@ class LedgerWriter:
         self._answered = None
         self._answer_ids = None
         self._fact_holds_open = None
+        self._outer_lines = None
+        self._fact_rulings = None
+        self._relation_conflicts_open = None
 
     def _open_fact_holds(self) -> bool:
         """待确认表里有没有没处理的、进图前检查转人工的事实（J5.3）。一个 writer 查一次（关着、从来没开过的一句 SQL 都不在
@@ -3468,7 +4484,7 @@ class LedgerWriter:
             first = (fresh or members)[0]
             out.append(answers.Said(str(first["speaker_role"]), int(first["said_at_epoch"]),
                                     tuple((str(row["sentence_id"]), str(row["text"])) for row in fresh),
-                                    tuple((str(row["sentence_id"]), str(row["text"])) for row in quoted)))
+                                    tuple((str(row["sentence_id"]), str(row["text"])) for row in quoted), str(first["speaker"])))
         return out
 
     def _original_question(self, code: str, before_epoch: int, speaker: str | None) -> tuple[str, tuple[str, ...]] | None:
@@ -3515,13 +4531,16 @@ class LedgerWriter:
     def _chat_answers(self, item: Checked, now: str) -> None:
         """D83：这个窗口正文里主人新写的话，是在答 Bot 问的哪一条待确认（answers.question_for：问完以后主人的第一条消息，
         同一包或者接着的下一包、30 分钟以内、中间 Bot 没问别的；或者引用了那句问话回的），认得出就照答的定（_apply_answer）。
-        Bot 问的都是写过账的待确认，这时都有编号。"""
+        Bot 问的都是写过账的待确认，这时都有编号。JAVMEM_CHAT_ANSWERS 没开的（默认）一句都不认；以前开着时照答的定了的不动，问话、回答撤回了的
+        照样跟着撤。"""
         window = item.window
         if window.channel != "chat":
             return
         packets = sorted({(line.packet_id, line.revision) for line in window.targets})
         # 这一包重发了：以前照这一包里的问话、回答定的，问话、回答在新的这一版里没了（按指纹认），先撤掉（第 2 段审阅第 4 条）
         self.revert_withdrawn_answers(now, packets={packet_id for packet_id, _ in packets})
+        if not self.chat_answers_on:
+            return
         targets = {line.sentence_id for line in window.targets if line.origin == ORIGIN_SAID and not line.quoted}
         if not targets:
             return
@@ -3608,6 +4627,42 @@ class LedgerWriter:
             names.update(self._spellings(entity_id, scope))
         return names
 
+    def _item_row(self, item_id: object) -> sqlite3.Row | None:
+        """一条关系、事实认回答用的几列：同一条关系的键、状态（事实没有状态：值是“先停”这种话的算停着）、是不是全是外部内容说的。"""
+        if str(item_id).startswith("R"):
+            return self.conn.execute("SELECT identity_key, state, secondhand FROM relations WHERE relation_id = ?", (item_id,)).fetchone()
+        return self.conn.execute("SELECT NULL AS identity_key, value AS state, secondhand FROM facts WHERE fact_id = ?", (item_id,)).fetchone()
+
+    def _conflict_sides(self, new_id: object, old_id: object) -> dict[str, object]:
+        """和原值对不上的两边，认回答用的（answers.interpret）：只有一边才有的名字；说的是同一条、差在停没停、结束没结束的，各是什么样，和那
+        一条自己的名字（认“没停”“还在海港银行”说的是哪一边）；新说的是不是全是外部内容说的。"""
+        new_side, old_side = self._side_names(new_id), self._side_names(old_id)
+        new, old = self._item_row(new_id), self._item_row(old_id)
+        sides: dict[str, object] = {"new_names": tuple(sorted(new_side - old_side)), "old_names": tuple(sorted(old_side - new_side)),
+                                    "outer": new is not None and bool(new["secondhand"])}
+        if new is None or old is None:
+            return sides
+        states = [str(one["state"]) if one["identity_key"] else "paused" if answers.pause_words(one["state"]) else "active" for one in (new, old)]
+        if new["identity_key"] == old["identity_key"] and states[0] != states[1]:  # 事实没有这个键，两边都是空的
+            sides.update(new_state=states[0], old_state=states[1], own_names=tuple(sorted(new_side & old_side)))
+        return sides
+
+    def _soft_sides(self, claims: Mapping[str, object]) -> dict[str, object]:
+        """软变化挡住的那一处，认回答用的：说的是什么样（new_state）、同一条现在是什么样（old_state，没有开着的是 None）、它自己的名字，照它改是
+        六选一里的哪一个（change：先停是 B，结束了是 C，换成别的是 D；又在做了的六选一里没有，None）。"""
+        held = claims.get(str(claims.get("item")))
+        row = self._item_row(held)
+        if row is None:
+            return {}
+        sides: dict[str, object] = {"outer": bool(row["secondhand"]), "own_names": tuple(sorted(self._side_names(held)))}
+        if not row["identity_key"]:
+            return {**sides, **({"new_state": "paused", "old_state": "active", "change": "B"} if answers.pause_words(row["state"]) else {"change": "D"})}
+        now = self.conn.execute("SELECT state FROM relations WHERE identity_key = ? AND state != 'ended' AND status != 'pending'"
+                                " AND withdrawn_at IS NULL ORDER BY as_of_epoch DESC LIMIT 1", (row["identity_key"],)).fetchone()
+        changes = {"paused": "B", "ended": "C"}
+        return {**sides, "new_state": str(row["state"]), "old_state": str(now[0]) if now is not None else None,
+                "change": changes.get(row["state"], "D" if now is None else None)}
+
     def _apply_answer(self, asked: answers.Asked, message: answers.Said, packet_id: str, revision: int, now: str) -> None:
         """一条认出来是在答 asked 那一句问话的消息：编号对得上的、没处理的待确认只有一条，问话那一包又看得到它，才照答的
         认（answers.interpret）。认得出就照 decide_review 那一套定（谁定的写主人），review_queue.answer 记问话、回答各是
@@ -3625,12 +4680,9 @@ class LedgerWriter:
         seen_from = self._scope_of_sentence(asked.sentence)
         if seen_from is None or not self._visible_from(self._review_scopes(review["kind"], claims), seen_from):
             return  # 问话那一包看不到这一条：不算
-        new_names: tuple[str, ...] = ()
-        old_names: tuple[str, ...] = ()
-        if kind == "frozen_conflict":
-            new_side, old_side = self._side_names(claims.get("new")), self._side_names(claims.get("frozen"))
-            new_names, old_names = tuple(sorted(new_side - old_side)), tuple(sorted(old_side - new_side))
-        decision = answers.interpret(kind, message.text, new_names=new_names, old_names=old_names)
+        sides = (self._conflict_sides(claims.get("new"), claims.get("frozen")) if kind == "frozen_conflict"
+                 else self._soft_sides(claims) if kind == SOFT_CHANGE else {})
+        decision = answers.interpret(kind, message.text, **sides)  # type: ignore[arg-type]
         question_sentences = list(asked.sentences or (asked.sentence,))
         prints = {sentence: self._fingerprint(sentence) for sentence in (*question_sentences, *message.sentences)}
         record: dict[str, object] = {
@@ -3657,6 +4709,7 @@ class LedgerWriter:
                 self.reviews_changed()
                 self.stats.chat_answers_unclear += 1
             return
+        record["said_at"] = self._said_at(message.sentences[0]) or None  # 算他那一刻定的（RULED_AT）
         if kind == SOFT_CHANGE:
             record["claims_before"] = claims  # 撤回回答时照定之前的样子放回去
         if decision == KEEP_NEW and kind in ("frozen_conflict", *correct.ASKED):
@@ -3731,9 +4784,10 @@ class LedgerWriter:
             if verdict != "B":
                 return None
             condition = re.split(r"再|就|以后|之后|了", wait.group(1))[0].strip() or None
-        if verdict == "D":
-            # 改成、交给谁：要说到挡住的那一处换过去的那一头（托管于是放在哪家、负责是谁），说到别家的不收（复审第 N2 条）
-            target = _SOFT_TO.search(cleaned)
+        target = _SOFT_TO.search(cleaned)
+        if verdict == "D" and not (target is None and answers.follows(text, outer=True)):
+            # 改成、交给谁：要说到挡住的那一处换过去的那一头（托管于是放在哪家、负责是谁），说到别家的不收（复审第 N2 条）；没说改成什么、
+            # 说了照那一句改的（“照邮件改”），就是它
             names = {re.sub(r"\s+", "", name.casefold()) for name in self._changed_end_names(claims.get(str(claims.get("item"))))}
             said_to = re.sub(r"\s+", "", target.group(1).casefold()) if target is not None else ""
             if not any(len(name) >= 2 and name in said_to for name in names):
@@ -3794,6 +4848,8 @@ class LedgerWriter:
                 continue  # 删掉了的回不来（对话里也不收删掉，这是以前记的）
             claims = json.loads(row["claims"])
             kind = _review_type(row["kind"], claims)
+            if kind == "frozen_conflict":
+                claims = self._pair_now(claims)
             # 这一对后来又有过别的行（解除冻结补的 unfrozen、重新问的）：这个决定已经被它们顶了，再打开就是同一对两条没处理的、
             # 编号一样（审阅第 3 条）
             later = kind == "frozen_conflict" and self.conn.execute(
@@ -3802,7 +4858,8 @@ class LedgerWriter:
                 (row["review_id"], claims.get("frozen"), claims.get("new")),
             ).fetchone() is not None
             if kind == "frozen_conflict" and (later or row["decision"] != KEEP_NEW and self.conn.execute(
-                "SELECT 1 FROM relations WHERE relation_id = ?1 AND frozen = 1 UNION ALL SELECT 1 FROM facts WHERE fact_id = ?1"
+                "SELECT 1 FROM relations WHERE relation_id = ?1 AND (frozen = 1 OR owner_said = 1)"
+                " UNION ALL SELECT 1 FROM facts WHERE fact_id = ?1"
                 " AND (frozen = 1 OR owner_said = 1)", (claims.get("frozen"),)  # 主人原话的那种（D204）没冻结，冲突也还在
             ).fetchone() is None):
                 self.conn.execute("UPDATE review_queue SET answer = NULL WHERE review_id = ?", (row["review_id"],))
@@ -3876,12 +4933,130 @@ class LedgerWriter:
             (SAME_TIME, pair),
         ).fetchone() is not None
 
-    def _conflict_reviews(self, conflicts: Sequence[tuple[str, str, str]], now: str) -> None:
-        """关系的冲突进待确认（没进过的才进）：和冻结的冲突照事实的写法（{frozen, new}）；同一时刻两个记成 other
-        （{relations: [两条], reason: same_time}，主会话定的先用 other，接口文档没有更合适的原因）。"""
+    def _outer_ruling(self, things: Collection[Thing], sentences: Iterable[str]) -> OuterRuling | None:
+        """主人对外部内容的这几句、说的这几样东西定过没有（你说过的关系和外部内容说的对不上，A9）：最后定的那一回；解除了冻结、以前那一对
+        作废的（unfrozen）也是一回，看它的 decision。按那一句话（包号、指纹，定的时候记在待确认的 said 里）加上定的是哪样东西（about）
+        认：同一句说了两处的（“从甲转到乙”）定一次就都算，包重发挪了位置、关系换了编号、实体合并了也认得出；一句话里说了两样东西的，
+        只定了一样，另一样照旧问（H3.23 复核）。"""
+        if self._outer_lines is None:
+            self._outer_lines = {}
+            known: dict[tuple[str, str], Mapping[str, object]] = {}  # 一对最后记下的那几句、那几样：解除冻结补的那一行没有，照以前的
+            for order, row in enumerate(self.conn.execute(
+                f"SELECT claims, decision, {RULED_AT} AS ruled_at, decided_by FROM review_queue WHERE kind = 'frozen_conflict'"
+                " AND decided_at IS NOT NULL AND json_extract(claims, '$.frozen') LIKE 'R%' ORDER BY decided_at, review_id"
+            ).fetchall()):
+                claims = json.loads(row["claims"])
+                pair = (str(claims.get("frozen")), str(claims.get("new")))
+                if claims.get("said") and claims.get("about"):
+                    known[pair] = claims
+                if pair not in known:
+                    continue
+                about = known[pair]["about"]
+                ruling = OuterRuling(order, str(row["decision"]), str(row["ruled_at"]), str(row["decided_by"]),
+                                     frozenset(form for thing in about for form in self._thing_now(thing)),  # type: ignore[attr-defined]
+                                     known[pair].get("was"))  # type: ignore[arg-type]
+                for packet, printed in known[pair]["said"]:  # type: ignore[attr-defined]
+                    self._outer_lines.setdefault((str(packet), str(printed)), []).append(ruling)
+            self._outer_things = {thing for rulings in self._outer_lines.values() for ruling in rulings for thing in ruling.things}
+        if self._outer_things.isdisjoint(things):
+            return None
+        found = [ruling for sentence in sentences for ruling in self._outer_lines.get(self._fingerprint(sentence) or ("", ""), ())
+                 if not ruling.things.isdisjoint(things)]
+        return max(found, key=lambda one: one.order, default=None)
+
+    def _owners_own(self, row: sqlite3.Row) -> bool:
+        """这条关系（relations 的一行）是不是主人亲口说的，或者他点过照它改的（A9、D322）。"""
+        if row["owner_said"]:
+            return True
+        ruling = self._outer_ruling(
+            {(str(row["subject_entity_id"]), str(row["relation_type"]), str(row["object_entity_id"]))},
+            [str(one[0]) for one in self.conn.execute(
+                "SELECT sentence_id FROM relation_evidence WHERE relation_id = ?", (row["relation_id"],))])
+        return ruling is not None and ruling.decision == KEEP_NEW
+
+    def _entity_now(self, entity_id: str) -> str:
+        """合并过的实体现在是哪个编号；没合并过的是它自己。"""
+        if self._redirects is None:
+            self._redirects = {str(row[0]): str(row[1]) for row in self.conn.execute("SELECT old_id, new_id FROM entity_redirects")}
+        seen = [entity_id]
+        while (after := self._redirects.get(seen[-1], self.entity_moves.get(seen[-1]))) is not None and after not in seen:
+            seen.append(after)
+        return seen[-1]
+
+    def _thing_now(self, thing: Sequence[str]) -> set[Thing]:
+        """定的时候记下的一样东西，现在可能的写法：两头照原来的编号（合并撤销了的）、照合并以后的编号。"""
+        subject, kind, target = (str(one) for one in thing)
+        return {(one, kind, other) for one in (subject, self._entity_now(subject)) for other in (target, self._entity_now(target))}
+
+    def _things_of(self, *relation_ids: str) -> list[list[str]]:
+        """这几条关系说的是哪几样东西（主体、关系、客体），记进主人定的那一条待确认（about）。"""
+        return [list(one) for one in sorted({
+            (str(row[0]), str(row[1]), str(row[2])) for relation_id in relation_ids for row in self.conn.execute(
+                "SELECT subject_entity_id, relation_type, object_entity_id FROM relations WHERE relation_id = ?", (relation_id,))})]
+
+    def _pair_now(self, claims: Mapping[str, object]) -> dict[str, object]:
+        """主人定过的一条关系冲突（A9），两边现在是哪两行。那两行还在的照旧；包重发、那几句挪了位置，编号换了的：外部那一边按记下的那几句
+        话找，主人那一边找同一样东西里他说过的那一行。外部说的并进了主人那一行的（照它说的结束了），外部那一边照旧写原来的编号。找不准的
+        不动。"""
+        pair = [str(claims.get("frozen")), str(claims.get("new"))]
+        if not claims.get("about") or not claims.get("said") or self.conn.execute(
+                "SELECT count(*) FROM relations WHERE relation_id IN (?, ?)", pair).fetchone()[0] == len(set(pair)):
+            return dict(claims)
+        said = {(str(one[0]), str(one[1])) for one in claims["said"]}  # type: ignore[attr-defined]
+        rows = {str(row["relation_id"]): bool(row["owner_said"]) for thing in claims["about"] for form in self._thing_now(thing)  # type: ignore[attr-defined]
+                for row in self.conn.execute("SELECT relation_id, owner_said FROM relations WHERE subject_entity_id = ? AND relation_type = ?"
+                                             " AND object_entity_id = ? AND withdrawn_at IS NULL", form)}
+        outside = [one for one in rows if said & {(packet, printed) for packet, printed in self._relation_prints(one)}]
+        mine = [one for one, owner in rows.items() if owner and one not in outside]
+        if len(outside) == 1 and len(mine) == 1:
+            return {**claims, "frozen": mine[0], "new": outside[0]}
+        if len(outside) == 1 and not mine and rows[outside[0]]:
+            return {**claims, "frozen": outside[0]}
+        return dict(claims)
+
+    def _relation_prints(self, relation_id: str) -> list[list[str]]:
+        """这条关系的证据句的指纹（包号、sentence_hash），记进主人定的那一条待确认（said）。"""
+        return [[str(row[0]), str(row[1])] for row in self.conn.execute(
+            "SELECT DISTINCT packet_id, sentence_hash FROM relation_evidence WHERE relation_id = ? AND sentence_hash IS NOT NULL"
+            " ORDER BY packet_id, sentence_hash", (relation_id,))]
+
+    def _asking(self, conflicts: Sequence[tuple[str, str, str]], family: Collection[str]) -> set[tuple[str, str]]:
+        """这一组里对不上的几对，这回要问的 (原值, 新说法)。和冻结的冲突一对一问；和主人亲口说的冲突（A9），外部的同一句话说了两处的
+        （“从甲转到乙”：甲结束了、在乙）只问一次：已经在问的先，再是说在别处的，说它结束了的最后。没处理的里面，这一组现在已经不用问了的
+        （对得上了、主人定过了）删掉。family：这一组的几行。"""
+        outer = [(one, other) for kind, one, other in conflicts if kind == OWNER_WORDS]
+        asking = {(one, other) for kind, one, other in conflicts if kind == "frozen_conflict"}
+        if self._relation_conflicts_open is None:
+            self._relation_conflicts_open = self.conn.execute(
+                "SELECT 1 FROM review_queue WHERE kind = 'frozen_conflict' AND decided_at IS NULL"
+                " AND json_extract(claims, '$.frozen') LIKE 'R%' LIMIT 1").fetchone() is not None
+        waiting = [((str(row["frozen"]), str(row["new"])), int(row["review_id"])) for row in self.conn.execute(
+            "SELECT review_id, json_extract(claims, '$.frozen') AS frozen, json_extract(claims, '$.new') AS new FROM review_queue"
+            " WHERE kind = 'frozen_conflict' AND decided_at IS NULL") if row["frozen"] in family] if self._relation_conflicts_open else []
+        already = {pair for pair, _ in waiting}
+        ended = {str(row[0]) for row in self.conn.execute(
+            f"SELECT relation_id FROM relations WHERE state = 'ended' AND relation_id IN ({_marks(outer)})", [new for _, new in outer])}
+        covered: dict[str, set[str]] = {}
+        for pair in sorted(outer, key=lambda one: (one not in already, one[1] in ended, one)):
+            sentences = {str(row[0]) for row in self.conn.execute(
+                "SELECT sentence_id FROM relation_evidence WHERE relation_id = ?", (pair[1],))}
+            if not sentences & covered.setdefault(pair[0], set()):
+                covered[pair[0]] |= sentences
+                asking.add(pair)
+        stale = [review_id for pair, review_id in waiting if pair not in asking]
+        for review_id in stale:
+            self.conn.execute("DELETE FROM review_queue WHERE review_id = ?", (review_id,))
+        if stale:
+            self.reviews_changed()
+        return asking
+
+    def _conflict_reviews(self, conflicts: Sequence[tuple[str, str, str]], family: Collection[str], now: str) -> None:
+        """关系的冲突进待确认（没进过的才进）：和冻结的冲突、和主人亲口说的冲突（A9）照事实的写法（{frozen, new}）；同一时刻两个
+        记成 other（{relations: [两条], reason: same_time}，主会话定的先用 other，接口文档没有更合适的原因）。family：这一组的几行。"""
+        asking = self._asking(conflicts, family)
         for kind, one, other in conflicts:
-            if kind == "frozen_conflict":
-                if self.conn.execute(
+            if kind in ("frozen_conflict", OWNER_WORDS):
+                if (one, other) not in asking or self.conn.execute(
                     "SELECT 1 FROM review_queue WHERE kind = 'frozen_conflict' AND decided_at IS NULL"
                     " AND json_extract(claims, '$.frozen') = ? AND json_extract(claims, '$.new') = ?",
                     (one, other),
@@ -3893,6 +5068,7 @@ class LedgerWriter:
                     "INSERT INTO review_queue (kind, claims, quotes, created_at) VALUES ('frozen_conflict', ?, ?, ?)",
                     (_json({"frozen": one, "new": other}), _json(quotes), now),
                 )
+                self._relation_conflicts_open = True
                 self.stats.frozen_conflicts += 1
                 continue
             pair = sorted((one, other))
@@ -3979,6 +5155,8 @@ class LedgerWriter:
             changed = False
             for name in ("relation", "frozen", "new"):
                 if claims.get(name) == old:
+                    if {claims.get("frozen"), claims.get("new")} == {old, new}:
+                        continue  # 冲突的两边并成了一段（主人定了照说它结束了的改）：留着原来的编号，不写成自己和自己冲突
                     claims[name] = new
                     changed = True
             pair = claims.get("relations")  # 同一句话里两个的（第二轮审阅 G2）
@@ -4004,47 +5182,112 @@ class LedgerWriter:
     # ---------- 新旧 ----------
 
     @staticmethod
-    def _statements(claims: Sequence[sqlite3.Row]) -> tuple[tuple[int, str], ...]:
-        """这条事实每一句证据的说话时间。claims 是它的说法（_claims_of 读出来的）。"""
-        found: dict[int, str] = {}
+    def _statements(
+        fact_id: str, claims: Sequence[sqlite3.Row], said_by: SaidBy, vouched: Collection[str] = ()
+    ) -> tuple[Statement, ...]:
+        """这条事实的这几处说法（_claims_of 读出来的）是什么时候说的：一条消息一份（merge.Statement）。哪一句是谁说的、是不是
+        外部内容（D204）照 said_by；查不到的、origin 不知道的（旧版本的句子）不算主人说的，也不算外部。vouched：主人自己点过头的那几处
+        说法，当他自己说的（D322）。"""
+        found: dict[tuple[int, Place | None], Statement] = {}
         for row in claims:
             for proof in json.loads(row["proofs"]):
-                found.setdefault(int(proof["said_epoch"]), str(proof["said_at"]))
-        return tuple(sorted(found.items()))
+                origin, role, message_id = said_by.get((fact_id, str(proof["sentence_id"])), (None, None, None))
+                place = _place(proof) if message_id is None else None  # 一封邮件一个时间，里面的行不是先后
+                mine = row["claim_id"] in vouched
+                one = Statement(int(proof["said_epoch"]), str(proof["said_at"]), place, mine or origin == ORIGIN_SAID and role == ROLE_OWNER,
+                                not mine and origin is not None and origin != ORIGIN_SAID)
+                kept = found.get((one.epoch, place))
+                found[(one.epoch, place)] = one if kept is None else kept._replace(
+                    owner=kept.owner or one.owner, external=kept.external and one.external)
+        return tuple(sorted(found.values(), key=said_key))
 
-    @staticmethod
-    def _origins(fact_id: str, claims: Sequence[sqlite3.Row], said_by: Mapping[tuple[str, str], tuple[str | None, str | None]]
-                 ) -> tuple[frozenset[int], frozenset[int]]:
-        """D204：这条事实的这几处说法里，哪几刻（说话时间 epoch）有主人自己说的（origin said、身份 owner），哪几刻的几句全是
-        外部内容（origin 是 external、relayed、attachment_note，J2.13 的转述）。said_by 是 (事实, 句子) → (origin, 说话人身份)，
-        照证据表；查不到的、origin 不知道的（旧版本的句子）不算外部。"""
-        owner: set[int] = set()
-        outside: dict[int, bool] = {}
-        for row in claims:
-            for proof in json.loads(row["proofs"]):
-                origin, role = said_by.get((fact_id, str(proof["sentence_id"])), (None, None))
-                moment = int(proof["said_epoch"])
-                if origin == ORIGIN_SAID and role == ROLE_OWNER:
-                    owner.add(moment)
-                outside[moment] = outside.get(moment, True) and origin is not None and origin != ORIGIN_SAID
-        return frozenset(owner), frozenset(moment for moment, yes in outside.items() if yes)
+    def _vouched(self, members: Sequence[GroupFact], paused: Mapping[str, Sequence[Statement]]
+                 ) -> tuple[list[GroupFact], dict[str, Sequence[Statement]]]:
+        """主人定过的照他定的算（D322）。paused：判了先停、另记一条的那几条，每一句都在。返回改过的这两样。
+        - “用新的”：那以前这一条说过的几句，从此当主人自己说的，外部内容再说别的、说回原来的，先问他；以前只对那一对算数，又来一封邮件，一句
+          话就换回去了。算在他定的那一刻（RULED_AT）：那封信以后、那一刻以前，谁又说了一遍原来的（那一包晚到的也是），排到那封信前面，不然
+          他点了，账没改。用的是先停的：原来那一条照旧现行，话的先后不动，当他那一刻又说了一遍停着。
+        - “留原来的”：他最后一次说原来的以后、那一刻以前说过新的那几句（晚到的），当外部内容说的；那封信以后 Bot、同事说过的，他后来又说过
+          原来的也一样。
+        - 定完以后，输的那一边 Bot、同事又说，不能自己换回去：也当外部内容说的，先问他，否过的不再问。他自己又说了、有人说了第三个换掉了赢的，
+          这一对就不再管，照旧是谁后说听谁的。
+        - “两边都留”：记下和谁一起留、哪一刻点的（几对连在一起的算一堆），外部内容后来说的别的，哪一条都不替代。"""
+        told: dict[str, Sequence[Statement]] = {member.fact_id: member.statements for member in members} | dict(paused)
+        rulings = [(at, old, new, decision, by) for new in told for old, (decision, at, by) in self._rulings_on(new).items()]
+        if not rulings:
+            return list(members), dict(paused)
+        beside: dict[str, set[str]] = {}
+        for _, old, new, decision, by in rulings:
+            if decision == KEEP_BOTH and by == "owner":
+                together = beside.get(old, {old}) | beside.get(new, {new})
+                beside.update(dict.fromkeys(together, together))
+        changes: dict[str, list[tuple[Callable[[Statement], bool], dict[str, object]]]] = {}  # 哪条事实：它的哪几句、改成什么
+        clicked: dict[str, list[Statement]] = {}  # 点了用它的先停：那一刻
 
-    def _switched(self, members: Sequence[GroupFact]) -> set[tuple[str, str]]:
-        """D204：主人定过“照外部换”的那几对 (主人原话那条, 外部那条)：这一对最后一次的决定是用新值。组里有没冻结的主人原话、
-        又有外部那一刻时才查。"""
-        protected = sorted(member.fact_id for member in members if member.owner and not member.frozen)
-        if not protected or not any(member.external for member in members):
-            return set()
-        last: dict[tuple[str, str], str] = {}
-        for chunk in _chunks(protected):
+        def redo(fact_id: str, chosen: Callable[[Statement], bool], **values: object) -> None:
+            changes.setdefault(fact_id, []).append((chosen, values))
+            told[fact_id] = tuple(one._replace(**values) if chosen(one) else one for one in told.get(fact_id, ()))  # type: ignore[arg-type]
+
+        his = sorted((at, old, new, decision, by) for at, old, new, decision, by in rulings
+                     if decision == KEEP_NEW or decision == KEEP_FROZEN and by == "owner")
+        for at, old, new, decision, by in his:
+            if decision == KEEP_NEW:
+                redo(new, lambda one, at=at: one.epoch <= at, owner=True, external=False)  # type: ignore[misc]
+            letter = asked_letter(told.get(old, ()), [one for one in told[new] if one.epoch <= at])
+            if decision == KEEP_NEW and new in paused:
+                clicked.setdefault(new, []).append(Statement(at, None, owner=True))
+            elif decision == KEEP_NEW and letter is not None:  # 软变化答的是以前那一句：答以前他自己后来说过的照旧算（soft）
+                redo(old, lambda one, at=at, letter=letter, by=by: one.epoch <= at and not said_after(letter, one)  # type: ignore[misc]
+                     and not (by == "soft" and one.owner), epoch=letter.epoch - 1, at=letter.at, place=None)
+            elif decision == KEEP_FROZEN and (own := max((one for one in told.get(old, ()) if one.owner and one.epoch <= at), key=said_key,
+                                                         default=None)) is not None:
+                redo(new, lambda one, at=at, own=own, letter=letter: one.epoch <= at and not one.external and (  # type: ignore[misc]
+                    said_after(one, own) or not one.owner and letter is not None and said_after(one, letter)), owner=False, external=True, echo=True)
+        for at, old, new, decision, _ in his:
+            lost, won = (old, new) if decision == KEEP_NEW else (new, old)
+            if not told.get(lost) or not told.get(won):
+                continue
+            with_won = {won, *beside.get(won, ()), *paused}
+            over = min((one for fact_id, statements in told.items() for one in statements if one.epoch > at and not one.external
+                        and (one.owner if fact_id == lost else fact_id not in with_won)), key=said_key, default=None)
+            redo(lost, lambda one, at=at, over=over: one.epoch > at and not one.owner and not one.external  # type: ignore[misc]
+                 and (over is None or not said_after(one, over)), external=True, echo=True)
+
+        def redone(fact_id: str, statements: Sequence[Statement]) -> tuple[Statement, ...]:
+            for chosen, values in changes.get(fact_id, ()):
+                statements = tuple(one._replace(**values) if chosen(one) else one for one in statements)  # type: ignore[arg-type]
+            return tuple(statements)
+
+        found = []
+        for member in members:
+            kept = max((at for decision, at, by in self._rulings_on(member.fact_id).values() if decision == KEEP_BOTH and by == "owner"), default=None)
+            found.append(replace(member, statements=redone(member.fact_id, member.statements), kept=kept,
+                                 beside=frozenset(beside.get(member.fact_id, ())) - {member.fact_id}))
+        return found, {fact_id: (*redone(fact_id, statements), *clicked.get(fact_id, ())) for fact_id, statements in paused.items()}
+
+    def _rulings_on(self, fact_id: str) -> Mapping[str, tuple[str, int, str]]:
+        """新说的是这一条、和原值对不上的几对，最后一回怎么定的：原值 → (怎么定的, 什么时候, 谁定的)。原值那一包后来撤回了的也在：他点过的，
+        照旧算他定的。冻结这一条时自动关掉的（CLOSED_BY_FREEZE）写的是两边都留、主人，可他没点过两边都留：谁定的写成 freeze。软变化他自己答了
+        要改的（先停、结束、换新的）也在，当“用新的”。"""
+        if self._fact_rulings is None:
+            self._fact_rulings = {}
             for row in self.conn.execute(
-                "SELECT json_extract(claims, '$.frozen') AS frozen, json_extract(claims, '$.new') AS new, decision FROM review_queue"
-                f" WHERE kind = 'frozen_conflict' AND decided_at IS NOT NULL AND json_extract(claims, '$.frozen') IN ({_marks(chunk)})"
-                " ORDER BY review_id",
-                chunk,
+                f"SELECT json_extract(claims, '$.frozen') AS old, json_extract(claims, '$.new') AS new, decision, {RULED_AT} AS ruled_at,"
+                f" iif(json_extract(claims, '$.{CLOSED_BY_FREEZE}'), 'freeze', decided_by) AS decided_by, review_id"
+                " FROM review_queue WHERE kind = 'frozen_conflict' AND decided_at IS NOT NULL UNION ALL"
+                f" SELECT json_extract(claims, '$.old'), json_extract(claims, '$.fact'), ?, {RULED_AT}, 'soft', review_id"
+                " FROM review_queue WHERE kind = 'soft_change' AND decided_by = 'owner' AND json_extract(claims, '$.item') = 'fact'"
+                " AND json_extract(claims, '$.old') IS NOT NULL AND decision IN (SELECT value FROM json_each(?)) ORDER BY review_id",
+                (KEEP_NEW, _json(sorted(soft_rules.CHANGES))),
             ):
-                last[(str(row["frozen"]), str(row["new"]))] = str(row["decision"])
-        return {pair for pair, decision in last.items() if decision == KEEP_NEW}
+                if (moment := parse_aware(str(row["ruled_at"]))) is not None:
+                    self._fact_rulings.setdefault(str(row["new"]), {})[str(row["old"])] = (
+                        str(row["decision"]), epoch(moment), str(row["decided_by"]))
+        return self._fact_rulings.get(fact_id, {})
+
+    def _taken_at(self, fact_id: str) -> int | None:
+        """主人什么时候点过用这一条、不用原来的；没点过的是 None。"""
+        return max((at for decision, at, _ in self._rulings_on(fact_id).values() if decision == KEEP_NEW), default=None)
 
     def _drop_settled(self, rows: Sequence[sqlite3.Row], asking: Collection[tuple[str, str]],
                       settled: Collection[tuple[str, str]]) -> None:
@@ -4079,44 +5322,76 @@ class LedgerWriter:
         ).fetchall()
         claims_of = {row["fact_id"]: self._claims_of(row["fact_id"]) for row in rows}
         frozen_facts = {row["fact_id"] for row in rows if row["frozen"]}  # 主人冻结的不挡（主人担保了）
+        # 每一句是谁说的、是不是外部内容（D204）、是不是邮件：一组一句 SQL；一条的组不判新旧，不查
+        said_by: SaidBy = {(row[0], row[1]): (row[2], row[3], row[4]) for row in self.conn.execute(
+            "SELECT v.fact_id, v.sentence_id, v.origin, v.speaker_role, v.message_id FROM evidence AS v"
+            " JOIN facts AS f ON f.fact_id = v.fact_id WHERE f.group_key = ? AND f.withdrawn_at IS NULL", (group,))} if len(rows) > 1 else {}
         # 进图前检查转人工、主人还没说留下的（J5.3）：不参加新旧，也不当软变化的候选（照 J4.4 软变化挡住的那条路）
         judge_held = self._fact_holds([claim for fact_id, claims in claims_of.items() if fact_id not in frozen_facts
                                        for claim in claims])  # 冻结的是主人担保的，不挡（审阅第 2 条）
-        held, parallel, judged_at = self._soft_facts({fact_id: [claim for claim in claims if claim["claim_id"] not in judge_held]
-                                                     for fact_id, claims in claims_of.items()
-                                                     if fact_id not in frozen_facts})  # 软变化（J4.4 第 4 段）
-        # 每一句是谁说的、是不是外部内容（D204）：照证据表（写证据时从原文索引抄的），一组一句 SQL；一条的组不判新旧，不查
-        said_by = {(row[0], row[1]): (row[2], row[3]) for row in self.conn.execute(
-            "SELECT v.fact_id, v.sentence_id, v.origin, v.speaker_role FROM evidence AS v JOIN facts AS f ON f.fact_id = v.fact_id"
-            " WHERE f.group_key = ? AND f.withdrawn_at IS NULL", (group,))} if len(rows) > 1 else {}
+        held, parallel, judged_at, vouched, quiet = self._soft_facts(
+            {fact_id: [claim for claim in claims if claim["claim_id"] not in judge_held] for fact_id, claims in claims_of.items()
+             if fact_id not in frozen_facts}, said_by)  # 软变化（J4.4 第 4 段）
+        # 主人自己答过的：软变化答了要改的、进图前检查转人工说了留下的（D322：他点过的就当他自己说的，不再问第二遍“要不要照外部改”）
+        vouched |= {claim["claim_id"] for claims in claims_of.values() for claim in claims
+                    if claim["judge_hold"] and claim["claim_id"] not in judge_held}
         members = []
         for row in rows:
             usable = [claim for claim in claims_of[row["fact_id"]] if claim["claim_id"] not in held and claim["claim_id"] not in parallel
                       and claim["claim_id"] not in judge_held]
-            statements = self._statements(usable)
-            owner, external = self._origins(row["fact_id"], usable, said_by)
+            statements = self._statements(row["fact_id"], usable, said_by, vouched)
             if not claims_of[row["fact_id"]] and row["as_of_epoch"] is not None:  # 冻结的、说法都没了的：按它最后的 as_of
-                statements = ((row["as_of_epoch"], row["as_of"]),)
+                statements = (Statement(row["as_of_epoch"], row["as_of"]),)
             if statements:
-                members.append(GroupFact(row["fact_id"], statements, bool(row["frozen"]), owner, external))
-        result = succession(members, self._switched(members))
-        superseded = dict(result.superseded)
+                members.append(GroupFact(row["fact_id"], statements, bool(row["frozen"])))
+        resting = {}  # 判了暂停、和旧的同时现行的那几条：头一回说起的那句也在里面
+        for fact_id, claims in claims_of.items():
+            if any(claim["claim_id"] in parallel for claim in claims):
+                resting[fact_id] = self._statements(
+                    fact_id, [claim for claim in claims if claim["claim_id"] not in held and claim["claim_id"] not in judge_held], said_by, vouched)
+        members, resting = self._vouched(members, resting)
+        result = succession(members)
+        # 主人点过两边都留的，外部内容又说第三个：只拿他自己说的那一条问一回，答了“留原来的”两条都在。他说的那一条没了（撤回了）才拿这一条问
+        both = {member.fact_id: member.beside for member in members
+                if member.kept is not None and not member.frozen and not any(one.owner for one in member.statements)}
+        superseded, conflicts = dict(result.superseded), [(old, new) for old, new in result.conflicts if old not in both or not (
+            new in result.superseded or any((other, new) in result.conflicts for other in both[old]))]
         for old_id, (newer, at) in list(superseded.items()):
             if (newer, at) in judged_at:  # 软变化判了结束、换新的：那一处替代旧的那一次，替代时间取判的那天
                 superseded[old_id] = (newer, judged_at[(newer, at)])
         # 判了暂停、和旧的同时现行的那条：不替代别的，后来说的别的值照常替代它（第三轮审阅 S4）
-        for fact_id, claims in claims_of.items():
-            mine = [claim for claim in claims if claim["claim_id"] in parallel]
-            if not mine or any(claim["claim_id"] not in parallel and claim["claim_id"] not in held for claim in claims):
-                continue
-            last = max(moment for moment, _ in self._statements(mine))
-            later = min(((moment, at or "", member.fact_id) for member in members if member.fact_id != fact_id
-                         for moment, at in member.statements if moment > last), default=None)
+        owners = {member.fact_id for member in members if any(one.owner for one in member.statements)} if resting else set()
+
+        def present_since(spoken: Sequence[Statement], others: Sequence[tuple[Statement, str]]) -> list[Statement]:
+            """先停、又接着做、再先停，来回几次的：主人、Bot、同事最后一次说别的值以后又说的那几句才算现在这一回（D322 的复核，中5）。"""
+            turned = max((one for one, _ in others if not one.external), key=said_key, default=None)
+            return [one for one in spoken if turned is None or not said_after(turned, one)]
+
+        for fact_id, spoken in resting.items():
+            others = [(one, member.fact_id) for member in members if member.fact_id != fact_id for one in member.statements if not one.echo]
+            # 外部内容说先停、还在问他的：Bot、同事又说了一遍他说的那一条，不算他答过（和上面一样，D322 的复核）
+            firm = [(one, other) for one, other in others if one.owner or one.external or other not in owners]
+            present = present_since(spoken, firm)
+            if present and all(one.external for one in present):
+                others = firm
+            else:
+                present = present_since(spoken, others)
+            his = any(one.owner for one in present)
+            later = min(((one, other) for one, other in others if all(said_after(one, pause) for pause in spoken) and not (his and one.external)),
+                        key=lambda item: (*said_key(item[0]), item[1]), default=None)
             if later is not None:
-                superseded[fact_id] = (later[2], later[1])
+                superseded[fact_id] = (later[1], later[0].at or "")
+                continue
+            superseded.pop(fact_id, None)  # 头一回说起它就是先停的，那一句照常参加新旧、早被换掉了：现在这一回还算
+            if all(one.external for one in present):  # 外部内容说先停：旧的是主人说的、冻结的，先问他，不直接并排（D322）
+                again = {new for _, new in result.conflicts}  # 他点掉了、又有人说回来，自己还在等他定的：不拿它问
+                conflicts += [(member.fact_id, fact_id) for member in members if member.fact_id != fact_id
+                              and (member.frozen or member.fact_id not in again and any(one.owner for one in member.statements))
+                              and all(said_after(one, other) for one in present for other in member.statements
+                                      if other.owner or not other.external and member.fact_id not in owners)]
         held_only = {fact_id for fact_id, claims in claims_of.items()
                      if claims and all(claim["claim_id"] in held or claim["claim_id"] in judge_held for claim in claims)}
-        decisions = {pair: self._frozen_decision(*pair) for pair in result.conflicts}
+        decisions = {pair: self._frozen_decision(*pair) for pair in conflicts}
         for (frozen, newer), decided in decisions.items():
             if decided is not None and decided[0] == KEEP_FROZEN and newer not in superseded:
                 superseded[newer] = (frozen, decided[1])  # 主人留原值：新说法算被冻结的（主人原话的）那条替代了
@@ -4170,9 +5445,10 @@ class LedgerWriter:
                 (_json({"frozen": frozen, "new": newer}), _json(quotes), now),
             )
             self.stats.frozen_conflicts += 1
-        for claim_id, (sentence, fact_id) in sorted(held.items()):  # 软变化先挡住的那几处进待确认（J4.4 第 4 段）
+        asked = {claim_id: pair for claim_id, pair in held.items() if claim_id not in quiet}
+        for claim_id, (sentence, fact_id) in sorted(asked.items()):  # 软变化先挡住的那几处进待确认（J4.4 第 4 段）
             self._soft_review("fact", fact_id, claim_id, sentence, fact_id, now)
-        self._unhold(SOFT_CHANGE, "fact", [row["fact_id"] for row in rows], set(held.values()))
+        self._unhold(SOFT_CHANGE, "fact", [row["fact_id"] for row in rows], set(asked.values()))
 
     def _is_frozen(self, item_id: object) -> bool:
         """这条事实或者关系现在冻结着没有。"""
@@ -4185,13 +5461,13 @@ class LedgerWriter:
         """这一对冻结冲突定过没有：最后一次的 (决定, 定的时间)。用新值、解除冻结（keep_new、unfrozen）的不算：
         那时它已经不冻结了，现在又冻结了，冲突要重新问。别的决定都算定过了。"""
         row = self.conn.execute(
-            "SELECT decision, decided_at FROM review_queue WHERE kind = 'frozen_conflict' AND decided_at IS NOT NULL"
+            f"SELECT decision, {RULED_AT} AS ruled_at FROM review_queue WHERE kind = 'frozen_conflict' AND decided_at IS NOT NULL"
             " AND json_extract(claims, '$.frozen') = ? AND json_extract(claims, '$.new') = ? ORDER BY review_id DESC LIMIT 1",
             (frozen, newer),
         ).fetchone()
         if row is None or row["decision"] in (KEEP_NEW, UNFROZEN):
             return None
-        return (row["decision"], row["decided_at"])
+        return (row["decision"], row["ruled_at"])
 
     # ---------- 冻结和待确认（javmem.review） ----------
 
@@ -4298,6 +5574,7 @@ class LedgerWriter:
                         " VALUES ('frozen_conflict', ?, '[]', ?, ?, 'owner', ?)",
                         (_json({"frozen": fact_id, "new": newer}), UNFROZEN, now, now),
                     )
+        self.reviews_changed()
 
     def _fact_entities(self, fact_id: str) -> set[str]:
         found = {row[0] for row in self.conn.execute("SELECT entity_id FROM fact_entities WHERE fact_id = ?", (fact_id,))}
@@ -4329,12 +5606,15 @@ class LedgerWriter:
         if row is None or row["decided_at"] is not None:
             raise ValueError("没有这条待确认，或者已经定过了")
         kind, claims = row["kind"], json.loads(row["claims"])
+        if _review_type(kind, claims) in SHARE_REASONS:  # 点名共享（H3.4）
+            self.close_share_review(review_id, decision, now, by=by)
+            return
         if kind == SOFT_CHANGE and by == "auto" and decision == soft_rules.EXPIRE_ACTION:  # 30 天没人管（D151）
             self._decide_soft(review_id, claims, soft_rules.Action(soft_rules.KEEP), now, by=by, tier="rule",
                               judge="D151 30 天没人管", verdict=soft_rules.KEEP)
             return
         if kind == SOFT_CHANGE and decision in SOFT_VERDICTS:  # 主人答了六选一（A 到 E），照 rules.action 执行
-            from javmem.soft.judge import normal_date  # judge 要用 extract，放这里免得一开始就互相导入
+            from javmem.soft.verdicts import normal_date  # verdicts 要用 extract，放这里免得一开始就互相导入
 
             said_at = self._said_at(str(claims.get("sentence")))
             precision = "unknown"
@@ -4351,6 +5631,12 @@ class LedgerWriter:
         allowed = _DECISIONS.get(_review_type(kind, claims), ())
         if decision not in allowed:
             raise ValueError(f"这条待确认只能定成：{'、'.join(allowed) or '还不能用命令处理'}")
+        if kind == "frozen_conflict" and str(claims["new"]).startswith("R"):  # 定的是外部（新说的）哪几句、哪样东西（_outer_ruling）
+            claims["said"] = self._relation_prints(str(claims["new"]))
+            claims["about"] = self._things_of(str(claims["frozen"]), str(claims["new"]))
+            was = self.conn.execute("SELECT state FROM relations WHERE relation_id = ?", (claims["frozen"],)).fetchone()
+            claims["was"] = was[0] if was is not None else None  # 原来那一边什么样：点完以后又说回去的认得出（_as_decided）
+            self.conn.execute("UPDATE review_queue SET claims = ? WHERE review_id = ?", (_json(claims), review_id))
         self.conn.execute(
             "UPDATE review_queue SET decision = ?, decided_at = ?, decided_by = ? WHERE review_id = ?",
             (decision, now, by, review_id),
@@ -4524,9 +5810,15 @@ class LedgerWriter:
         record.pop("not_done", None)
         if (action.kind in (soft_rules.PAUSE, soft_rules.END) and item == "relation" and old_identity
                 and old_identity != claims.get("key")):  # 判给同一组别的那一条的：它冻结着就不改（第三轮审阅小的第 6 条）
-            target = self.conn.execute("SELECT frozen, state, superseded_by FROM relations WHERE relation_id = ?", (old_id,)).fetchone()
+            target = self.conn.execute("SELECT * FROM relations WHERE relation_id = ?", (old_id,)).fetchone()
             if target is not None and target["frozen"] and (target["state"] != "ended" or target["superseded_by"] is not None):
                 record["not_done"] = "frozen"
+            elif target is not None and not target["frozen"] and judge != "owner" and self._owners_own(target) and self.conn.execute(
+                "SELECT 1 FROM relations WHERE relation_id = ? AND secondhand = 1", (claims.get("relation"),)
+            ).fetchone():  # 主人说过、点过的，外部内容那一句模型判了也不改它（A9；relation_timeline 里一样认）：带上建议问主人（D322）
+                action = replace(action, kind=soft_rules.REVIEW, review_kind=soft_rules.REVIEW_KIND, suggestion=verdict,
+                                 reasons=(soft_rules.OWNER_WORDS,))
+                record["action"] = action.as_dict()
         if action.kind == soft_rules.REVIEW:
             record.update(suggestion=action.suggestion, reasons=list(action.reasons))
             self.conn.execute("UPDATE review_queue SET claims = ? WHERE review_id = ?", (_json(record), review_id))
@@ -4544,7 +5836,7 @@ class LedgerWriter:
             "INSERT INTO audit_log (check_kind, item_kind, item_id, trusted, basis, packet_id, revision, probability, created_at,"
             " tier, judge) VALUES ('soft_change', ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?)",
             (item if old_id is None else str(getattr(old, "kind", item)), str(old_id or claims.get(item)),
-             f"{verdict} {action.kind}" + ("（冻结着，没执行）" if record.get("not_done") else ""), sentence,
+             f"{verdict} {action.kind}" + _NOT_DONE.get(str(record.get("not_done")), ""), sentence,
              where[0] if where else None, where[1] if where else None, now, tier, judge),
         )
         if action.kind != soft_rules.REVIEW:
@@ -4560,12 +5852,12 @@ class LedgerWriter:
 
     def apply_soft_verdicts(self, soft_dir: Path, now: str, *, model: str | None = None) -> int:
         """写账最后一步（J4.4 第 4 段）：没处理的软变化待确认，按题号（javmem.soft.find 出的题：句子加旧的编号算的）
-        到 soft.db 找结论（javmem.soft.judge.stored_items），照 javmem.soft.rules.action 执行（_decide_soft：
+        到 soft.db 找结论（javmem.soft.verdicts.stored_items），照 javmem.soft.rules.action 执行（_decide_soft：
         decided_by 是 auto，表上只有 owner、auto 两种；judge 记下模型和提示词版本，audit_log 的 tier 是 model）。soft.db 没有、题出不来、还没判的不动：旧的照旧。返回照结论
-        处理了几条（要主人看的也算）。model 默认照 JAVMEM_SOFT_*（javmem.soft.claude.SoftSettings）。不自己开事务。"""
-        from javmem.soft.claude import SoftSettings
+        处理了几条（要主人看的也算）。model 默认照 JAVMEM_SOFT_*（javmem.soft.settings.SoftSettings）。不自己开事务。"""
+        from javmem.soft.settings import SoftSettings
         from javmem.soft.find import find_cases
-        from javmem.soft.judge import PROMPT_VERSION, STORE_FILE, store_signature, stored_items
+        from javmem.soft.verdicts import PROMPT_VERSION, STORE_FILE, store_signature, stored_items
 
         path = soft_dir / STORE_FILE
         if not path.exists():
@@ -4616,8 +5908,8 @@ class LedgerWriter:
 
     def expire_reviews(self, now: str, before: str) -> list[int]:
         """D6：没处理的待确认，建了 30 天（before 以前建的）还没人管的，按“两边都留”关掉（decided_by 是 auto）：
-        和冻结的冲突、实体有歧义的两边都留；证据都撤回了的冻结事实接着藏着，不删也不放回来。还没有命令能处理的那几种
-        不动。不自己开事务。返回关掉的编号。"""
+        和冻结的冲突、实体有歧义的两边都留；证据都撤回了的冻结事实接着藏着，不删也不放回来。主人说过、点过的（原值没冻结）和外部内容
+        说的对不上的，单有一格（OWNER_WORDS）。还没有命令能处理的那几种不动。不自己开事务。返回关掉的编号。"""
         cutoff = parse_aware(before)
         closed = []
         for row in self.conn.execute(
@@ -4626,7 +5918,10 @@ class LedgerWriter:
             created = parse_aware(row["created_at"])
             if created is None or cutoff is None or created >= cutoff:
                 continue
-            kind = _review_type(row["kind"], json.loads(row["claims"]))
+            claims = json.loads(row["claims"])
+            kind = _review_type(row["kind"], claims)
+            if kind == "frozen_conflict" and not self._is_frozen(claims.get("frozen")):
+                kind = OWNER_WORDS
             decision = _EXPIRE.get(kind)
             if decision is None:
                 continue
@@ -4979,6 +6274,8 @@ class WriteRun:
     permanent: list[str] = field(default_factory=list)  # 其中 L3 重调也没用的窗口（不发的、截断拒答这类）：要 --retry-failed
     recheck_missing: list[str] = field(default_factory=list)  # 其中过了规则、还没有模型复核判定的窗口：要 extract --recheck
     recheck_permanent: list[str] = field(default_factory=list)  # 其中复核重调也没用的（截断、拒答、格式错、发不出去）
+    shares_hidden: list[str] = field(default_factory=list)  # 点名共享（H3.4）：原条撤回了、这一次跟着撤回的小包（少见）
+    write_failed: dict[str, str] = field(default_factory=dict)  # 写的时候出错、整个没写的窗口（没有窗口的包记包号）：哪种错、在哪一行
 
 
 def _target_packets(item: Checked) -> list[tuple[str, int]]:
@@ -4992,6 +6289,20 @@ def _window_order(item: Checked) -> tuple[int, str]:
 
 
 MAX_INPUT_CHARS = ExtractOptions().max_input_chars  # 窗口写出来超过这么多字的，L3 不发（too_big）
+WRITE_ERROR = "write_error"  # extraction_note 里的种类：抽出来了、写账的时候出错（H3.23 A6）
+_SOURCE = str(Path(__file__).parents[1])  # src/javmem
+
+
+def _only_this_window(error: Exception) -> bool:
+    """写一个窗口出的错是不是只怪这一个窗口。账本锁住、磁盘满、读写不了、库坏了、内存不够，换一个窗口也一样，不算：照旧整个停下。"""
+    return not isinstance(error, (sqlite3.OperationalError, OSError, MemoryError)) and type(error) is not sqlite3.DatabaseError
+
+
+def _what_and_where(error: Exception) -> str:
+    """哪种错、抛在 javmem 的哪一行：`IntegrityError（write.py:3304）`。错里的话不带，里面可能有原文。"""
+    ours = [frame for frame in traceback.extract_tb(error.__traceback__) if frame.filename.startswith(_SOURCE)]
+    where = f"（{Path(ours[-1].filename).name}:{ours[-1].lineno}）" if ours else ""
+    return f"{type(error).__name__}{where}"
 
 
 def run_write(
@@ -5017,6 +6328,9 @@ def run_write(
     extraction_note 记原因（排队修）：巡检报出来，要 javmem extract --retry-failed。别的（还没抽、一时的毛病）留着、
     或者回到 queued。failed 的包取包时照样取，下次都有结果了就 done。packets 是这一批的包 (包号, 版本)：一个窗口都
     没有的（整包都是同步消息、系统事件），没什么可抽，最后也改成 done。
+
+    一个窗口写的时候出错（H3.23 A6）：它的事务整个撤销，记在 write_failed，它的包照上面标成 failed（原因 write_error），别的
+    窗口照写；账本、磁盘自己出的错照旧往外抛。
 
     向量先按这一批过了 L4 的事实文字一起算好（缓存里有的不再算，每批算完就进缓存）；向量服务调不通，账照写，
     向量先空着，写完这一批补一遍，补不上的下次 javmem write 开头再补。
@@ -5086,6 +6400,15 @@ def run_write(
             service_ok = False
             run.stopped = f"embedding: {error}"
 
+    def give_up(what: str, stuck: Iterable[tuple[str, int]], error: Exception, counted: WriteStats) -> None:
+        writer.rolled_back(counted)
+        run.write_failed[what] = _what_and_where(error)
+        for packet in stuck:
+            blocked.add(packet)
+            reasons.setdefault(packet, Counter())[WRITE_ERROR] += 1
+        if log is not None:
+            log(f"{what}：写账出错（{run.write_failed[what]}），没写")
+
     fill()
     ensure(texts)
     for item in checked:
@@ -5094,12 +6417,19 @@ def run_write(
         done = [
             packet for packet in _target_packets(item) if last_window[packet] == item.window.window_id and packet not in blocked
         ]
-        if writer.already_written(item):
-            writer.mark_done(done)
-            writer.stats.windows_skipped += 1
+        counted = deepcopy(writer.stats)
+        try:
+            if writer.already_written(item):
+                writer.mark_done(done)
+                writer.stats.windows_skipped += 1
+                continue
+            ensure(writer.texts_needed(item))
+            written = writer.write_window(item, vectors, done=done)
+        except Exception as error:  # noqa: BLE001 - 一个窗口的毛病不让整批停下
+            if not _only_this_window(error):
+                raise
+            give_up(item.window.window_id, _target_packets(item), error, counted)
             continue
-        ensure(writer.texts_needed(item))
-        written = writer.write_window(item, vectors, done=done)
         if log is not None:
             what = f"说法 {len(item.check.passed)}，隔离 {len(item.check.quarantined)}" if written else "包换了版本，没写"
             log(f"{item.window.window_id}：{what}")
@@ -5107,16 +6437,25 @@ def run_write(
     if empty:
         with transaction(writer.conn):
             for packet_id, revision in empty:
-                cursor = writer.conn.execute(
-                    "UPDATE packets SET extraction = 'done', extraction_note = NULL"
-                    " WHERE packet_id = ? AND revision = ? AND state = 'current' AND extraction IN ('queued', 'failed')",
-                    (packet_id, revision),
-                )
-                writer.stats.packets_done += cursor.rowcount
-                if cursor.rowcount:  # 一个窗口都没有了（比如句子都撤回了）：以前的窗口都少掉了
-                    writer.stats.stale_claims += writer.drop_stale_windows(packet_id, frozenset())
+                counted = deepcopy(writer.stats)
+                try:
+                    with transaction(writer.conn):  # 里层是保存点：出错只撤这一个包的
+                        cursor = writer.conn.execute(
+                            "UPDATE packets SET extraction = 'done', extraction_note = NULL"
+                            " WHERE packet_id = ? AND revision = ? AND state = 'current' AND extraction IN ('queued', 'failed')",
+                            (packet_id, revision),
+                        )
+                        writer.stats.packets_done += cursor.rowcount
+                        if cursor.rowcount:  # 一个窗口都没有了（比如句子都撤回了）：以前的窗口都少掉了
+                            writer.stats.stale_claims += writer.drop_stale_windows(packet_id, frozenset())
+                except Exception as error:  # noqa: BLE001 - 一个包的毛病不让整批停下
+                    if not _only_this_window(error):
+                        raise
+                    give_up(packet_id, [(packet_id, revision)], error, counted)
     run.waiting = sorted(blocked)
     run.failed = _settle_blocked(writer.conn, run.waiting, reasons, requeue=not partial)
+    with transaction(writer.conn):  # 点名共享（H3.4）：这一批写完，看一眼共享出去的那几条的原条变了没有
+        run.shares_hidden = writer.follow_shares(_now())
     if service_ok:
         fill()
     return run

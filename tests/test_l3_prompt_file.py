@@ -232,18 +232,6 @@ def test_versions_names_the_prompt_file(tmp_path: Path) -> None:
     assert str(versions.models(bad)["l3_prompt"]).startswith("写错了") and versions.prompts(bad) == versions.prompts({})
 
 
-def test_the_drills_pass_the_prompt_file_on(tmp_path: Path) -> None:
-    from javmem.drill import common, poison
-
-    base = {"JAVMEM_L3_PROMPT_FILE": str(tmp_path / "候选.md"), "JAVMEM_LLM_API_KEY": "sk-not-real"}
-    env = common.drill_env(base, data=tmp_path / "data", token_ledger=tmp_path / "t.csv")
-    assert env["JAVMEM_L3_PROMPT_FILE"] == base["JAVMEM_L3_PROMPT_FILE"] and "JAVMEM_LLM_API_KEY" not in env
-    real = poison.poison_env(base, data=tmp_path / "d", config=tmp_path / "c", ledger=tmp_path / "l.csv", real=True)
-    assert real["JAVMEM_L3_PROMPT_FILE"] == base["JAVMEM_L3_PROMPT_FILE"]
-    fake = poison.poison_env(base, data=tmp_path / "d", config=tmp_path / "c", ledger=tmp_path / "l.csv", real=False)
-    assert "JAVMEM_L3_PROMPT_FILE" not in fake and fake["JAVMEM_L3_PROMPT"] == "l3-v20"  # 假的那一遍照旧钉着 l3-v20
-
-
 def test_the_merge_tool_wants_the_same_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """合并工具照账本的 extracted_by 重写窗口：当初是文件抽的，现在要配上同一个文件（一个字不差）才合并。"""
     from javmem import merging

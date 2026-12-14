@@ -25,6 +25,7 @@ cd javmem
 python -m venv .venv
 .venv\Scripts\python -m pip install --require-hashes --no-deps -r requirements\main.txt
 .venv\Scripts\python -m pip install --no-deps --no-build-isolation -e .
+.venv\Scripts\python -m pip install --no-deps --no-build-isolation -e extra
 ```
 
 Linux（macOS 应该也行，没测过）：
@@ -35,11 +36,16 @@ cd javmem
 python3 -m venv .venv
 .venv/bin/python -m pip install --require-hashes --no-deps -r requirements/main.txt
 .venv/bin/python -m pip install --no-deps --no-build-isolation -e .
+.venv/bin/python -m pip install --no-deps --no-build-isolation -e extra
 ```
 
-要跑测试的把 `main.txt` 换成 `dev.txt`（多了 pytest）。用 Claude 判软变化、跑 Graphiti 支线的另有两份锁文件，见 [docs/development.md](docs/development.md)。
+最后一行装的是“额外那一份”（`extra/`）：离线工具（演示、打分、回归这些）和平时用不上的几样。只要正式那一套的可以不装，那几条命令会说“没装”。
+
+要跑测试的把 `main.txt` 换成 `dev.txt`（多了 pytest、hypothesis、pytest-xdist）。用 Claude 判软变化、跑 Graphiti 支线的另有两份锁文件，见 [docs/development.md](docs/development.md)。
 
 ## 先看一遍演示（不要密钥）
+
+演示在“额外那一份”里，照上面“装”那一节把最后一行也装上。
 
 ```powershell
 .venv\Scripts\javmem demo --to $env:TEMP\javmem-demo

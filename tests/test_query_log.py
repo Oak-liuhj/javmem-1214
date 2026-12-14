@@ -687,23 +687,6 @@ def test_the_lock_files_stay_readable_while_held(tmp_path: Path) -> None:
         holder.wait(30)
 
 
-def test_backup_and_the_drill_leave_the_query_log_locks_out(tmp_path: Path) -> None:
-    """备份、删除演练拷数据目录时，问答日志旁边的 .lock 不拷（锁文件拷了没用）。日志、那一笔照拷。"""
-    from javmem import backup
-    from javmem.drill.common import copy_data_dir
-
-    for name in ("qa.jsonl.lock", "desk-two.jsonl.lock", f"{qalog.INDEX_FILE}.lock"):
-        assert backup._is_lock(name) and qalog.is_lock_name(name)
-    assert not backup._is_lock("qa.jsonl") and not qalog.is_lock_name(qalog.INDEX_FILE)
-    source = tmp_path / "source"
-    logs = source / "logs"
-    logs.mkdir(parents=True)
-    for name in ("qa.jsonl", "qa.jsonl.lock", qalog.INDEX_FILE, f"{qalog.INDEX_FILE}.lock"):
-        (logs / name).write_bytes(b"")
-    copy_data_dir(source, tmp_path / "copy")
-    assert sorted(path.name for path in (tmp_path / "copy" / "logs").iterdir()) == sorted([qalog.INDEX_FILE, "qa.jsonl"])
-
-
 def test_a_log_left_out_of_the_list_is_still_cleaned(tmp_path: Path) -> None:
     """`logs/query-log-files.json` 删了、手改少了一本：撤回另外照 `logs/` 底下开头是问答日志样子的 `.jsonl` 找，照样清
     （第 3 条：以前只认那一笔，没人再写的那一本撤回再也清不到，删除演练却查得出来）。"""

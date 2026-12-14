@@ -2,7 +2,8 @@
 
 只报包号、行号和类型，不抄原文。巡检只读不写；标“看过了”（acknowledge，J2.12）是管理命令，
 只写账本里巡检那两张辅助表：收件记下的警告标了就不再报，同样的警告又来一次重新报；daily 包的缺口按指纹记，
-缺口变了重新报。别的几种（失败包、收件目录里多出来的东西、太久没跑……）是现在的样子，处理掉就不报了，不能标。
+缺口变了重新报；盯着的文件标了记进底数 logs/watch-baseline.json（H3.5 丁）。别的几种（失败包、收件目录里多出来的东西、
+太久没跑……）是现在的样子，处理掉就不报了，不能标。
 
 还盯着越攒越多、攒多了写账会慢的几样（巡检加快慢检查，11-16）：待确认、最大的一组、实体和别名、账本所在的磁盘、
 写账的快慢。到了 config.PatrolLimits 的数就提醒，也是现在的样子、不能标，只报数、编号、大小。写账的快慢读
@@ -13,6 +14,23 @@ write_runs，那一行是 javmem write 写完时记的（WriteTimer、record_wri
 跟在要看的后面进 --json：外面的巡检拿这一回跟上一回比，没看的那几种不能当“好了”。它不算要看的，退出码不因为它变。
 
 备份太久没成功（backup_stale，U2 丙）：读 `logs/backup-status.json`（javmem backup 每一次记一笔），备份过的数据目录才报。
+
+推异地的第二份太久没推成（offsite_stale，12-08）：读 `logs/offsite-status.json`（仓库外推异地的程序推第二份，比如云盘时，
+每一回记一笔）。第二份慢了、断了不拖住第一份：第一份照样算推成了，第二份只在这里报。没有这个文件不报。
+
+常驻查询程序连不上（query_service_down，F2，H3.23 第四段）：装了登录时起它的计划任务（`logs/schedule/installed.json` 里有
+query-service）、它却 15 分钟没记过还活着（`logs/query-service.json`，开着时每分钟写一回）就报，说上次活着是什么时候；开着、
+可最近 24 小时 Bot 没问上它、走了老路的有 3 回以上（`logs/query-service-fallback.jsonl`，ask.py、javmem-serve.py 记的）也报。
+走老路的照样答得出来，所以只是要看。没装的（没有 installed.json）不报；installed.json 在、却读不了、样子不对的，看不出
+装没装，记 checks_skipped（schedule_unreadable），不悄悄当没装（第五任 12-14）。query-service.json 读不了、写坏了（连套得
+太深的）当没记过还活着；走老路的日志里写坏了的一行跳过，reason 写成别的样子的（不是一个字）照走了老路算。这一样出了想不到的错，
+记 checks_skipped（query_service_error），别的照查：不让一处带倒整个巡检（提速七审阅 低 4）。
+
+身份防冒充留下的痕（H3.5 丁，12-09）：最近 stale_hours 里看全部的身份（cc、supervisor，加身份配置里 partitions 或 sensitive 写 "*" 的；javmem.access.see_all_names）在哪一本问答日志
+里查过（see_all_used，身份配置读不了记 checks_skipped access_unreadable）；查询被拒（query_refused：logs/query-denied.log
+加上仓库外的小程序记的 logs/*-refused.jsonl，只数谁、为什么、几次）；JAVMEM_WATCH_FILES 盯着的文件（身份表、启动器这些
+“门”）跟 logs/watch-baseline.json 记的底数对不上（watched_file_changed，能标；编号带着报的那一版），JAVMEM_WATCH_FILES 里
+写错、没盯的段（watch_files_unreadable）。不抄问话、不抄文件内容；解析不了的行（连嵌套太深的）跳过。
 
 发现了没登记的流（source_pending，新 Bot，D256 第 8 件）：读 `logs/sources-pending.json`（仓库外转包的小帮手记的，
 javmem.newbot），来源登记表里没有的每条报一条，说怎么拟配置（javmem sources add）。没有这个文件不报；来源登记表读不了时
@@ -32,12 +50,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import statistics
 import time
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import asdict, dataclass
+from collections import Counter
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -56,6 +76,8 @@ from javmem.intake import (
 from javmem.ledger import open_ledger, transaction
 from javmem.newbot import PENDING_FILE, PendingUnreadable, pending_message, pending_path, read_pending
 from javmem.pipeline.write import LEXICON_RULE, WriteRun, ledger_lexicon
+from javmem.query.common import DENIED_LOG
+from javmem.query.qalog import found_in_logs
 from javmem.sources import Registry, load_registry
 from javmem.versions import (
     BASELINE_FILE,
@@ -88,6 +110,8 @@ _WARNING_TEXT = {
     "registration_lost": "登记了但文件不见了，这次没收下",
     "archive_conflict": "归档里有包登记不认识的同名文件，已挪开",
     "index_failed": "这个包收到一半出错了，还没收完",
+    "followers_unmarked": "这一版里复述、引用撤回内容的句子没标上：是邮件包，这台没装邮件那一半（额外那一份）；"
+                          "在两半都装的地方跑一次 javmem withdraw（不写目标也行）就补上、这条就关了，或者整包撤回",
 }
 
 
@@ -282,9 +306,11 @@ _FAILURE_TEXT = {  # 写账记在 extraction_note 里的种类（pipeline.write.
     "unredacted": "打码没打干净",
     "too_big": "窗口太大",
     "private": "按规矩不发（private）",
+    "write_error": "写账出错",
 }
 _RETRYABLE = {"length", "refusal", "too_long", "content_rejected", "format_error"}  # --retry-failed 才重调的那几种
 _REDONE = {"unredacted", "too_big"}  # 每次都重看的：改好了照常抽就发，--retry-failed 管不着
+_WRITE_ERROR = "write_error"  # 抽出来了、写账的时候出错（H3.23 A6）：重调模型没用，每次写账都再试
 _RETRY = (
     "重投会被去重跳过：截断、拒答、格式错这类修好以后（提示词、模型设置）跑 javmem extract --retry-failed"
     "（它管这一整批，别的重调也没用的窗口也会重调一遍）"
@@ -312,7 +338,7 @@ def extraction_message(packet_id: str, note: str | None) -> str:
     rechecks = {kind.removeprefix("recheck_") for kind in kinds if kind.startswith("recheck_")}
     plain = {kind for kind in kinds if not kind.startswith("recheck_")}
     hints = []
-    if plain - _REDONE - {"private"}:  # 截断、拒答这类，连同原因没记下的
+    if plain - _REDONE - {"private", _WRITE_ERROR}:  # 截断、拒答这类，连同原因没记下的
         hints.append(_RETRY)
     if plain & _REDONE:
         hints.append("打码没打干净、太大的每次都重看：改好打码模式表、拆小以后照常跑 javmem extract，不用 --retry-failed")
@@ -320,10 +346,14 @@ def extraction_message(packet_id: str, note: str | None) -> str:
         hints.append("复核截断、拒答这类修好以后跑 javmem extract --recheck --retry-failed-recheck")
     if rechecks & _REDONE:
         hints.append("复核那一段打码没打干净、太大的，改好以后照常跑 javmem extract --recheck")
+    if _WRITE_ERROR in plain:
+        hints.append("写账出错的那几段抽出来的都在，不用重抽：别的窗口、别的包照写了，每次写账都再试；一直这样是程序的毛病，"
+                     "哪种错、在哪一行看那一轮的“要看”（logs/cycle-status.json）")
     if "private" in plain:
         hints.append("按规矩不发的那几段不是出错：private 的内容不发给云上的模型，等有了本地模型再抽")
     said = "、".join(f"{_failure_label(kind)} {count} 段" for kind, count in parts)
-    return f"{packet_id} {'没抽' if kinds == {'private'} else '抽取失败'}：{said}。{'；'.join(hints)}"
+    head = "没抽" if kinds == {"private"} else "没写完" if kinds == {_WRITE_ERROR} else "抽取失败"
+    return f"{packet_id} {head}：{said}。{'；'.join(hints)}"
 
 
 def _extraction_items(library: Library, conn: sqlite3.Connection) -> list[PatrolItem]:
@@ -343,8 +373,27 @@ def _extraction_items(library: Library, conn: sqlite3.Connection) -> list[Patrol
     ]
 
 
-def _gap_items(library: Library, conn: sqlite3.Connection) -> list[PatrolItem]:
-    """同一个来源的 daily 包，时间段合起来有缺口。
+@dataclass(frozen=True)
+class Gap:
+    """同一个来源的 daily 包时间段合起来的一个缺口：从 start（前面的包盖到这儿）到 end（下一个包从这儿起）。"""
+
+    source: str
+    start: str
+    end: str
+    start_epoch: int
+    end_epoch: int
+
+    @property
+    def key(self) -> str:
+        return gap_key(self.source, self.start, self.end)
+
+    def touches(self, other: Gap) -> bool:
+        """同一个来源、两段有重叠（只挨着一个点的不算）。"""
+        return self.source == other.source and self.start_epoch < other.end_epoch and other.start_epoch < self.end_epoch
+
+
+def daily_gaps(conn: sqlite3.Connection) -> list[Gap]:
+    """同一个来源的 daily 包，时间段合起来的缺口，标没标过“看过了”的都在里面。
 
     按权限拆开的包时间段相同不算问题。撤回了的也算覆盖过，那段内容是收到过的。
     """
@@ -352,29 +401,153 @@ def _gap_items(library: Library, conn: sqlite3.Connection) -> list[PatrolItem]:
         "SELECT source, covers_from, covers_to, covers_from_epoch, covers_to_epoch FROM packets"
         " WHERE kind = 'daily' AND state = 'current' ORDER BY source, covers_from_epoch, covers_to_epoch"
     ).fetchall()
-    acked = {row[0] for row in conn.execute("SELECT key FROM patrol_acks WHERE kind = 'daily_gap'")}
-    items = []
+    gaps = []
     source = None
     reached = reached_text = None
-    for row in rows:
-        if row["source"] != source:
-            source = row["source"]
-            reached, reached_text = row["covers_to_epoch"], row["covers_to"]
+    for row_source, covers_from, covers_to, from_epoch, to_epoch in rows:
+        if row_source != source:
+            source = row_source
+            reached, reached_text = to_epoch, covers_to
             continue
-        if row["covers_from_epoch"] > reached:
-            key = gap_key(source, reached_text, row["covers_from"])
-            if key not in acked:
-                message = f"{source} 的 daily 包有缺口：{reached_text} 到 {row['covers_from']}"
-                ref = f"{library.name}/G{hashlib.sha256(key.encode('utf-8')).hexdigest()[:10]}"
-                items.append(PatrolItem("daily_gap", message, library=library.name, source=source, ref=ref))
-        if row["covers_to_epoch"] >= reached:
-            reached, reached_text = row["covers_to_epoch"], row["covers_to"]
+        if from_epoch > reached:
+            gaps.append(Gap(source, reached_text, covers_from, reached, from_epoch))
+        if to_epoch >= reached:
+            reached, reached_text = to_epoch, covers_to
+    return gaps
+
+
+def _acked_gaps(conn: sqlite3.Connection) -> set[str]:
+    return {row[0] for row in conn.execute("SELECT key FROM patrol_acks WHERE kind = 'daily_gap'")}
+
+
+def _gap_items(library: Library, conn: sqlite3.Connection) -> list[PatrolItem]:
+    """同一个来源的 daily 包，时间段合起来有缺口（标了“看过了”的不报）。"""
+    acked = _acked_gaps(conn)
+    items = []
+    for gap in daily_gaps(conn):
+        if gap.key in acked:
+            continue
+        message = f"{gap.source} 的 daily 包有缺口：{gap.start} 到 {gap.end}"
+        ref = f"{library.name}/G{hashlib.sha256(gap.key.encode('utf-8')).hexdigest()[:10]}"
+        items.append(PatrolItem("daily_gap", message, library=library.name, source=gap.source, ref=ref))
     return items
 
 
 def gap_key(source: str, start: str, end: str) -> str:
     """一个缺口的指纹：来源和起止。缺口变了（补进来一部分）就是另一条，重新报。"""
     return f"{source}|{start}|{end}"
+
+
+@dataclass
+class AckCarry:
+    """带过去的“看过了”，数都照新账本带完以后的样子算（这一步再跑一回也一样）：照搬的缺口键、补记的缺口（撤回包盖着的那一段）、
+    照搬的警告几条。换上以后缺口的变化：more 新账本报、旧账本里没报过这个键的；reshaped 旧的没看过的缺口并进了新账本里还在报的
+    一段（边界变了，照报）；silenced 旧的没看过的缺口，新账本里没有跟它重叠的缺口（换上以后巡检真不报了）。警告报的多了、少了几条；
+    warnings_gone 是换上以后不再报的是哪几条（种类、包号、第几版、第几行，不带细节；复核 m56b 低E：只记数的话换以前没人知道是哪几条）；
+    这四样在新账本里还在报、只是细节的写法变了的不算不报了（m57 低8），所以可能比 warnings_less 少。"""
+
+    gaps: int = 0
+    covered: int = 0
+    warnings: int = 0
+    more: list[Gap] = field(default_factory=list)
+    reshaped: list[Gap] = field(default_factory=list)
+    silenced: list[Gap] = field(default_factory=list)
+    warnings_more: int = 0
+    warnings_less: int = 0
+    warnings_gone: list[tuple[str, str, int, int]] = field(default_factory=list)
+
+
+WARNING_IDENTITY = ("kind", "packet_id", "revision", "line", "detail")  # patrol_warnings 的 UNIQUE：同一条警告
+
+
+def _known_spans(conn: sqlite3.Connection, acked: set[str]) -> dict[str, list[tuple[int, int]]]:
+    """一本账每个来源“收到过或者看过了”的时间段，合并成不重叠的几段：现行的 daily 包盖着的（撤回了的也算，和 daily_gaps 一样），
+    加上标过看过了的缺口。端点相接的连成一段。"""
+    spans: dict[str, list[tuple[int, int]]] = {}
+    for source, start, end in conn.execute(
+            "SELECT source, covers_from_epoch, covers_to_epoch FROM packets WHERE kind = 'daily' AND state = 'current'"):
+        spans.setdefault(source, []).append((start, end))
+    for gap in daily_gaps(conn):
+        if gap.key in acked:
+            spans.setdefault(gap.source, []).append((gap.start_epoch, gap.end_epoch))
+    merged: dict[str, list[tuple[int, int]]] = {}
+    for source, items in spans.items():
+        joined: list[tuple[int, int]] = []
+        for start, end in sorted(items):
+            if joined and start <= joined[-1][1]:
+                joined[-1] = (joined[-1][0], max(joined[-1][1], end))
+            else:
+                joined.append((start, end))
+        merged[source] = joined
+    return merged
+
+
+def _explained(gap: Gap, known: Mapping[str, list[tuple[int, int]]]) -> bool:
+    """新账本的这段缺口，旧账本里整段都是收到过（有包盖着，撤回了的也算）或者看过了的。"""
+    return any(start <= gap.start_epoch and gap.end_epoch <= end for start, end in known.get(gap.source, ()))
+
+
+def _shown_warnings(conn: sqlite3.Connection) -> set[tuple[object, ...]]:
+    """巡检会报的警告（没处理、没标看过了的），照那五样认是哪一条。"""
+    columns = ", ".join(WARNING_IDENTITY)
+    return {tuple(row) for row in conn.execute(
+        f"SELECT {columns} FROM patrol_warnings WHERE resolved_at IS NULL AND acknowledged_at IS NULL")}
+
+
+def carry_acks(old: sqlite3.Connection, new: sqlite3.Connection, now: str) -> AckCarry:
+    """整本重建（javmem rebuild）另起一本账：把旧账本（快照里那一本，只读）标过的“看过了”带进新账本，换上以后巡检报的和换以前
+    一样（12-10，第五任主会话转主人的卡；复核 m56 的中1、低5、低6、低7 又改过）。new 是整本重建刚建的那一本（带以前一条“看过了”
+    都没有），要在调用方开的事务里；再来一回不多记，回的数也一样。
+
+    - 补记、照搬缺口的键，都先正面核（低5）：新账本的这段缺口，旧账本里整段不是有包盖着（撤回了的也算：旧账本里撤回过的 daily
+      包还登记着、算覆盖过，整本重建不收它，那一段在新账本里就成了缺口）、就是标过看过了，才算看过了。所以归档里的孤儿（旧账本
+      没登记）收进新账本以后旁边的缺口照报；照键对得上、里面却夹着没看过的缺口的也照报（旧键整段标过，后来晚到一包把它切成两段
+      没标的，这一包又撤回了：中1 的第三种）。
+    - 巡检现算的提醒（patrol_acks，现在只有 daily 缺口）：照键原样搬，连当初标的时刻；新账本里有这个键的缺口、却核不过的不搬。
+    - 标过的警告：种类、包号、第几版、第几行、细节都对上的照标（同一个包同一种警告有好几条的，不会多标），连当初标的时刻。
+    - 换上以后缺口的变化分开回（中1）：旧的没看过的缺口并进了新账本里还在报的一段（边界变了）的照报，回在 reshaped；新账本里没有
+      跟它重叠的缺口、换上以后巡检真不报了的（这个来源第一个或最后一个 daily 包撤回过，挨着它），回在 silenced，带来源和起止。
+    """
+    old_acked = _acked_gaps(old)
+    known = _known_spans(old, old_acked)
+    new_gaps = daily_gaps(new)
+    by_key = {gap.key: gap for gap in new_gaps}
+    for kind, key, at in old.execute("SELECT kind, key, acknowledged_at FROM patrol_acks ORDER BY kind, key").fetchall():
+        if kind == "daily_gap" and key in by_key and not _explained(by_key[key], known):
+            continue
+        new.execute("INSERT OR IGNORE INTO patrol_acks (kind, key, acknowledged_at) VALUES (?, ?, ?)", (kind, key, at))
+    new_acked = _acked_gaps(new)
+    for gap in new_gaps:
+        if gap.key not in new_acked and _explained(gap, known):
+            new.execute("INSERT OR IGNORE INTO patrol_acks (kind, key, acknowledged_at) VALUES ('daily_gap', ?, ?)",
+                        (gap.key, now))
+    columns = ", ".join(WARNING_IDENTITY)
+    match = " AND ".join(f"{column} = ?" for column in WARNING_IDENTITY)
+    for *identity, at in old.execute(
+            f"SELECT {columns}, acknowledged_at FROM patrol_warnings WHERE acknowledged_at IS NOT NULL").fetchall():
+        new.execute(f"UPDATE patrol_warnings SET acknowledged_at = ? WHERE {match} AND acknowledged_at IS NULL",
+                    (at, *identity))
+    carried = AckCarry()
+    old_keys = {(kind, key) for kind, key in old.execute("SELECT kind, key FROM patrol_acks")}
+    new_keys = {(kind, key) for kind, key in new.execute("SELECT kind, key FROM patrol_acks")}
+    carried.gaps = len(new_keys & old_keys)
+    carried.covered = len([key for kind, key in new_keys - old_keys if kind == "daily_gap"])
+    carried.warnings = new.execute("SELECT count(*) FROM patrol_warnings WHERE acknowledged_at IS NOT NULL").fetchone()[0]
+    unseen = [gap for gap in daily_gaps(old) if gap.key not in old_acked]
+    new_acked = _acked_gaps(new)
+    shown = [gap for gap in new_gaps if gap.key not in new_acked]
+    shown_keys, unseen_keys = {gap.key for gap in shown}, {gap.key for gap in unseen}
+    carried.more = [gap for gap in shown if gap.key not in unseen_keys]
+    for gap in unseen:
+        if gap.key not in shown_keys:
+            (carried.reshaped if any(gap.touches(other) for other in shown) else carried.silenced).append(gap)
+    old_warnings, new_warnings = _shown_warnings(old), _shown_warnings(new)
+    carried.warnings_more, carried.warnings_less = len(new_warnings - old_warnings), len(old_warnings - new_warnings)
+    still = {warning[:4] for warning in new_warnings}  # 换了代码，细节的写法变了、照样报的：不列成不再报
+    carried.warnings_gone = sorted((str(kind), str(packet_id or ""), int(revision or 0), int(line or 0))
+                                   for kind, packet_id, revision, line, _ in old_warnings - new_warnings
+                                   if (kind, packet_id, revision, line) not in still)
+    return carried
 
 
 def _warning_items(library: Library, conn: sqlite3.Connection) -> list[PatrolItem]:
@@ -472,7 +645,8 @@ class AckError(Exception):
 
 
 def acknowledge(settings: Settings, refs: Sequence[str] = (), kinds: Sequence[str] = ()) -> list[str]:
-    """标“看过了”：refs 是巡检给的编号（库/W…、库/G…），kinds 是把这一种现在的都标上。返回标了的编号。
+    """标“看过了”：refs 是巡检给的编号（库/W…、库/G…、watch/…），kinds 是把这一种现在的都标上。返回标了的编号。
+    盯着的文件（watch/…）照巡检报的那一刻的样子记进 logs/watch-baseline.json（H3.5 丁）。
 
     编号对不上现在的提醒（已经没了、写错了），一个都不标，抛 AckError。
     """
@@ -508,6 +682,9 @@ def acknowledge(settings: Settings, refs: Sequence[str] = (), kinds: Sequence[st
                         )
         finally:
             conn.close()
+    watched = [item for item in chosen.values() if item.kind == WATCH_KIND]
+    if watched:
+        _record_watch_baseline(settings, watched)
     return sorted(chosen)
 
 
@@ -734,7 +911,7 @@ def _backup_items(settings: Settings) -> list[PatrolItem]:
         status = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return []
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):  # 套得太深的也算读不了（提速七审阅 低 4）
         status = None
     if not isinstance(status, dict):
         return [PatrolItem("backup_stale", f"logs/{BACKUP_STATUS_FILE} 读不了，看不出备份成没成：再跑一次 javmem backup")]
@@ -760,6 +937,341 @@ def _backup_items(settings: Settings) -> list[PatrolItem]:
     return [PatrolItem("backup_stale", message + "，看 javmem backup 的输出", stats=stats)]
 
 
+OFFSITE_STATUS_FILE = "offsite-status.json"  # 数据目录 logs/ 下，仓库外推异地的程序推第二份时每一回记一笔（12-08）
+_OFFSITE_ERRORS = {
+    "not_created": "那边的仓库还没建（第一次要白天手动建）",
+    "copy_failed": "拷快照没成功（多半是连不上）",
+    "timeout": "到了时限没拷完（网慢或者断了），下一回接着拷",
+    "forget_failed": "删旧的没成功",
+    "check_failed": "核对没过",
+}
+
+
+def _offsite_items(settings: Settings) -> list[PatrolItem]:
+    """推异地的第二份太久没推成（12-08）：仓库外推异地的程序推第二份（比如云盘）时，每一回在 logs/offsite-status.json 记一笔
+    （什么时候、推没推成、没成的种类）。上一次推成超过 stale_hours（和 backup_stale 同一个数）就报，说最近一次没成是为什么；
+    从没推成过的也报。第一份照样算推成了（backup_stale 不因为第二份报）。没有这个文件不报：没推第二份。是现在的样子，不能标。"""
+    path = settings.logs_dir / OFFSITE_STATUS_FILE
+    try:
+        status = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError, RecursionError):  # 套得太深的也算读不了（提速七审阅 低 4）
+        status = None
+    if not isinstance(status, dict):
+        return [PatrolItem("offsite_stale", f"logs/{OFFSITE_STATUS_FILE} 读不了，看不出第二份推没推成：看备份的输出")]
+    name = str(status.get("name") or "第二份")
+    ok = parse_aware(status.get("last_ok_at"))
+    if ok is not None and settings.now() - ok <= timedelta(hours=settings.stale_hours):
+        return []
+    if ok is None:
+        message = f"推异地的第二份（{name}）还没推成过一次"
+    else:
+        hours = int((settings.now() - ok).total_seconds() // 3600)
+        message = f"推异地的第二份（{name}）{hours} 小时没推成了，上一次推成是 {iso(ok)}"
+    attempt, error = parse_aware(status.get("last_attempt_at")), status.get("last_error")
+    if attempt is not None and error:
+        message += f"；最近一次（{iso(attempt)}）没成功：{_OFFSITE_ERRORS.get(str(error), '原因没记下')}"
+    stats = {"last_ok_at": status.get("last_ok_at"), "last_attempt_at": status.get("last_attempt_at"), "last_error": error}
+    return [PatrolItem("offsite_stale", message + "，看备份的输出", stats=stats)]
+
+
+QUERY_SERVICE_FILE = "query-service.json"  # 数据目录 logs/ 下：常驻查询程序开着时每分钟记一笔还活着（javmem.query.service）
+QUERY_SERVICE_FALLBACK_FILE = "query-service-fallback.jsonl"  # 同上：ask.py、javmem-serve.py 没问上它、走了老路的，一回一行
+# 走老路里“故意不问它”的：ask.py 看到 Grok 的标记还在、进程链断了（常驻程序只看进程链，问了会拒），这一问就不问它。一个 Bot 一直
+# 这样就天天报、还不能标，所以不算进“走了几回老路”
+QUERY_SERVICE_ON_PURPOSE = frozenset({"marker_only"})
+QUERY_SERVICE_STALE_MINUTES = 15  # 这么久没记过还活着，就当连不上（它每分钟记一回）
+SCHEDULE_UNREADABLE = "schedule_unreadable"  # 计划任务的记录在、却读不了、样子不对：query_service_down 这回没看
+QUERY_SERVICE_ERROR = "query_service_error"  # 看常驻查询程序的那一段出了想不到的错：query_service_down 这回没看，别的照查
+QUERY_SERVICE_FALLBACKS = 3  # 开着的时候，最近 24 小时走老路的到这么多回才报（重起它那一下会有一两回）
+
+
+def _query_service_items(settings: Settings) -> tuple[list[PatrolItem], list[PatrolItem]]:
+    """常驻查询程序连不上（query_service_down，见模块开头）：回 (要看的, 这回没看的)。是现在的样子，不能标。"""
+    logs = settings.logs_dir
+    try:
+        installed = json.loads((logs / "schedule" / "installed.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:  # 没装计划任务
+        return [], []
+    except (OSError, ValueError, RecursionError) as error:
+        return [], [_skipped(SCHEDULE_UNREADABLE, ("query_service_down",),
+                             f"计划任务的记录 logs/schedule/installed.json 读不了（{type(error).__name__}），看不出装没装常驻查询程序")]
+    tasks = installed.get("tasks") if isinstance(installed, dict) else None
+    if not isinstance(tasks, list):
+        return [], [_skipped(SCHEDULE_UNREADABLE, ("query_service_down",),
+                             "计划任务的记录 logs/schedule/installed.json 样子不对（没有 tasks 那一串），看不出装没装常驻查询程序")]
+    if not any(isinstance(task, dict) and task.get("name") == "query-service" for task in tasks):
+        return [], []
+    now = settings.now()
+    try:
+        status = json.loads((logs / QUERY_SERVICE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):  # 读不了、写坏了、套得太深的（提速七审阅 低 4）：当没记过还活着
+        status = None
+    alive = parse_aware(status.get("alive_at")) if isinstance(status, dict) else None
+    down = alive is None or now - alive > timedelta(minutes=QUERY_SERVICE_STALE_MINUTES)
+    fallbacks: list[datetime] = []
+    try:
+        lines = (logs / QUERY_SERVICE_FALLBACK_FILE).read_bytes().decode("utf-8", "replace").splitlines()  # 写坏了的不让巡检整个抛错
+    except OSError:
+        lines = []
+    for line in lines:
+        try:
+            row = json.loads(line)
+            moment = parse_aware(row.get("time"))
+        except (ValueError, AttributeError, RecursionError):  # 写坏了的、套得太深的一行（第二回专审零碎）跳过
+            continue
+        reason = row.get("reason")  # 写成列表、对象的拿去 frozenset 里找会抛 TypeError（提速七审阅 低 4）：不是故意的那一种，照算
+        if isinstance(reason, str) and reason in QUERY_SERVICE_ON_PURPOSE:  # 故意不问它的（第二回专审零碎）：不是它的毛病，不算
+            continue
+        if moment is not None and timedelta(0) <= now - moment <= timedelta(hours=24):
+            fallbacks.append(moment)
+    if not down and len(fallbacks) < QUERY_SERVICE_FALLBACKS:
+        return [], []
+    if down:
+        message = ("常驻查询程序没记过还活着" if alive is None else
+                   f"常驻查询程序 {int((now - alive).total_seconds() // 60)} 分钟没记过还活着（上次 {iso(alive)}）")
+        message += "：多半没开着。Bot 照旧走老路答得出来，只是慢；看 logs/query-service.log、计划任务 query-service"
+    else:
+        message = f"常驻查询程序开着，可最近 24 小时 Bot 有 {len(fallbacks)} 回没问上它、走了老路（最近一回 {iso(max(fallbacks))}）"
+        message += "：看 logs/query-service.log"
+    if down and fallbacks:
+        message += f"；最近 24 小时走老路 {len(fallbacks)} 回"
+    stats = {"alive_at": status.get("alive_at") if isinstance(status, dict) else None, "fallbacks_24h": len(fallbacks)}
+    return [PatrolItem("query_service_down", message, stats=stats)], []
+
+
+# ---------- 身份防冒充留下的痕（H3.5 丁，12-09）----------
+# 都只读：logs/ 底下的问答日志（qalog.found_in_logs，加上这个进程配的那一本）、javmem 自己的被拒日志
+# （logs/query-denied.log）和仓库外的小程序记的 logs/*-refused.jsonl、JAVMEM_WATCH_FILES 盯着的文件和它们的底数
+# （logs/watch-baseline.json，只在 --ack 时写）。只报身份、错误码、次数、时刻、文件名和指纹，不抄问话、不抄文件内容。
+# 前两种看最近 stale_hours（和“太久没收包”同一个数，默认 26 小时）：按时的巡检一天一回，哪一次都漏不掉。
+
+SEE_ALL_KIND = "see_all_used"
+REFUSED_KIND = "query_refused"
+WATCH_KIND = "watched_file_changed"
+WATCH_SETTING_KIND = "watch_files_unreadable"  # JAVMEM_WATCH_FILES 里有写错、没盯的段
+REFUSED_SUFFIX = "-refused.jsonl"  # 仓库外的小程序拒了谁，记在 logs/ 底下这样的文件里：一行一条 JSON，带 time
+WATCH_BASELINE_FILE = "watch-baseline.json"  # 数据目录 logs/ 下：盯着的文件记下的底数（--ack 写）
+WATCH_FORMAT = "javmem-watch-baseline/1"
+WATCH_REF = "watch/"  # 盯着的文件那几条的编号：watch/ 路径指纹头 10 位 - 报的那一版指纹头 8 位（不见了是 none）
+_NAME_LIKE = re.compile(r"[A-Za-z0-9_.\-]{1,64}")  # 身份名、错误码的样子（只认 ASCII）；不像的记成“?”，混进来的字不抄
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_REFUSED_SHOWN = 6  # 被拒的提醒里最多列几组，全的在 --json 的 stats 里
+_NOT_RECORDED = object()  # 底数里没有这个文件
+
+
+def _window(settings: Settings) -> tuple[datetime, datetime]:
+    """最近 stale_hours：巡检这一刻往前数。比这一刻晚的不算（恢复核对时钟拨回备份那一刻）。"""
+    now = settings.now()
+    return now - timedelta(hours=settings.stale_hours), now
+
+
+def _json_rows(path: Path) -> Iterator[dict]:
+    """一行一条 JSON 的日志，一行一行给：解析不了的、不是 {…} 的行跳过；不见了、读不了的当没有。"""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                text = line.strip()
+                if not text:
+                    continue
+                try:
+                    row = json.loads(text)
+                except (ValueError, RecursionError):  # 嵌套得很深的一行解析会抛 RecursionError：跳过，巡检照跑
+                    continue
+                if isinstance(row, dict):
+                    yield row
+    except OSError:
+        return
+
+
+def _in_window(row: Mapping[str, object], start: datetime, end: datetime) -> datetime | None:
+    moment = parse_aware(row.get("time"))
+    return moment if moment is not None and start <= moment <= end else None
+
+
+def _query_logs(settings: Settings) -> list[Path]:
+    """这个数据目录里的问答日志：这个进程配的那一本，加上 logs/ 底下开头是问答日志样子的（Bot 的那本、管理查询的那本……）。"""
+    data_dir = settings.require_data_dir()
+    names = [settings.query_log] if settings.query_log is not None else []
+    return [data_dir / name for name in dict.fromkeys([*names, *found_in_logs(data_dir)])]
+
+
+def _see_all_names(settings: Settings) -> frozenset[str] | None:
+    """看全部的身份（javmem.access.see_all_names：cc、supervisor，加身份配置里 partitions 或 sensitive 写 "*" 的；常驻查询程序、
+    老路用的是同一个判断，第二回专审第 7 条）。读不了、样子不对的回 None。"""
+    from javmem.access import see_all_names
+
+    return see_all_names(settings)
+
+
+def _see_all_items(settings: Settings) -> tuple[list[PatrolItem], list[PatrolItem]]:
+    """看全部的身份最近被用了（see_all_used）：最近 stale_hours 里，问答日志里有看全部的身份查过（查到没查到、过没过都算），
+    每个身份报一条：几次、最近一次。只数身份和时刻，问话不看。回 (要看的, 这回没看的)：身份配置读不了，认不出谁看全部，
+    记一条 checks_skipped（access_unreadable）；窗口里谁都没查过的不读身份配置、也不提。是现在的样子，过了窗口就不报，
+    不能标。直接起 javmem、没配问答日志查的，这里看不到。"""
+    start, end = _window(settings)
+    seen: dict[str, tuple[int, datetime]] = {}
+    for path in _query_logs(settings):
+        for row in _json_rows(path):
+            caller, moment = row.get("caller"), _in_window(row, start, end)
+            if not isinstance(caller, str) or moment is None:
+                continue
+            count, last = seen.get(caller, (0, moment))
+            seen[caller] = (count + 1, max(last, moment))
+    if not seen:
+        return [], []
+    names = _see_all_names(settings)
+    if names is None:
+        return [], [_skipped("access_unreadable", (SEE_ALL_KIND,),
+                             "身份配置读不了，认不出哪个身份看全部，看全部的身份用没用这回没看")]
+    items = []
+    for caller in sorted(set(seen) & names):
+        count, last = seen[caller]
+        message = (f"看全部的身份 {caller} 最近 {settings.stale_hours:g} 小时查了 {count} 次，最近一次 {iso(last)}："
+                   "是你自己查的（或者你让查的）就不用管，不是就要查是谁在用")
+        stats = {"caller": caller, "count": count, "last_at": iso(last), "hours": settings.stale_hours}
+        items.append(PatrolItem(SEE_ALL_KIND, message, stats=stats))
+    return items, []
+
+
+def _refusal_logs(settings: Settings) -> list[Path]:
+    """javmem 自己的被拒日志，加上 logs/ 底下仓库外的小程序记的 *-refused.jsonl（不跟链接）。"""
+    logs = settings.logs_dir
+    found = [logs / DENIED_LOG]
+    try:
+        found += sorted(path for path in logs.iterdir()
+                        if path.name.endswith(REFUSED_SUFFIX) and not path.is_symlink() and path.is_file())
+    except OSError:
+        pass
+    return found
+
+
+def _name_like(value: object) -> str:
+    return value if isinstance(value, str) and _NAME_LIKE.fullmatch(value) else "?"
+
+
+def _refused_items(settings: Settings) -> list[PatrolItem]:
+    """查询被拒（query_refused）：最近 stale_hours 里，javmem 自己的被拒日志（logs/query-denied.log：身份不认得、没权限）
+    和仓库外的小程序记在 logs/*-refused.jsonl 里的（比如给云上 Bot 用的小程序认出身份对不上），合起来报一条：一共几次，
+    谁（caller，没有就 identity）、为什么（code，没有就 reason）、记在哪一本，各几次。不像身份名、错误码的记成“?”，
+    别的栏不看。故意试的（冒烟）也会进来：是你们在试就不用管。是现在的样子，过了窗口就不报，不能标。"""
+    start, end = _window(settings)
+    groups: Counter[tuple[str, str, str]] = Counter()
+    for path in _refusal_logs(settings):
+        for row in _json_rows(path):
+            if _in_window(row, start, end) is None:
+                continue
+            who = _name_like(row.get("caller") or row.get("identity"))
+            why = _name_like(row.get("code") or row.get("reason"))
+            groups[(who, why, path.name)] += 1
+    if not groups:
+        return []
+    total = sum(groups.values())
+    ranked = sorted(groups.items(), key=lambda pair: (-pair[1], pair[0]))
+    shown = "；".join(f"{who}（{why}）{count} 次" for (who, why, _), count in ranked[:_REFUSED_SHOWN])
+    more = f"；还有 {len(ranked) - _REFUSED_SHOWN} 组见 --json" if len(ranked) > _REFUSED_SHOWN else ""
+    message = (f"最近 {settings.stale_hours:g} 小时有 {total} 次查询被拒：{shown}{more}。"
+               "是你们在试就不用管，不是就说明有 Bot 在用不该用的身份")
+    stats = {"total": total, "hours": settings.stale_hours,
+             "by": [{"who": who, "why": why, "log": log, "count": count} for (who, why, log), count in ranked]}
+    return [PatrolItem(REFUSED_KIND, message, stats=stats)]
+
+
+def _file_digest(path: Path) -> str | None:
+    """文件的 sha256；不见了、不是文件、读不了的回 None。"""
+    try:
+        if not path.is_file():
+            return None
+        digest = hashlib.sha256()
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+    except OSError:
+        return None
+
+
+def _watch_ref(path: Path, now: str | None) -> str:
+    """编号带着报的那一版：报了以后文件又变了，拿旧编号标就对不上（AckError），不会把没看过的那一版悄悄记成底数。"""
+    return f"{WATCH_REF}{hashlib.sha256(str(path).encode('utf-8')).hexdigest()[:10]}-{(now or 'none')[:8]}"
+
+
+def _read_watch_baseline(settings: Settings) -> tuple[dict[str, str | None], bool]:
+    """盯着的文件记下的底数：({路径: sha256，记的时候不见了的是 None}, 读不读得了)。没记过的是 ({}, True)。"""
+    try:
+        data = json.loads((settings.logs_dir / WATCH_BASELINE_FILE).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}, True
+    except (OSError, ValueError, RecursionError):
+        return {}, False
+    files = data.get("files") if isinstance(data, dict) and data.get("format") == WATCH_FORMAT else None
+    if not isinstance(files, dict) or not all(_digest_ok(digest) for digest in files.values()):
+        return {}, False
+    return {str(path): digest for path, digest in files.items()}, True
+
+
+def _digest_ok(value: object) -> bool:
+    """底数里一个文件记的：sha256（64 位小写十六进制），或者 None（记的时候不见了）。"""
+    return value is None or (isinstance(value, str) and _SHA256.fullmatch(value) is not None)
+
+
+def _watch_items(settings: Settings) -> list[PatrolItem]:
+    """盯着的文件变了（watched_file_changed）：JAVMEM_WATCH_FILES 里的每个文件，跟 logs/watch-baseline.json 记的底数比
+    sha256：没记过底数的、变了的、不见了的、不见了又有了的，每个报一条（文件名、路径、前后指纹的头 8 位）。能标：
+    javmem patrol --ack 〔watch/…〕照报的那一刻的样子记下，--ack-kind watched_file_changed 全记。底数读不了（被改坏了）的，
+    每个都照“还没记过底数”报。巡检只读，底数只在 --ack 时写。装新版、改配置的卡装完标一下；不是卡改的，就要查是谁改的。
+    JAVMEM_WATCH_FILES 里写错、没盯的段另报一条 watch_files_unreadable（是现在的样子，改好了就不报，不能标）。"""
+    items = []
+    if settings.watch_problems:
+        message = f"JAVMEM_WATCH_FILES 有写错的：{'；'.join(settings.watch_problems)}。这几段没盯，别的照盯"
+        items.append(PatrolItem(WATCH_SETTING_KIND, message, stats={"problems": list(settings.watch_problems)}))
+    if not settings.watch_files:
+        return items
+    saved, readable = _read_watch_baseline(settings)
+    for path in settings.watch_files:
+        key, now = str(path), _file_digest(path)
+        before = saved.get(key, _NOT_RECORDED)
+        if before == now:
+            continue
+        if before is _NOT_RECORDED:
+            if now is None:
+                what = f"{path.name} 找不到（{key}），也没记过底数"
+                hint = "：路径写错了就改 JAVMEM_WATCH_FILES，本来就该没有的就标看过了"
+            else:
+                what = f"{path.name} 还没记过底数（{key}）"
+                hint = "：确认现在这样没问题就标看过了，巡检照现在的样子记下"
+            if not readable:
+                what = f"底数读不了（logs/{WATCH_BASELINE_FILE} 被改坏了？），{what}"
+        else:
+            if now is None:
+                what = f"{path.name} 不见了（{key}）"
+            elif before is None:
+                what = f"{path.name} 又有了（{key}，{now[:8]}）"
+            else:
+                what = f"{path.name} 变了（{key}，{str(before)[:8]} → {now[:8]}）"
+            hint = "：是装新版、改配置的卡改的就标看过了，不是就要查是谁改的"
+        stats = {"path": key, "before": None if before is _NOT_RECORDED else before, "now": now}
+        items.append(PatrolItem(WATCH_KIND, what + hint, ref=_watch_ref(path, now), stats=stats))
+    return items
+
+
+def _record_watch_baseline(settings: Settings, items: Sequence[PatrolItem]) -> None:
+    """--ack 盯着的文件：照巡检报的那一刻的样子（stats 里的 now）记进底数，别的照旧；底数读不了的从空的记起。
+    先写旁边的 .tmp 再换上去：写到一半断了，底数还是原来那一份。"""
+    saved, _ = _read_watch_baseline(settings)
+    for item in items:
+        stats = item.stats or {}
+        now = stats.get("now")
+        saved[str(stats.get("path"))] = now if isinstance(now, str) else None
+    logs = settings.logs_dir
+    logs.mkdir(parents=True, exist_ok=True)
+    data = {"format": WATCH_FORMAT, "saved_at": iso(settings.now()), "files": dict(sorted(saved.items()))}
+    temporary = logs / (WATCH_BASELINE_FILE + ".tmp")
+    temporary.write_text(json.dumps(data, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    os.replace(temporary, logs / WATCH_BASELINE_FILE)
+
+
 # ---------- 模型、版本变了（巡检报模型、版本变了，D205 ⑪）----------
 # 都只读：数据目录那一份基准（logs/versions-baseline.json，javmem versions --save 不写文件名存的）、--check 记的那一笔
 # （logs/versions-status.json）、结果库每张表的最后几行、这个进程的两个地址变量、账本的规则表。不连网、不调模型。
@@ -779,7 +1291,7 @@ def _versions_baseline(settings: Settings) -> tuple[dict[str, object] | None, st
         saved = json.loads(raw.decode("utf-8"))
     except FileNotFoundError:
         return None, "", None
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, RecursionError) as error:  # 套得太深的也算读不了（提速七审阅 低 4）
         return None, "", type(error).__name__
     if not isinstance(saved, dict) or saved.get("format") != VERSIONS_FORMAT:
         return None, "", "不是 javmem versions --save 存的这一版格式"
@@ -887,7 +1399,7 @@ def _probe_check(settings: Settings, digest: str) -> tuple[dict[str, object] | N
         status = json.loads((settings.logs_dir / STATUS_FILE).read_text(encoding="utf-8"))
     except FileNotFoundError:
         return None, False
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):  # 套得太深的也算读不了（提速七审阅 低 4）
         return None, True
     if not isinstance(status, dict) or status.get("format") != STATUS_FORMAT:
         return None, True
@@ -967,7 +1479,7 @@ def _endpoint_items(env: Mapping[str, str]) -> tuple[list[PatrolItem], list[Patr
     读的同一个），别的设置写错了不影响它，也不会让巡检崩。巡检和抽取要在同一套环境里跑。只写主机名。地址写得看不出主机名的，
     记一条 checks_skipped（model_settings_unreadable）。"""
     from javmem import llm
-    from javmem.soft import claude
+    from javmem.soft import settings as claude  # 设置在主包的 settings（claude 那一份在额外那一份里）
 
     items: list[PatrolItem] = []
     broken: list[str] = []
@@ -1181,9 +1693,28 @@ def patrol_report(settings: Settings, env: Mapping[str, str] | None = None) -> P
     data_dir = settings.require_data_dir()
     items = _failed_items(settings)
     items.extend(_backup_items(settings))
+    items.extend(_offsite_items(settings))
+    try:
+        query_service_items, query_service_skipped = _query_service_items(settings)
+    except Exception as error:  # noqa: BLE001 跟下面换版本那一段一样：记一条这回没看，别的照查（提速七审阅 低 4）
+        query_service_items, query_service_skipped = [], [_skipped(QUERY_SERVICE_ERROR, ("query_service_down",),
+                                                                   f"常驻查询程序那一样这回没看成（{type(error).__name__}）")]
+    items.extend(query_service_items)
+    from javmem.release import WATCH_KINDS, watch_items  # 换版本以后盯着的那一套（H3.1）：release 那边引巡检的 PatrolItem
+
+    try:
+        release_items, release_skipped = watch_items(settings)
+    except Exception as error:  # noqa: BLE001 盯着的那几样出了错，记一条这回没看，别的照查（巡检本身就是盯的手段）
+        release_items, release_skipped = [], [_skipped("release_watch_error", WATCH_KINDS,
+                                                       f"换版本盯着的那几样这回没看成（{type(error).__name__}）")]
+    items.extend(release_items)  # type: ignore[arg-type]
+    see_all_items, see_all_skipped = _see_all_items(settings)  # 身份防冒充留下的痕（H3.5 丁）
+    items.extend(see_all_items)
+    items.extend(_refused_items(settings))
+    items.extend(_watch_items(settings))
     version_items, version_skipped = _versions_items(settings, os.environ if env is None else env)
     items.extend(version_items)
-    skipped: list[PatrolItem] = []
+    skipped: list[PatrolItem] = [*query_service_skipped, *see_all_skipped, *release_skipped]  # type: ignore[list-item]
     try:
         registry: Registry | None = load_registry(settings.sources_file)
     except ConfigError as error:

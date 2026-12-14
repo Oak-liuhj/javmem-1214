@@ -384,8 +384,11 @@ class _LibraryIntake:
     def _register(self, path: Path, packet: Packet) -> None:
         header = packet.header
         now = self._now()
-        # 现在没有本地模型，private 的只进原文层，不抽取。排队的从收到这一刻起算（queued_at，迁移 0029）
-        extraction = "skipped" if header.privacy == "private" else "queued"
+        # 现在没有本地模型，private 的只进原文层，不抽取。点名共享的小包（来源登记 share: true，H3.4）也只进原文层：
+        # 说法由 javmem share 照主人点头的那一份写，不送模型。排队的从收到这一刻起算（queued_at，迁移 0029）
+        source = self.registry.sources.get(header.source)
+        shared = source is not None and source.share
+        extraction = "skipped" if header.privacy == "private" or shared else "queued"
         self.conn.execute(
             "INSERT INTO packets (packet_id, revision, source, env, framework, channel, mailbox, kind, created_at,"
             " covers_from, covers_to, covers_from_epoch, covers_to_epoch, partitions, sensitive, privacy, entities,"
@@ -636,6 +639,16 @@ def reconcile_library(settings: Settings, library: Library, conn: sqlite3.Connec
     nobody = Registry(sources={}, domains=frozenset())  # 对账不看登记表
     worker = _LibraryIntake(settings, library, conn, nobody, load_patterns(settings.redaction_file), report)
     worker.reconcile()
+    return report
+
+
+def ingest_one(settings: Settings, library: Library, conn: sqlite3.Connection, path: Path) -> IntakeReport:
+    """收一个包：点名共享（H3.4，javmem.share）投进自己来源目录的那一个小包，当场收进来。和收件扫到这个文件时一样做
+    （校验、去重、登记、归档、收尾，不合格的照样进 failed/）。调用方要先拿收件锁（intake_lock）、对过账。"""
+    report = IntakeReport()
+    worker = _LibraryIntake(settings, library, conn, load_registry(settings.sources_file),
+                            load_patterns(settings.redaction_file), report)
+    worker._guarded(path, worker._process_file)
     return report
 
 

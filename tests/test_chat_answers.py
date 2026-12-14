@@ -25,11 +25,13 @@ from test_withdraw_review import rebuilt_world
 from test_write import day_packet, deliver, l3_fact, write
 
 from javmem.cli import main
+from javmem.config import ConfigError
 from javmem.decisions import SCHEMA, export_decisions, import_decisions
 from javmem.ledger import open_ledger
 from javmem.pipeline import answers
 from javmem.review import ReviewError, freeze, open_items, remind
 
+pytestmark = pytest.mark.usefixtures("chat_answers")
 FROZEN_RULES = rules(
     ("交给宓春生负责", MI, "负责", TEA, {}),
     ("是阚星野负责", KAN, "负责", TEA, {}),
@@ -98,6 +100,69 @@ def test_decide_accepts_the_code(world: World) -> None:
     (review,) = reviews(world)
     assert (review["decision"], review["answer"]) == ("keep_new", None)
     assert main(["review", "--library", "prod", "--decide", "Q000000", "--keep", "new"]) != 0  # 没有这一条
+
+
+# ---------- 开关：默认关着 ----------
+
+
+def test_the_switch_takes_on_or_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert [answers.enabled(env) for env in ({}, {"JAVMEM_CHAT_ANSWERS": "off"}, {"JAVMEM_CHAT_ANSWERS": " On "})] == [False, False, True]
+    with pytest.raises(ConfigError):
+        answers.enabled({"JAVMEM_CHAT_ANSWERS": "yes"})
+
+
+@pytest.mark.parametrize("words", ["对，改吧。", "是阚星野。", "不用，留原来的。", "两个都对。", "你跟阚星野确认一下。", "先放着吧，我看看。"])
+def test_nothing_he_says_in_chat_is_an_answer_unless_switched_on(world: World, monkeypatch: pytest.MonkeyPatch, words: str) -> None:
+    """默认关着：随口一句、“对，改吧”都不认、不定、不记，账一个字不动，待确认照旧开着。"""
+    monkeypatch.delenv("JAVMEM_CHAT_ANSWERS")
+    code = frozen_conflict(world)
+    before = [dict(row) for row in world.rows("SELECT * FROM relations ORDER BY relation_id")]
+    ask(world, code, f"我：{words}")
+    (review,) = reviews(world)
+    assert (review["decided_at"], review["answer"], code_of_open(world)) == (None, None, code)
+    assert [dict(row) for row in world.rows("SELECT * FROM relations ORDER BY relation_id")] == before
+    assert world.rows("SELECT 1 FROM audit_log WHERE check_kind = 'chat_answer'") == []
+
+
+@pytest.mark.parametrize("how", ["withdrawn", "resent-without-it"])
+def test_turning_it_off_keeps_what_was_answered_while_it_was_on(world: World, monkeypatch: pytest.MonkeyPatch, how: str) -> None:
+    """开着时答的定了就定了；关了以后把那句回答撤回，或者那一包重发、没有那句了，照样跟着撤。"""
+    code = frozen_conflict(world)
+    ask(world, code, "我：是阚星野。")
+    monkeypatch.delenv("JAVMEM_CHAT_ANSWERS")
+    deliver(world, day_packet("2026-11-20", "我：今天没别的事。"))
+    write(world, FROZEN_RULES).close()
+    assert current(one(world, *KAN_TEA)) and reviews(world)[0]["decision"] == "keep_new"
+    if how == "withdrawn":
+        assert main(["withdraw", "--library", "prod", "--sentence", said(world, "是阚星野。")]) == 0
+    else:
+        deliver(world, resent("2026-11-13", "desk-bot：今天没别的事。"))
+        write(world, FROZEN_RULES).close()
+    assert current(one(world, *MI_TEA)) and code_of_open(world) == code
+
+
+@pytest.mark.parametrize(("reply", "live"), [("对，改吧。", "东岸证券"), ("不用改。", "海港银行")])
+def test_rebuilding_with_it_on_takes_up_answers_written_while_it_was_off(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reply: str, live: str
+) -> None:
+    """关着写的，光打开不动以前写过的；打开以后整本重建，以前答过的那几句补认上，算在他说那句话的时候。关着重建，还是开着那一条、照旧问。"""
+    from test_owner_words_decided import rebuilt, run, where
+
+    monkeypatch.delenv("JAVMEM_CHAT_ANSWERS")
+    packets = [day_packet("2026-11-01", "我：X1 票据在海港银行。"), day_packet("2026-11-05", "desk-bot：[外部:邮件] 来信，X1 票据在东岸证券。")]
+    run(world, *packets)
+    packets += [day_packet("2026-11-06", f"desk-bot：来信说的不一样，要照来信改吗？（待确认 {code_of_open(world)}）", f"我：{reply}"),
+                day_packet("2026-11-07", "desk-bot：今天没别的事。")]
+    run(world, *packets[2:])
+    asking_still = {"海港银行": "现行", "东岸证券": "等着"}
+    off = rebuilt(world, tmp_path, monkeypatch, *packets)
+    assert where(world, "X1 票据") == where(off, "X1 票据") == asking_still and code_of_open(off) == code_of_open(world)
+    monkeypatch.setenv("JAVMEM_CHAT_ANSWERS", "on")
+    (tmp_path / "on").mkdir()
+    on = rebuilt(world, tmp_path / "on", monkeypatch, *packets)
+    assert [name for name, state in where(on, "X1 票据").items() if state == "现行"] == [live]
+    (review,) = reviews(on)
+    assert review["decided_by"] == "owner" and json.loads(review["answer"])["said_at"] == "2026-11-06T10:31:00+08:00"
 
 
 # ---------- 认得出的 ----------

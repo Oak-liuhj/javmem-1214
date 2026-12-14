@@ -11,9 +11,12 @@
 
 from __future__ import annotations
 
+import functools
 import json
+import os
 import sqlite3
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
@@ -21,9 +24,10 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from javmem.access import Identity, UnknownIdentity, load_identity
+from javmem.access import SEE_ALL_ENV, SEE_ALL_REFUSED, Identity, UnknownIdentity, load_identity, see_all_allowed
 from javmem.config import ConfigError, Settings
 from javmem.ledger import connect_readonly, latest_version, schema_version
+from javmem.names import bare
 from javmem.pipeline.extract import RELATION_TYPES
 from javmem.pipeline.merge import name_key
 from javmem.query import graphhook
@@ -69,6 +73,9 @@ FOREVER_AGO = -(2**62)
 # 配了问答日志的这一问（_logged 设、答完撤掉）：run_tool 答完、关连接以前，在同一个读事务里把查回来的事实、关系、别名的
 # 全部证据句交给它（javmem.query.qalog.Evidence）。没配的一直是 None，什么都不多做。
 LOG_EVIDENCE: ContextVar[Any] = ContextVar("javmem_query_log_evidence", default=None)
+# 常驻查询程序（javmem.query.service）设的：问答日志那一行先不写，放进这个列表，回给对面成了再写（对面已经不等了、走了老路的，
+# 不写，免得同一问记两行；审阅 12-14 第 8 条）。别的程序一直是 None，照旧当场写。
+DEFER_LOG: ContextVar[list[Callable[[], None]] | None] = ContextVar("javmem_defer_query_log", default=None)
 
 
 @dataclass(frozen=True)
@@ -118,6 +125,9 @@ def run_tool(
     except UnknownIdentity:
         log_denied(settings, settings.caller, tool, UNKNOWN_IDENTITY, as_of)
         return failure(tool, UNKNOWN_IDENTITY, "不认识这个身份。")
+    if not see_all_allowed(identity):  # 拿这一回读好的身份再核一回：直接调的也挡住，跟 TOOLS 那一道之间也没有空子（第四回专审第 3 条）
+        log_denied(settings, identity.name, tool, FORBIDDEN, as_of)
+        return failure(tool, FORBIDDEN, SEE_ALL_REFUSED)
     try:
         request = parse(arguments, settings)
         forbidden = identity.forbidden_partitions(getattr(request, "partitions", None) or [])
@@ -214,11 +224,10 @@ def _current_relations(view: LedgerView, entity_id: str) -> list[sqlite3.Row]:
 def _hint(view: LedgerView, entity_id: str) -> str:
     """候选的一句提示（5.2）：只用看得到的。先挑一条现在的关系，没有就最近一条事实，再没有写类型。"""
     for row in _current_relations(view, entity_id):
-        kind = f"{row['relation_type']}（{row['kinship']}）" if row["kinship"] else str(row["relation_type"])
         if row["subject_entity_id"] == entity_id:
-            return f"{kind} {view.entity_name(row['object_entity_id'])}"
+            return f"{view.relation_kind(row)} {view.entity_name(row['object_entity_id'])}"
         if row["object_entity_id"] == entity_id:
-            return f"{view.entity_name(row['subject_entity_id'])} {kind}"
+            return f"{view.entity_name(row['subject_entity_id'])} {view.relation_kind(row)}"
     facts = _facts_of(view, entity_id, current_only=True)
     if facts:
         latest = max(facts, key=lambda row: (row["as_of_epoch"] or 0, row["fact_id"]))
@@ -695,6 +704,16 @@ def _mentioned(view: LedgerView, question: str) -> tuple[list[str], set[str]]:
 
 
 def _dictionary(view: LedgerView) -> list[str]:
+    """切词的词典（_dictionary_now）：每问在这一问自己的读事务里现算，跟账本、别名表这一刻的样子对得上。
+
+    H3.23 第四段一度在常开的程序里照（账本第几代、身份、别名表）留着它。审阅（12-14）查出钥匙读得比这一问的快照晚：中间有人写账，
+    旧词典就记在新钥匙底下，撤回的叫法一直留着；盯账本的那个连接一直开着，还挡住换库、改名。量下来留着只省约 0.04 秒（常驻程序
+    里新的一问，现算这一回约 0.07 秒，一大半跟算问话的向量同时做掉了），不值得为它一直开着账本，就拿掉了。真要省，先把看得到的
+    叫法那一句 SQL 做快；别再照“第几代”留它，除非钥匙跟词典出自同一个快照（tests/test_speed_query_net.py 第 6 节钉着）。"""
+    return _dictionary_now(view)
+
+
+def _dictionary_now(view: LedgerView) -> list[str]:
     """切词的词典，一个身份一份：别名表（JAVMEM_LEXICON_FILE）里规矩题 1 下这个身份看得到的名字（它算数的那些组的标准名、
     Bot 名单的标准名）、words（Lexicon.words_for），加上这个身份看得到的别名（javmem.zh.segment 说的“账本里看得到的别名”；
     组里别的写法有看得到的出处的，从这里进来）。
@@ -731,7 +750,7 @@ def _like(word: str) -> str:
 
 def _gain_facts(view: LedgerView, word: str) -> list[str]:
     """换掉看不到的叫法以后会多出这个词的事实的编号（J5.5 隐私两处的审阅 R1）：牵涉的实体现在写的名字（view.entity_name，
-    换上去的就是它）里有这个词、这个实体又有这个身份看不到的叫法，事实原样的字里（照比对写法，和 mask_names 一样）写着其中
+    换上去的就是它）里有这个词、这个实体又有这个身份看不到的叫法，事实原样的字里（照比对写法、不管点和横线，比 mask_names 宽）写着其中
     一个。原样的字里没有这个词、换上去的名字里有的，不然 SQL 按原样的字数词时就漏了：L3 字里写的是看不到的全名还是看得到的
     名字，看起来一字不差，查不查得到却不一样。
 
@@ -767,8 +786,8 @@ def _gain_facts(view: LedgerView, word: str) -> list[str]:
         " WHERE x.entity_id IN (SELECT value FROM json_each(?)) AND f.withdrawn_at IS NULL",
         [ids, ids],
     ):
-        text = name_key_of(str(row["content"] or ""))
-        if any(one in text for one in hidden_of[str(row["entity_id"])]):
+        text = bare(name_key_of(str(row["content"] or "")))
+        if any(bare(one) in text for one in hidden_of[str(row["entity_id"])]):  # tran.mai、Tran-Mai 也是 Tran Mai；多放进来的后面照换过的字再数
             found.add(str(row["fact_id"]))
     return sorted(found)
 
@@ -1019,7 +1038,7 @@ def _hidden_in(view: LedgerView, items: Sequence[tuple[str, str, str]]) -> set[t
             found.add(key)
         elif current.get(key) is not None and text != current[key]:
             found.add(key)
-        elif text and view.shown_text(text, entities) != text:
+        elif text and view.shown_text(text, entities, key) != text:
             found.add(key)
     return found
 
@@ -1050,15 +1069,53 @@ def _raw_hits(view: LedgerView, words: list[str], request: _SearchRequest) -> tu
     return [sentence_item(view.conn, row) for row in rows[: request.limit]], len(rows) > request.limit
 
 
+def _trust_nothing(items: Sequence[tuple[str, str, str]]) -> set[tuple[str, str]]:
+    """先做的那个请求的 hidden_in：交来的一律信不过（跟正式请求里没交过的全当信不过一样）。"""
+    return {(kind, item_id) for kind, item_id, _ in items}
+
+
+def _prepare(searcher: graphhook.GraphSearcher | None, view: LedgerView, request: _SearchRequest,
+             out: dict[str, Any]) -> threading.Thread | None:
+    """主图检索里慢的那几样（连图、算问话的向量）放到旁边一个线程先做（检索器的 prepare，graphhook 说的），这边同时做账本那一路、
+    载分词词典（H3.23 第四段：刚起的程序问头一句省约 0.3 秒）。检索器没有 prepare 的，照旧。这里出什么错都不管：检索时照原样
+    遇到、照原样办。"""
+    prepare = getattr(searcher, "prepare", None)
+    if prepare is None:
+        return None
+    try:
+        early = graphhook.GraphRequest(
+            library=out["library"], question=request.query, words=(), seeds=(), scopes=_visible_scopes(view),
+            partitions=None if request.partitions is None else tuple(request.partitions), time_from=request.time_from,
+            time_to=request.time_to, include_history=request.include_history, as_of=view.as_of, want=0, ledger_hits=(),
+            hidden_in=_trust_nothing,  # prepare 只连图、算问话的向量；万一拿它去筛，也一条都不放过（审阅 12-14 第 5 条）
+        )
+    except Exception:  # noqa: BLE001 - 检索时照原样再算一遍、照原样办
+        return None
+
+    def run() -> None:
+        try:
+            prepare(early)
+        except Exception:  # noqa: BLE001
+            pass
+
+    worker = threading.Thread(target=run, name="javmem-graph-prepare", daemon=True)
+    worker.start()
+    return worker
+
+
 def _answer_search(view: LedgerView, request: _SearchRequest, out: dict[str, Any]) -> dict[str, Any]:
+    searcher = graphhook.open_searcher(view.settings, out["library"])
+    worker = _prepare(searcher, view, request, out)
     seeds, names = _mentioned(view, request.query)
     words = query_words(request.query, _dictionary(view), slot=view.identity.name)  # 分词器一个身份留一个
     ledger_hits = _ledger_hits(view, request, words, seeds, names)
     hits: list[Hit] = ledger_hits
     searched = [LEDGER]
     out["degraded"] = [GRAPH]
-    searcher = graphhook.open_searcher(view.settings, out["library"])
+    if worker is not None:
+        worker.join()
     if searcher is not None:
+        skipped: list[str] = []
         try:
             hits = list(searcher.search(graphhook.GraphRequest(
                 library=out["library"],
@@ -1074,9 +1131,10 @@ def _answer_search(view: LedgerView, request: _SearchRequest, out: dict[str, Any
                 want=request.offset + request.limit + 1 + GRAPH_MARGIN,
                 ledger_hits=tuple(ledger_hits),
                 hidden_in=lambda items: _hidden_in(view, items),
+                skipped=skipped,
             )))
             searched = [GRAPH, LEDGER]
-            out["degraded"] = []
+            out["degraded"] = list(dict.fromkeys(skipped))  # 图用上了；少查了的那几路照实说（现在只有 "vector"）
         except graphhook.GraphUnavailable:
             hits = ledger_hits
         except Exception as error:  # 检索器自己出了想不到的错：照主图连不上办，查询照答，标准错误里记一行种类（不带内容）
@@ -1116,9 +1174,32 @@ def memory_search(arguments: Mapping[str, object], *, settings: Settings) -> dic
 # ---------- 五个工具 ----------
 
 
+def _see_all_gate(tool: str, answer: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
+    """看全部的身份（javmem.access：cc、supervisor，身份配置里 partitions 或 sensitive 写 "*" 的）这个进程里给不给用：照
+    JAVMEM_SEE_ALL（see_all_allowed）。五个工具都过这一道（第三回专审第 1 条：原来只在 run_tool 里，raw_search 不过它）；拒了的
+    记 log_denied，回 forbidden。没设 JAVMEM_SEE_ALL 的（开发、测试、loop）一样都不读，照旧。认不得的身份交给工具自己说。"""
+
+    @functools.wraps(answer)
+    def gated(arguments: Mapping[str, object], *, settings: Settings) -> dict[str, Any]:
+        if SEE_ALL_ENV not in os.environ:
+            return answer(arguments, settings=settings)
+        try:
+            identity = load_identity(settings)
+        except UnknownIdentity:
+            return answer(arguments, settings=settings)
+        if not see_all_allowed(identity):
+            log_denied(settings, identity.name, tool, FORBIDDEN, iso(settings.now()))
+            return failure(tool, FORBIDDEN, SEE_ALL_REFUSED)
+        return answer(arguments, settings=settings)
+
+    return gated
+
+
 def _logged(tool: str, answer: Callable[..., dict[str, Any]]) -> Callable[..., dict[str, Any]]:
     """配了问答日志（JAVMEM_QUERY_LOG，D243 ③）的，每问一次记一行（javmem.query.qalog）；没配的原样答，一字不差。
-    查询服务（serve）、javmem query、javmem raw-search 都从 TOOLS 过；回归、演练、quiz 这些量的程序直接调工具，不记。"""
+    查询服务（serve）、javmem query、javmem raw-search 都从 TOOLS 过；回归、演练、quiz 这些量的程序直接调工具，不记。
+    看全部的那一道（_see_all_gate）也在这里，拒了的照样记进问答日志。"""
+    answer = _see_all_gate(tool, answer)
 
     def run(arguments: Mapping[str, object], *, settings: Settings) -> dict[str, Any]:
         if settings.query_log is None:
@@ -1133,7 +1214,12 @@ def _logged(tool: str, answer: Callable[..., dict[str, Any]]) -> Callable[..., d
             result = answer(arguments, settings=settings)
         finally:
             LOG_EVIDENCE.reset(token)
-        qalog.record(settings, tool, arguments, result, time.perf_counter() - started, at, evidence=evidence)
+        spent = time.perf_counter() - started
+        deferred = DEFER_LOG.get()
+        if deferred is None:
+            qalog.record(settings, tool, arguments, result, spent, at, evidence=evidence)
+        else:
+            deferred.append(lambda: qalog.record(settings, tool, arguments, result, spent, at, evidence=evidence))
         return result
 
     run.__name__ = run.__qualname__ = getattr(answer, "__name__", tool)

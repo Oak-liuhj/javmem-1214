@@ -8,13 +8,17 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
+import sys
+import threading
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 import pytest
 import query_world
-from helpers import World, as_json
+from helpers import World, as_json, needs_ops
 from neo4j.exceptions import Neo4jError
 from query_world import AS_OF, build_world, chat, day_body, write_all
 from query_world import extract as world_extract
@@ -33,6 +37,7 @@ from javmem.graph.project import PROJECTION_VERSION, scope_info
 from javmem.graph.sync import enable, projection_key, read_state
 from javmem.pipeline.window import Window
 from javmem.query import graphhook
+from javmem.query import tools as tools_module
 from javmem.query.graphhook import GraphRequest, Hit
 from javmem.query.tools import memory_search
 from javmem.withdraw import withdraw
@@ -223,6 +228,40 @@ def test_the_vector_route_stops_when_everything_was_taken_or_below_theta_or_at_t
     assert full.asked == [200, 800, 3200, 10000] and kept == [] and short  # 取到 10,000 还不够：记下来
 
 
+class DriftSession:
+    """向量那一路的查询：改写的那两条回一行带 drift 的，老写法（全部现算）的那两条回另一行。记下问了哪几条、带了什么参数。"""
+
+    def __init__(self, drift: float | None) -> None:
+        self.drift = drift
+        self.asked: list[tuple[str, dict]] = []
+
+    def run(self, query, params):  # type: ignore[no-untyped-def]
+        self.asked.append((query.text, dict(params)))
+        kind = "F" if query.text in (gs._FACT_VECTOR, gs._FACT_VECTOR_EXACT) else "R"
+        if query.text in (gs._FACT_VECTOR, gs._RELATION_VECTOR):
+            return FakeResult([{"fetched": 1, "lowest": 0.9, "drift": self.drift, "kept": [[f"{kind}1", 0.9, 5, "改写的那条算的"]]}])
+        assert query.text in (gs._FACT_VECTOR_EXACT, gs._RELATION_VECTOR_EXACT)
+        return FakeResult([{"fetched": 1, "lowest": 0.8, "kept": [[f"{kind}2", 0.8, 5, "全部现算的"]]}])
+
+
+@pytest.mark.parametrize(("drift", "redone"), [(None, False), (0.0, False), (gs.VECTOR_DRIFT, False), (0.03, True)])
+def test_when_the_index_score_drifts_the_round_is_redone_with_every_cosine_computed(drift: float | None, redone: bool) -> None:
+    """改写的查询只给用得着的现算余弦，别的拿索引给的近似分（H3.23 第四段）。现算了的那几条里，近似分跟准的差过 VECTOR_DRIFT：
+    那一回照老写法全部现算重来，记一行、数进 stats。改写的查询要带上取到上限是多少、门槛附近那一圈多宽。"""
+    said: list[str] = []
+    searcher = gs.GraphSearch(GraphTarget("prod", "bolt://127.0.0.1:7688", "neo4j", "made-up-pass"), marker_id="m", say=said.append)
+    session = DriftSession(drift)
+    filters = gs.Filters(("S1",), None, None, False, 0)
+    found = searcher._vector_route(gs.Budget(session, 30.0), filters, [0.5] * 4, gs.Hidden(lambda items: set()))
+    assert [(one.kind, one.id) for one in found] == ([("fact", "F2"), ("relation", "R2")] if redone else [("fact", "F1"), ("relation", "R1")])
+    first = [params for text, params in session.asked if text in (gs._FACT_VECTOR, gs._RELATION_VECTOR)]
+    assert len(first) == 2 and all(params["vector_max"] == gs.GS2.vector_max and params["delta"] == gs.VECTOR_DELTA for params in first)
+    assert len(session.asked) == (4 if redone else 2)
+    assert searcher.stats.get("vector_drift", 0) == (2 if redone else 0)
+    assert said == (["向量索引给的近似分跟现算的差了 0.030（fact），这一回全部现算",
+                     "向量索引给的近似分跟现算的差了 0.030（relation），这一回全部现算"] if redone else [])
+
+
 # ---------- 问话的向量 ----------
 
 
@@ -266,6 +305,19 @@ class CountingBroken(BrokenEmbedder):
         return super().embed(texts)
 
 
+def test_one_query_embedder_per_setting_in_a_program() -> None:
+    """问话的向量客户端：设置一样的，一个程序里只建一个（以前每问一句建一个，H3.23 第四段）；地址、钥匙、时限不一样的另建，
+    没配的照旧是 None。"""
+    env = {"JAVMEM_EMBEDDING_BASE_URL": "http://127.0.0.1:9/v1", "JAVMEM_EMBEDDING_API_KEY": "made-up-key"}
+    first = gs.query_embedder(env)
+    assert first is not None and first is gs.query_embedder(dict(env))
+    assert gs.query_embedder({**env, "JAVMEM_EMBEDDING_API_KEY": "another-made-up-key"}) is not first
+    assert gs.query_embedder({**env, "JAVMEM_EMBEDDING_BASE_URL": "http://127.0.0.1:10/v1"}) is not first
+    assert gs.query_embedder(env, seconds=1.0) is not first
+    assert first.settings.timeout == gs.GS2.embed_seconds  # type: ignore[attr-defined]
+    assert gs.query_embedder({}) is None
+
+
 def test_without_the_embedding_service_there_is_no_vector_and_one_log_line() -> None:
     said: list[str] = []
     broken = gs.QueryVectors(BrokenEmbedder(), say=said.append)
@@ -286,6 +338,141 @@ def test_after_the_embedding_service_fails_it_is_left_alone_for_a_while() -> Non
 
 
 # ---------- 全文：数词 ----------
+
+
+class SessionCount:
+    """假的会话：只数建了几回（检索器的 _session 换成它）。"""
+
+    def __init__(self) -> None:
+        self.opened = 0
+
+    def __call__(self) -> SessionCount:
+        self.opened += 1
+        return self
+
+    def __enter__(self) -> SessionCount:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        return None
+
+
+def early_request(scopes: tuple = ((("business",), ()),)) -> GraphRequest:
+    return GraphRequest(library="prod", question="越南那批订单最近怎么样", words=(), seeds=(), scopes=scopes, partitions=None,
+                        time_from=None, time_to=None, include_history=False, as_of=AS_OF, want=0, ledger_hits=(),
+                        hidden_in=lambda items: set())
+
+
+def test_prepare_works_out_the_question_vector_once_and_loads_the_driver_on_the_side(monkeypatch: pytest.MonkeyPatch) -> None:
+    """prepare（H3.23 第四段）：问话的向量算一回记进缓存，检索时直接拿；在旁边建一回驱动（不连图）。图在歇着、身份在图里什么都
+    看不到的，什么都不做。"""
+    embedder = CountingEmbedder()
+    searcher = gs.GraphSearch(GraphTarget("prod", "bolt://127.0.0.1:7688", "neo4j", "made-up-pass"), marker_id="m",
+                              embedder=embedder, say=lambda text: None)
+    sessions = SessionCount()
+    monkeypatch.setattr(searcher, "_session", sessions)  # 不连真的图
+    searcher.prepare(early_request())
+    for thread in [one for one in threading.enumerate() if one.name == "javmem-graph-driver"]:
+        thread.join(5)
+    assert len(embedder.texts) == 1 and sessions.opened == 1
+    assert searcher.vectors.vector("越南那批订单最近怎么样") is not None and len(embedder.texts) == 1  # 检索时从缓存拿
+    quiet = gs.GraphSearch(GraphTarget("prod", "bolt://127.0.0.1:7688", "neo4j", "made-up-pass"), marker_id="m",
+                           embedder=embedder, say=lambda text: None)
+    monkeypatch.setattr(quiet, "_session", sessions)
+    quiet.prepare(early_request(scopes=()))
+    quiet._down_until = time.monotonic() + 30
+    quiet.prepare(early_request())
+    assert len(embedder.texts) == 1 and sessions.opened == 1
+
+
+def test_the_early_request_handed_to_prepare_trusts_nothing(qworld: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """先做的那个请求（审阅 12-14 第 5 条）：prepare 只该连图、算问话的向量；它的 hidden_in 交来的一律回“信不过”，
+    万一拿它去筛，也一条都不放过。"""
+    seen: list[GraphRequest] = []
+
+    class Prepared:
+        def prepare(self, request: GraphRequest) -> None:
+            seen.append(request)
+
+        def search(self, request: GraphRequest) -> list[Hit]:
+            return list(request.ledger_hits)
+
+    monkeypatch.setattr(graphhook, "open_searcher", lambda settings, library: Prepared())
+    memory_search({"query": "越南那批订单最近怎么样"}, settings=replace(qworld.settings, caller="desk-bot"))
+    (early,) = seen
+    assert early.hidden_in([("fact", "F-made-up-1", "编的一句"), ("relation", "R-made-up-2", "编的一句")]) == {
+        ("fact", "F-made-up-1"), ("relation", "R-made-up-2")}
+
+
+def test_memory_search_starts_prepare_before_the_ledger_and_waits_for_it_before_searching(
+    qworld: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """服务：问话一开头在旁边起 prepare，账本那一路同时做；检索以前等 prepare 做完。prepare 出错不影响答的；检索器没有
+    prepare 的（测试、回归换上的）照旧。"""
+    events: list[str] = []
+    ledger_done = threading.Event()
+
+    class Prepared:
+        def __init__(self, broken: bool) -> None:
+            self.broken = broken
+
+        def prepare(self, request: GraphRequest) -> None:  # 等账本那一路做过才完：服务要是先等它，就等不到
+            events.append("prepare")
+            events.append("prepared" if ledger_done.wait(10) else "prepare gave up")
+            if self.broken:
+                raise RuntimeError("坏了")
+
+        def search(self, request: GraphRequest) -> list[Hit]:
+            events.append("search")
+            return list(request.ledger_hits)
+
+    real_hits = tools_module._ledger_hits
+
+    def ledger_hits(*args: object, **kwargs: object) -> list[Hit]:
+        events.append("ledger")
+        ledger_done.set()
+        return real_hits(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(tools_module, "_ledger_hits", ledger_hits)
+    settings = replace(qworld.settings, caller="desk-bot")
+    answers = []
+    for broken in (False, True):
+        events.clear()
+        ledger_done.clear()
+        monkeypatch.setattr(graphhook, "open_searcher", lambda settings, library, broken=broken: Prepared(broken))
+        answers.append(as_json(memory_search({"query": "越南那批订单最近怎么样"}, settings=settings)))
+        assert "prepare gave up" not in events  # 同时做：账本那一路没等 prepare
+        assert events.index("prepare") < events.index("ledger") < events.index("prepared") < events.index("search")
+    class Plain:  # 没有 prepare 的检索器（测试、回归换上的那种）
+        def search(self, request: GraphRequest) -> list[Hit]:
+            return list(request.ledger_hits)
+
+    monkeypatch.setattr(graphhook, "open_searcher", lambda settings, library: Plain())
+    plain = as_json(memory_search({"query": "越南那批订单最近怎么样"}, settings=settings))
+    assert answers[0] == answers[1] == plain
+
+
+def test_what_the_searcher_skipped_is_said_in_degraded_unless_the_graph_was_not_used(qworld: World, monkeypatch) -> None:
+    """服务这一边：检索器往 GraphRequest.skipped 里写了少查的那一路，degraded 照写；图整个没用上（GraphUnavailable）的照旧
+    只写 "graph"。"""
+    settings = replace(qworld.settings, caller="desk-bot")
+
+    class Skipping:
+        def search(self, request: GraphRequest) -> list[Hit]:
+            assert request.skipped == []
+            request.skipped.append(graphhook.VECTOR)
+            return list(request.ledger_hits)
+
+    class Down:
+        def search(self, request: GraphRequest) -> list[Hit]:
+            request.skipped.append(graphhook.VECTOR)
+            raise graphhook.GraphUnavailable("down")
+
+    monkeypatch.setattr(graphhook, "open_searcher", lambda settings, library: Skipping())
+    answer = as_json(memory_search({"query": "越南那批订单最近怎么样"}, settings=settings))
+    assert answer["degraded"] == ["vector"] and answer["answered_from"] == "graph"
+    monkeypatch.setattr(graphhook, "open_searcher", lambda settings, library: Down())
+    assert as_json(memory_search({"query": "越南那批订单最近怎么样"}, settings=settings))["degraded"] == ["graph"]
 
 
 def test_words_are_counted_like_the_ledger_view_does() -> None:
@@ -1070,6 +1257,47 @@ def test_memory_search_through_the_real_hook(graphed: Graphed, monkeypatch: pyte
         gs.close_searchers()
 
 
+@needs_neo4j
+def test_answers_are_the_same_with_and_without_the_slow_steps_done_on_the_side(graphed: Graphed, monkeypatch) -> None:
+    """刚起的程序（检索器刚建好）：问话一开头在旁边先载驱动、算问话的向量（prepare，H3.23 第四段），跟不先做的答的一字不差。
+    几个身份、几句话，每一回都从刚建好的检索器问起。"""
+    monkeypatch.setenv("JAVMEM_GRAPH_NEO4J_URI", URI)
+    monkeypatch.setenv("JAVMEM_GRAPH_NEO4J_PASSWORD", PASSWORD)
+    asked = [("desk-bot", {"query": "越南那批订单最近怎么样", "limit": 5}), ("books-bot", {"query": "工资单"}),
+             ("desk-bot", {"query": "完全没有的东西"}), ("owner-console", {"query": "周建华在哪"})]
+
+    def answers() -> list[dict]:
+        out = []
+        for caller, arguments in asked:
+            gs.close_searchers()  # 每一句都从刚建好的检索器问起
+            out.append(as_json(memory_search(arguments, settings=replace(graphed.world.settings, caller=caller))))
+        return out
+
+    try:
+        with_prepare = answers()
+        monkeypatch.delattr(gs.GraphSearch, "prepare")
+        without = answers()
+    finally:
+        gs.close_searchers()
+    assert with_prepare == without and with_prepare[0]["degraded"] == []
+
+
+@needs_neo4j
+def test_a_question_whose_vector_did_not_come_says_so_in_degraded(graphed: Graphed, monkeypatch) -> None:
+    """配了向量服务、这一次没拿到问话的向量（出错、超时、刚出过错还在歇着）：主图照用、照答，degraded 里写 "vector"（主人 12-13
+    定的“说出来”，H3.23 第四段；以前一句不提）。拿到了的照旧是 []；没配向量服务的本来就不走这一路，不算少查。"""
+    normal = graphed.ask(monkeypatch, query="越南那批订单最近怎么样", limit=5)
+    assert normal["degraded"] == [] and normal["answered_from"] == "graph"
+    said: list[str] = []
+    graphed.searcher.vectors = gs.QueryVectors(BrokenEmbedder(), say=said.append)
+    first = graphed.ask(monkeypatch, query="越南那批订单最近怎么样", limit=5)
+    again = graphed.ask(monkeypatch, query="周建华在哪", limit=5)  # 还在歇着：没去问向量服务，照样说
+    assert first["degraded"] == again["degraded"] == ["vector"] and first["answered_from"] == "graph"
+    assert len(said) == 1
+    graphed.searcher.vectors_expected = False
+    assert graphed.ask(monkeypatch, query="越南那批订单最近怎么样", limit=5)["degraded"] == []
+
+
 def only(graphed: Graphed, monkeypatch: pytest.MonkeyPatch, question: str, **change: object) -> list[Hit]:
     """服务照真的算好 GraphRequest，只拿主图那几路（不带账本那一路），可以再改几样（words=() 关掉全文，seeds=() 关掉实体）。"""
     graphed.ask(monkeypatch, query=question, limit=20)
@@ -1516,3 +1744,91 @@ def test_the_graph_filters_choose_what_the_ledger_view_chooses(graphed: Graphed)
     for caller, arguments in cases:
         chosen, request = ledger_choice(w, caller, arguments)
         assert graph_choice(graphed.graph, request) == chosen & in_graph, (caller, arguments)
+
+
+def ports_visible() -> bool:
+    """看口、认账户、认是哪个 python 起的（ask.py、javmem.query.peers 里那几样）只有 Windows 上真查得到，别的系统上都回“查不了”。"""
+    return sys.platform == "win32"
+
+
+@needs_neo4j
+@needs_ops
+def test_through_the_resident_program_with_the_handshake_answers_match_the_tool_on_a_real_graph(
+    graphed: Graphed, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """常驻查询程序那一路在真图上端到端（专审 12-14 以后换了握手，第五任要的）：ask.py（QBot 那一路）、javmem-serve.py（Wake 那一路）
+    照真的看口、握手、带证明问，答的跟直接调工具一字不差，主图、向量两路都真用上了。进程链、账户换成假的（跑测试的这个程序不在
+    Bot 平台底下），别的都是真的。看口、认账户、认 python 只有 Windows 上真查得到：别的系统上（CI 的 ubuntu，12-14 红过一回：ask.py
+    看不了口就回 cannot_check、不问它）这几样也换成指向本测试进程的假的，账户是编的；Windows 上照旧真查。"""
+    import importlib.util
+    import json
+    import runpy
+    import socket
+    import threading
+
+    from helpers import REPO_ROOT
+
+    from javmem.query import peers
+    from javmem.query import service as qs
+    from javmem.zh import segment
+
+    monkeypatch.setattr(graphhook, "open_searcher", lambda settings, library: graphed.searcher)
+    world = graphed.world
+    key = tmp_path / "query-service.key"
+    key.write_text(("made-up-graph-key-" * 4)[:64], encoding="utf-8")  # 跟 --make-key 生成的一个样子
+    allow = tmp_path / "ask.json"
+    allow.write_text(json.dumps({"allowed": ["desk-bot"], "grok_bots": {}, "wake": ["desk-bot"]}), encoding="utf-8")
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    here = os.getpid()  # 常驻程序就开在这个测试进程里
+    sid = peers.current_sid() if ports_visible() else "S-1-5-21-2031-0-0-1001"
+    looks = {"listeners": lambda asked: [("127.0.0.1", here)] if asked == port else [],
+             "current_sid": lambda: sid,
+             "process_sid": lambda pid: sid if pid == here else None,
+             "serves_from": lambda pid, python: pid == here and os.path.normcase(python) == os.path.normcase(sys.executable)}
+    if not ports_visible():
+        for name, fake in looks.items():
+            monkeypatch.setattr(peers, name, fake)  # javmem-serve.py 照 javmem.query.peers 看口
+    service = qs.QueryService(replace(world.settings, caller=None), qs.ServiceSettings(port, key, allow))
+    chain = ["python.exe", "qoder.exe"]
+    service.gate = qs.Gate(port, own_sid=sid, allowed=service.allow.current, sees_all=service._sees_all,
+                           peer=lambda client, server: chain, account=lambda client, server: sid)
+    httpd = qs.make_server(service)
+    threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    ask = runpy.run_path(str(REPO_ROOT / "ops" / "prod-bin" / "ask.py"), run_name="ask_e2e")
+    ask["main"].__globals__["SERVICE"] = {"port": port, "data_dir": str(world.data)}
+    ask["main"].__globals__["SERVICE_KEY"] = key
+    ask["main"].__globals__["SERVICE_PYTHON"] = Path(sys.executable)  # 常驻程序在这个测试进程里：是这个 python 起的
+    if not ports_visible():
+        ask["main"].__globals__.update(looks)  # ask.py 自己带着一份看口的（这一份是这条测试自己载的，用完就扔）
+    spec = importlib.util.spec_from_file_location("javmem_serve_e2e", REPO_ROOT / "ops" / "prod-bin" / "javmem-serve.py")
+    serve = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(serve)  # type: ignore[union-attr]
+    monkeypatch.setattr(serve, "SERVICE_KEY", key)
+    monkeypatch.setattr(serve, "SERVICE_PYTHON", Path(sys.executable))
+
+    def direct(question: str) -> dict:
+        answer = as_json(memory_search({"query": question}, settings=replace(world.settings, caller="desk-bot")))
+        answer.pop("as_of", None)  # type: ignore[union-attr]
+        return answer  # type: ignore[return-value]
+
+    try:
+        for question in ("越南那批订单最近怎么样", "报价单发了没有", "小李"):
+            chain[:] = ["python.exe", "qoder.exe"]
+            served = ask["ask_service"]("desk-bot", "memory_search", {"query": question}, "qbot", list(chain))
+            assert isinstance(served, tuple) and served[0] == 0, served
+            got = json.loads(served[1].decode("utf-8"))
+            got.pop("as_of", None)
+            assert got == direct(question) and "graph" not in got["degraded"] and "vector" not in got["degraded"], question
+            chain[:] = ["python.exe", "qodercli-wake.exe", "qoderwake.exe"]
+            outcome, answer = serve._exchange(port, qs.canonical_data_dir(world.data), {
+                "tool": "memory_search", "arguments": {"query": question}, "caller": "desk-bot", "via": "wake", "wait": 20}, 20.0)
+            assert outcome == "ok", answer
+            answer.pop("as_of", None)
+            assert answer == direct(question), question
+        assert graphed.searcher.stats  # 真的问过主图
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        segment.share_base(False)

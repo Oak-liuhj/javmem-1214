@@ -109,6 +109,20 @@ class Doomed:
 STORE_FILE = "l3.db"
 # 重调多半还是一样的失败：输出被截断、模型拒绝回答、窗口太长、内容被接口挡了、重试过还是格式错
 PERMANENT_FAILURES = frozenset({"length", "refusal", "too_long", "content_rejected", "format_error"})
+FORMAT_ATTEMPTS = 2  # 格式错要连着几次才算：头一次，加上重试的一次（extract.ExtractOptions.format_retries 照它）
+
+
+def final_failure(statuses: Sequence[str]) -> str | None:
+    """一个键最近几次调用的状态（新的在前，至少给 FORMAT_ATTEMPTS 次）是不是重调也没用了：是的返回哪一种，不是的 None。
+
+    截断、拒答、太长、内容被挡，最后一次是就算。格式错要最近连着 FORMAT_ATTEMPTS 次都是才算：格式错会重试一次，只错了一次就停了的
+    （到时间、封顶、Ctrl+C 把那次重试截掉了），是还没试完，下回接着试（D305 ②）。L3、模型复核、判断 C、软变化都用这一份。"""
+    plain = [status.removesuffix("_estimated") for status in statuses[:FORMAT_ATTEMPTS]]
+    if not plain or plain[0] not in PERMANENT_FAILURES:
+        return None
+    if plain[0] == "format_error" and plain != ["format_error"] * FORMAT_ATTEMPTS:
+        return None
+    return plain[0]
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS results (
@@ -785,16 +799,17 @@ class ResultStore:
             response_model=row["response_model"],
         )
 
-    def last_recheck_failure(self, recheck_key: str) -> str | None:
-        """这个复核的键最后一次调用要是截断、拒答、太长、内容被挡、格式错这类重调也没用的，返回它；不然 None。"""
+    def _last_statuses(self, table: str, key: str) -> list[str]:
+        """这个键最近几次调用的状态，新的在前。"""
         with self._lock:
-            row = self._conn.execute(
-                "SELECT status FROM recheck_calls WHERE cache_key = ? ORDER BY call_id DESC LIMIT 1", (recheck_key,)
-            ).fetchone()
-        if row is None:
-            return None
-        status = row["status"].removesuffix("_estimated")
-        return status if status in PERMANENT_FAILURES else None
+            rows = self._conn.execute(
+                f"SELECT status FROM {table} WHERE cache_key = ? ORDER BY call_id DESC LIMIT ?", (key, FORMAT_ATTEMPTS)
+            ).fetchall()
+        return [str(row["status"]) for row in rows]
+
+    def last_recheck_failure(self, recheck_key: str) -> str | None:
+        """这个复核的键是不是重调也没用了（final_failure）：是的返回哪一种，不是的 None。"""
+        return final_failure(self._last_statuses("recheck_calls", recheck_key))
 
     def recheck_calls(self, recheck_keys: set[str] | None = None) -> list[sqlite3.Row]:
         with self._lock:
@@ -894,23 +909,10 @@ class ResultStore:
             seconds=row["seconds"],
         )
 
-    def last_judgment_failure(self, judge_key: str, format_attempts: int = 2) -> str | None:
-        """这个判的键最后一次调用要是截断、拒答、太长、内容被挡这类重调也没用的，返回它；不然 None。格式错要最近连着
-        format_attempts 次都是才算（照 L3 的规矩格式错重试一次）：只错了一次、还没来得及重试就停了（到时间、预算、Ctrl+C）的，
-        下次接着问。判断 C 回不了的会被挡下、写进账本，写完的包不再抽，所以这里不能比 L3 松。"""
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT status FROM judgment_calls WHERE cache_key = ? ORDER BY call_id DESC LIMIT ?",
-                (judge_key, max(1, format_attempts)),
-            ).fetchall()
-        if not rows:
-            return None
-        statuses = [str(row["status"]).removesuffix("_estimated") for row in rows]
-        if statuses[0] not in PERMANENT_FAILURES:
-            return None
-        if statuses[0] == "format_error" and (len(statuses) < format_attempts or set(statuses) != {"format_error"}):
-            return None
-        return statuses[0]
+    def last_judgment_failure(self, judge_key: str) -> str | None:
+        """这个判的键是不是重调也没用了（final_failure）：是的返回哪一种，不是的 None。判断 C 回不了的会被挡下、写进账本，写完的
+        包不再抽，所以这里不能比 L3 松。"""
+        return final_failure(self._last_statuses("judgment_calls", judge_key))
 
     def judgment_calls(self, judge_keys: set[str] | None = None) -> list[sqlite3.Row]:
         with self._lock:
@@ -958,15 +960,8 @@ class ResultStore:
         )
 
     def last_failure(self, cache_key: str) -> str | None:
-        """这个键最后一次调用要是截断、拒答、太长、内容被挡、格式错这类重调也没用的，返回它；不然 None。"""
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT status FROM calls WHERE cache_key = ? ORDER BY call_id DESC LIMIT 1", (cache_key,)
-            ).fetchone()
-        if row is None:
-            return None
-        status = row["status"].removesuffix("_estimated")
-        return status if status in PERMANENT_FAILURES else None
+        """这个键是不是重调也没用了（final_failure）：是的返回哪一种，不是的 None。"""
+        return final_failure(self._last_statuses("calls", cache_key))
 
     def calls(self, cache_keys: set[str] | None = None) -> list[sqlite3.Row]:
         with self._lock:
@@ -1000,7 +995,7 @@ class ResultStore:
 
         预处理 B：标注里用了从这些内容里学来的项的窗口也算（标注是发给 L3 的文字，名字是从撤回的内容里来的），
         只连一层：那些窗口自己学来的项不跟着算。抽之前放进去的现有关系也一样：sources 里有这些内容的窗口也算；extra 是
-        另外要算上的（窗口编号, 没加标注的指纹），撤回以后照账本核出来对不上的那些（prer.stale_keys）。"""
+        另外要算上的（窗口编号, 没加标注的指纹），撤回以后照账本核出来对不上的那些（withdraw.stale_keys）。"""
         found = self.doomed_windows(packets, sentences, revisions, extra)
         return [(one.window_id, one.cache_key) for one in found], frozenset(packet for one in found for packet in one.bodies)
 
@@ -1196,7 +1191,7 @@ class ResultStore:
             )
 
     def prer_rows(self) -> list[sqlite3.Row]:
-        """放过的每一行（撤回以后照账本核一遍用，prer.stale_keys）。"""
+        """放过的每一行（撤回以后照账本核一遍用，withdraw.stale_keys）。"""
         with self._lock:
             return self._conn.execute(
                 "SELECT window_id, window_sha, version, context, notes_sha, block, entities FROM prer_notes"
@@ -1204,7 +1199,7 @@ class ResultStore:
 
     def forget_prer_keys(self, keys: Collection[tuple[str, str, str, str, str]]) -> int:
         """删掉这几行（窗口编号, 没加标注的指纹, 版本, context, notes_sha）：撤回以后核出来写着的名字、认出一头的别名已经
-        对不上账本的（prer.stale_keys），在 delete_windows 之后调。返回删了几行。"""
+        对不上账本的（withdraw.stale_keys），在 delete_windows 之后调。返回删了几行。"""
         if not keys:
             return 0
         with self._lock:

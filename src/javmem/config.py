@@ -24,6 +24,8 @@ ENV_REDACTION_FILE = "JAVMEM_REDACTION_FILE"
 ENV_OWNER_FILE = "JAVMEM_OWNER_FILE"
 ENV_LEXICON_FILE = "JAVMEM_LEXICON_FILE"
 ENV_QUERY_LOG = "JAVMEM_QUERY_LOG"  # D243 ③：问答日志，数据目录里的相对路径；不设就是关（javmem.query.qalog）
+ENV_WATCH_FILES = "JAVMEM_WATCH_FILES"  # H3.5 丁：巡检盯着的文件（身份表、启动器这些“门”），绝对路径，用 ; 隔开
+MAX_WATCH_FILES = 64
 
 PROD = "prod"
 TEST = "test"
@@ -92,6 +94,15 @@ def query_log_relative(text: str) -> str:
     return "/".join(parts)
 
 
+def inside_repo(path: Path) -> bool:
+    """这个目录在不在 javmem 的仓库里（有 .git、有 src/javmem 的那一层底下）：输出里有原话、金标准的，不能进仓库。
+    原来住在 javmem.scoring.run（打分搬进额外那一份以后，正式库这几处还要用，D314 ③）；那边留着一行转手。"""
+    for folder in (path.resolve(), *path.resolve().parents):
+        if (folder / ".git").exists() and (folder / "src" / "javmem").is_dir():
+            return True
+    return False
+
+
 def _query_log(env: Mapping[str, str], data_dir: Path | None) -> str | None:
     """JAVMEM_QUERY_LOG：问答日志放数据目录里哪个文件（写法见 query_log_relative）。这样它跟着数据目录走：备份、恢复核对、
     删除演练拷出来的那一份各是各的。数据目录在仓库里的也拒（日志里有问话，不能进仓库）。没设的是 None（关着）。"""
@@ -99,12 +110,33 @@ def _query_log(env: Mapping[str, str], data_dir: Path | None) -> str | None:
     if not text:
         return None
     relative = query_log_relative(text)
-    if data_dir is not None:
-        from javmem.scoring.run import inside_repo
-
-        if inside_repo(data_dir / relative):
-            raise ConfigError(f"{ENV_QUERY_LOG} 落在仓库里了（数据目录在仓库里）：问答日志里有问话，数据目录要放仓库外")
+    if data_dir is not None and inside_repo(data_dir / relative):
+        raise ConfigError(f"{ENV_QUERY_LOG} 落在仓库里了（数据目录在仓库里）：问答日志里有问话，数据目录要放仓库外")
     return relative
+
+
+def _watch_files(env: Mapping[str, str]) -> tuple[tuple[Path, ...], tuple[str, ...]]:
+    """JAVMEM_WATCH_FILES（H3.5 丁）：巡检盯着有没有变的文件。写绝对路径，用 ; 隔开，空的段不算，重复的算一个，最多
+    MAX_WATCH_FILES 个。写错的段不报配置错误（它在正式库的启动设置里，哪条命令都读：错一个字不能让每天的整理、备份、
+    查询都停下，H3.5 审查 #4）：跳过它，说明记下来，巡检报 watch_files_unreadable。回 (盯着的, 写错的说明)。"""
+    text = env.get(ENV_WATCH_FILES, "").strip()
+    paths: list[Path] = []
+    problems: list[str] = []
+    for index, part in enumerate((one.strip() for one in text.split(";")), 1):
+        if not part:
+            continue
+        try:
+            if not Path(part).is_absolute():
+                problems.append(f"第 {index} 段不是绝对路径")
+                continue
+            paths.append(Path(part).resolve())
+        except (OSError, ValueError):
+            problems.append(f"第 {index} 段不像路径")
+    unique = list(dict.fromkeys(paths))
+    if len(unique) > MAX_WATCH_FILES:
+        problems.append(f"超过 {MAX_WATCH_FILES} 个，后面 {len(unique) - MAX_WATCH_FILES} 个没盯")
+        unique = unique[:MAX_WATCH_FILES]
+    return tuple(unique), tuple(problems)
 
 
 # 巡检盯着的快慢（巡检加快慢检查，11-16）：越攒越多、攒多了写账会慢的几样，到了这些数就提醒，见开发说明“巡检”
@@ -196,6 +228,8 @@ class Settings:
     clock: Callable[[], datetime] | None = None  # 测试用，平时是现在
     patrol: PatrolLimits = field(default_factory=PatrolLimits)  # 巡检盯着的快慢到了多少提醒
     query_log: str | None = None  # D243 ③：问答日志，数据目录里的相对路径（/ 写法）；None 就是关
+    watch_files: tuple[Path, ...] = ()  # H3.5 丁：巡检盯着有没有变的文件（JAVMEM_WATCH_FILES）
+    watch_problems: tuple[str, ...] = ()  # JAVMEM_WATCH_FILES 里写错、没盯的段（巡检报，不报配置错误）
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -215,6 +249,7 @@ class Settings:
             raise ConfigError(f"{ENV_STALE_HOURS} 要大于 0，最多 {MAX_STALE_HOURS:.0f}")
         patrol = PatrolLimits.from_env(env)
         data_dir = _optional_path(env, ENV_DATA_DIR)
+        watch_files, watch_problems = _watch_files(env)
 
         return cls(
             data_dir=data_dir,
@@ -228,6 +263,8 @@ class Settings:
             owner_file=_optional_path(env, ENV_OWNER_FILE),
             lexicon_file=_optional_path(env, ENV_LEXICON_FILE),
             query_log=_query_log(env, data_dir),
+            watch_files=watch_files,
+            watch_problems=watch_problems,
         )
 
     def require_data_dir(self) -> Path:

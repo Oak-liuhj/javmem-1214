@@ -268,3 +268,21 @@ def test_open_conflicts_keep_their_30_day_clock_through_a_merge(merged_world) ->
     clock = {json.loads(row["claims"])["new"]: row["created_at"] for row in rows}
     assert clock[facts["柏廷舟改成负责对账"]["fact_id"]] == "2026-10-01T09:00:00+08:00"  # 原来那条：30 天的钟不重新算
     assert clock[facts["柏庭舟以后负责报价"]["fact_id"]] != "2026-10-01T09:00:00+08:00"  # 合并以后才有的：新的
+
+
+# ---------- 重写的窗口切不出来时报什么（审阅减肥块 2 低 3、块 3 低 4、低 5） ----------
+
+
+def test_windows_of_an_unusable_packet_say_why_and_others_still_say_rebuild() -> None:
+    from javmem.merging import missing_windows_error
+
+    problems = [("2031-03-03_1800_mail-sales-a", "是邮件包，这台没装邮件那一半（额外那一份）")]
+    only_mail = missing_windows_error(["2031-03-03_1800_mail-sales-a#w1"], problems)
+    assert "取包时没用上的包：2031-03-03_1800_mail-sales-a：是邮件包，这台没装邮件那一半" in only_mail
+    assert "先整本重建" not in only_mail
+    # 同一批里碰巧有一个没用上的包，切不出来的窗口却是别的包的：照旧叫先整本重建，不把人引到那个包上
+    unrelated = missing_windows_error(["2031-03-02_2330_desk-bot#w1"], problems)
+    assert "先整本重建" in unrelated and "mail-sales-a" not in unrelated
+    both = missing_windows_error(["2031-03-02_2330_desk-bot#w1", "2031-03-03_1800_mail-sales-a#w2"], problems)
+    assert "先整本重建" in both and "是邮件包" in both
+    assert "先整本重建" in missing_windows_error(["2031-03-02_2330_desk-bot#w1"], [])

@@ -117,6 +117,28 @@ def test_client_errors_say_what_kind_without_leaking(reply: int | str, kind: str
     assert "秘密的原文" not in str(caught.value) and KEY not in str(caught.value)
 
 
+def test_a_local_http_service_gets_no_https_setup_and_https_keeps_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """本机 http 的向量服务不建 https 那一套（建它要载系统的证书，查询每问一句都要建一回，H3.23 第四段）；https 的照旧。
+    两种都不走代理、不跟重定向（跟着走会把钥匙带到别的地址：test_write_review 那条照样钉着）。"""
+    import urllib.request
+
+    from javmem.embedding import EmbeddingSettings, _NoRedirect
+
+    def kinds(client: OpenAIEmbeddings) -> set[type]:
+        return {type(handler) for handler in client._opener.handlers}
+
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):  # 环境里有代理也不走它
+        monkeypatch.setenv(name, "http://127.0.0.1:1")
+    plain = OpenAIEmbeddings(EmbeddingSettings(base_url="http://127.0.0.1:9/v1"))
+    secure = OpenAIEmbeddings(EmbeddingSettings(base_url="https://example.invalid/v1"))
+    upper = OpenAIEmbeddings(EmbeddingSettings(base_url="HTTPS://example.invalid/v1"))
+    assert urllib.request.HTTPSHandler not in kinds(plain)
+    assert urllib.request.HTTPSHandler in kinds(secure) and urllib.request.HTTPSHandler in kinds(upper)
+    for client in (plain, secure):
+        assert _NoRedirect in kinds(client) and urllib.request.HTTPRedirectHandler not in kinds(client)
+        assert not [handler for handler in client._opener.handlers if isinstance(handler, urllib.request.ProxyHandler)]
+
+
 def test_wrong_key_is_auth() -> None:
     with FakeEmbeddingServer(api_key="another-key") as server:
         with pytest.raises(EmbeddingError) as caught:

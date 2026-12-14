@@ -14,11 +14,17 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 from javmem.config import Settings
 from javmem.intake import IntakeReport, run_intake
 from javmem.ledger import open_ledger
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+# 正式库那一层的小程序（ops/prod-bin 的 ask.py、javmem-serve.py……）和它们的测试只在私有库；公开快照不带 ops/，要读它的测试跳过
+OPS = REPO_ROOT / "ops"
+NO_OPS = "公开快照不带 ops/（正式库那一层的小程序只在私有库）"
+needs_ops = pytest.mark.skipif(not OPS.is_dir(), reason=NO_OPS)
 PACKET_SPEC = (REPO_ROOT / "docs" / "packet-spec.md").read_text(encoding="utf-8")
 QUERY_API = (REPO_ROOT / "docs" / "query-api.md").read_text(encoding="utf-8")
 
@@ -170,6 +176,13 @@ class World:
     def at(self, moment: datetime) -> World:
         """让这个世界的时钟停在某一刻。"""
         return replace(self, settings=replace(self.settings, clock=lambda: moment))
+
+    def next_morning(self) -> World:
+        """时钟停在库里最后一句话的第二天早上九点：主人答待确认，是在下一封信来以前。照真的今天答（比例子里的日子都晚），后来的信全成了“答过以后的
+        旧话”，问没问重都看不出来（D322 的复核）。"""
+        (last,) = self.rows("SELECT max(said_at) AS said FROM raw_sentences")
+        day = datetime.fromisoformat(str(last["said"])).astimezone(SHANGHAI) + timedelta(days=1)
+        return self.at(day.replace(hour=9, minute=0, second=0))
 
     def as_caller(self, caller: str) -> World:
         return replace(self, settings=replace(self.settings, caller=caller))

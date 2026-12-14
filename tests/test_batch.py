@@ -9,11 +9,12 @@ from pathlib import Path
 
 import pytest
 from helpers import CHAT_ID, CHAT_PACKET, MAIL_ID, MAIL_PACKET, World, build_packet
+from test_write import day_packet, deliver
 
 from javmem.cli import main
 from javmem.config import Settings
 from javmem.ledger import transaction
-from javmem.pipeline.batch import load_queued
+from javmem.pipeline.batch import load_queued, queued_packets
 from javmem.pipeline.normalize import WITHDRAWN
 from javmem.pipeline.render import render_window
 from javmem.pipeline.window import build_windows
@@ -164,3 +165,13 @@ def test_previous_part_already_done_is_loaded_as_context(world: World, tmp_path:
     assert [packet.packet_id for packet in batch.packets] == ["2026-11-08_1200_desk-bot"]
     assert [packet.packet_id for packet in batch.context] == ["2026-11-08_1100_desk-bot"]
     assert _second_window_text(later) == together
+
+
+# ---------- 排着队的包照导出的先后（从 tests/test_prer.py 挪过来，D314 ③：queued_packets 在主包） ----------
+
+
+def test_queued_packets_come_in_export_order(world: World) -> None:
+    deliver(world, day_packet("2026-11-06", "我：6 张。"), day_packet("2026-11-05", "我：5 张。"))
+    assert [(packet_id, state) for packet_id, _, state in queued_packets(world.settings, "prod")] == [
+        ("2026-11-05_2330_desk-bot", "queued"), ("2026-11-06_2330_desk-bot", "queued")
+    ]

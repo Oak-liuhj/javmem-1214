@@ -14,7 +14,8 @@ J5.4 只换了一个函数：`open_searcher` 回 javmem.graph.search 的检索�
    最后的名次。没定怎么合之前的默认见 `merge_default`：图里的在前，账本视图里图没有的接在后面。
 4. 连不上、超时要快（J5.1 的 `JAVMEM_GRAPH_TIMEOUT_SECONDS`），抛 `GraphUnavailable`：服务当主图没接，退回账本视图，
    `degraded: ["graph"]`。检索器自己的连接可以缓存在进程里。
-5. 接上以后 `searched` 写 `["graph", "ledger"]`（再查了原文层加 `"raw"`），`degraded` 是 `[]`。
+5. 接上以后 `searched` 写 `["graph", "ledger"]`（再查了原文层加 `"raw"`），`degraded` 是 `[]`；检索器这一次少查了哪一路
+   （配了向量服务却没拿到问话的向量），写进 `GraphRequest.skipped`，`degraded` 照写（现在只有 `"vector"`，H3.23 第四段）。
 6. **信不过的字，不拿去比、去排**（J5.4 审阅第 1 条、复审第 1、2、5 条）：图里事实的文字是 L3 写的，可能写着这个身份
    看不到的标准名（只在别的范围有出处的、撤回以后改了名的旧名字）；图慢一拍时图里的字还是旧的。拿这样的名字、词去搜，全文、
    向量都会把看得到的事实带出来。服务给 `hidden_in`（必填）：交来几条（哪一样、编号、图里拿去比字、算向量的那段字），照账本
@@ -61,6 +62,12 @@ class GraphRequest:
     ledger_hits: tuple[Hit, ...]  # 账本视图自己找到的、排好的（里面有待确认的：图里没有待确认的）
     # 规矩第 6 条（必填）：交来 (哪一样, 编号, 那段字)，回信不过的 (哪一样, 编号)。只在服务这一次的读事务里能用
     hidden_in: Callable[[Sequence[tuple[str, str, str]]], set[tuple[str, str]]]
+    # 检索器这一次少查了哪几路（服务给一个空列表，检索器往里写 degraded 里的名字，现在只有 VECTOR）。图整个没用上的不写这里：
+    # 抛 GraphUnavailable，服务照旧写 "graph"
+    skipped: list[str] | None = None
+
+
+VECTOR = "vector"  # 向量那一路没走：配了向量服务，可这一次没拿到问话的向量（出错、超时、刚出过错还在歇着、模型对不上）
 
 
 class GraphUnavailable(Exception):
@@ -71,6 +78,11 @@ class GraphSearcher(Protocol):
     def search(self, request: GraphRequest) -> Sequence[Hit]:
         """最后的名次（已经把 ledger_hits 合进去了）。连不上抛 GraphUnavailable。"""
         ...
+
+
+# 检索器还可以有 prepare(request)（javmem.graph.search 的有，测试、回归换上的可以没有）：服务在问话一开头另起一个线程叫它，
+# 把慢的那几样（连图、算问话的向量）先做了，同时做账本那一路、载分词词典；检索以前等它做完。那时 request 里只有问话、范围、
+# 入参这几样，words、seeds、ledger_hits 还是空的。它不能改答的（H3.23 第四段）。
 
 
 def open_searcher(settings: Settings, library: str) -> GraphSearcher | None:

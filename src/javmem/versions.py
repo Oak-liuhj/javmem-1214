@@ -75,7 +75,8 @@ def code_info() -> dict[str, object]:
             head = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, encoding="utf-8",
                                   timeout=30, env=env)
             # --no-optional-locks（D245）：git status 不顺手改写那个仓库的 .git/index，几个会话同时用 git 时不撞索引的锁
-            dirty = subprocess.run(["git", "--no-optional-locks", "-C", str(root), "status", "--porcelain", "--", "src"],
+            dirty = subprocess.run(["git", "--no-optional-locks", "-C", str(root), "status", "--porcelain", "--", "src",
+                                    "extra/src"],  # 额外那一份（D314 ③）跟着这份代码走，改了没提交也算改过
                                    capture_output=True, encoding="utf-8", timeout=30, env=env)
         except (OSError, subprocess.SubprocessError):
             return out
@@ -90,11 +91,12 @@ def python_info() -> dict[str, object]:
 
 
 def packages() -> dict[str, str]:
-    """这个环境里装的每个包（名字小写、`_` 换成 `-`）和版本；javmem 自己不列（版本在“代码”里）。"""
+    """这个环境里装的每个包（名字小写、`_` 换成 `-`）和版本；javmem 自己不列（版本在“代码”里），额外那一份的标记
+    javmem-extra 也不列（D314 ③：开发机装、正式库不装，列了两边的基准就差一行，它的代码跟着“代码”那一节走）。"""
     found: dict[str, str] = {}
     for dist in metadata.distributions():
         name = (dist.metadata.get("Name") or "").strip().lower().replace("_", "-")
-        if name and name != "javmem":
+        if name and name not in ("javmem", "javmem-extra"):
             found[name] = dist.version
     return dict(sorted(found.items()))
 
@@ -136,6 +138,7 @@ def ledger_info(data_dir: Path | None) -> dict[str, object]:
 
 
 def rules() -> dict[str, str]:
+    import javmem
     from javmem.graph.dirty import TRIGGERS_VERSION
     from javmem.graph.project import PROJECTION_VERSION
     from javmem.graph.search import SEARCH_VERSION
@@ -146,7 +149,6 @@ def rules() -> dict[str, str]:
     from javmem.pipeline.prea import PRE_A_VERSION
     from javmem.pipeline.preb import PRE_B_VERSION
     from javmem.pipeline.precheck import GATE_VERSION
-    from javmem.pipeline.prer import PRE_R_VERSION
     from javmem.pipeline.render import RENDER_VERSION
     from javmem.pipeline.verify import L4_VERSION
     from javmem.pipeline.window import L2_VERSION
@@ -154,6 +156,12 @@ def rules() -> dict[str, str]:
     from javmem.soft.words import WORDS_VERSION as SOFT_WORDS_VERSION
     from javmem.zh.search import VERSION as SEARCH_NORM_VERSION
 
+    # 放进账本里的现有关系（l3-v22、v23 用的）在额外那一份里（D314 ③）：接上了才有 pre_r 这一行，正式库上少这一行
+    pre_r: dict[str, str] = {}
+    if javmem.EXTRA is not None:
+        from javmem.pipeline.prer import PRE_R_VERSION
+
+        pre_r["pre_r"] = PRE_R_VERSION
     return {
         "L1": L1_VERSION,
         "L2": L2_VERSION,
@@ -162,7 +170,7 @@ def rules() -> dict[str, str]:
         "L5": L5_VERSION,
         "pre_a": PRE_A_VERSION,
         "pre_b": PRE_B_VERSION,
-        "pre_r": PRE_R_VERSION,
+        **pre_r,
         "precheck": GATE_VERSION,
         "correct_words": CORRECT_WORDS_VERSION,
         "answers": ANSWERS_VERSION,
@@ -183,8 +191,8 @@ def prompts(env: Mapping[str, str] | None = None) -> dict[str, str]:
     from javmem.pipeline.extract import ENV_PROMPT_FILE, PROMPTS, prompt_fingerprint, read_prompt_file
     from javmem.samecheck import JUDGE_PROMPT_VERSION as MERGE_VERSION
     from javmem.samecheck import judge_fingerprint as merge_fingerprint
-    from javmem.soft.judge import PROMPT_VERSION as SOFT_VERSION
-    from javmem.soft.judge import prompt_fingerprint as soft_fingerprint
+    from javmem.soft.verdicts import PROMPT_VERSION as SOFT_VERSION
+    from javmem.soft.verdicts import prompt_fingerprint as soft_fingerprint
 
     out = {f"l3:{version}": prompt_fingerprint(version) for version in sorted(PROMPTS)}
     named = (os.environ if env is None else env).get(ENV_PROMPT_FILE, "").strip()
@@ -222,9 +230,9 @@ def models(env: Mapping[str, str]) -> dict[str, object]:
     """要的是哪个：照环境变量（和抽、写账时读的同一套），写错了的照实写“写错了”，不报配置错误。密钥只说设没设。"""
     from javmem import embedding, llm
     from javmem.config import ConfigError
-    from javmem.pipeline import preb, reljudge
+    from javmem.pipeline import answers, preb, reljudge
     from javmem.pipeline.extract import prompt_from_env
-    from javmem.soft import claude
+    from javmem.soft import settings as claude  # 设置在主包的 settings（claude 那一份在额外那一份里）
 
     out: dict[str, object] = {}
     try:
@@ -261,6 +269,7 @@ def models(env: Mapping[str, str]) -> dict[str, object]:
                     "model": env.get(reljudge.ENV_MODEL, "").strip() or reljudge.DEFAULT_MODEL,
                     "url_set": bool(env.get(reljudge.ENV_URL, "").strip())}
     out["precheck"] = env.get("JAVMEM_PRECHECK", "").strip() or "off"
+    out["chat_answers"] = env.get(answers.ENV_ANSWERS, "").strip() or "off"
     return out
 
 
@@ -379,7 +388,7 @@ def run_probes(env: Mapping[str, str], record: Callable[[object], None] | None,
     from javmem import probes
     from javmem.config import ConfigError
     from javmem.embedding import EmbeddingError, EmbeddingSettings, OpenAIEmbeddings
-    from javmem.pipeline import preb, reljudge
+    from javmem.pipeline import answers, preb, reljudge
 
     out: dict[str, object] = {}
     if embedder is None:
@@ -828,7 +837,7 @@ def _same_file(one: Path, two: Path) -> bool:
 
 def run(args: argparse.Namespace, out: Out = print) -> int:
     from javmem.config import ENV_DATA_DIR
-    from javmem.scoring.run import inside_repo
+    from javmem.config import inside_repo
 
     if args.save is not None and args.check is not None:
         out("--save 和 --check 一次只做一样")

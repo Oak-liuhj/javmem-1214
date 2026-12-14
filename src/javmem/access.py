@@ -68,6 +68,61 @@ def load_identity(settings: Settings) -> Identity:
     return Identity(caller, env, _scope(fields["partitions"]), _scope(fields["sensitive"]))
 
 
+# ---------- 看全部的身份：常驻查询程序、巡检、老路三处用这一个判断（H3.5；提速第二回专审第 7 条） ----------
+
+SEE_ALL_NAMES = frozenset({"cc", "supervisor"})  # 名字就是看全部的：身份配置里怎么写都算
+SEE_ALL_REFUSED = "看全部的身份这里不给用：只给以管理员身份运行的启动脚本。"  # 查询那一层拒的时候回的这一句
+SEE_ALL_ENV = "JAVMEM_SEE_ALL"  # never：Bot 那几条路（ask.py、javmem-serve.py、常驻程序），看全部的一律不给；admin：正式库的启动脚本，只给提了权的；写错的当 never
+
+
+def sees_all_fields(name: str, fields: object) -> bool:
+    """身份配置里的一个身份（名字、那几样）是不是看全部的：名字在 SEE_ALL_NAMES 里，或者 partitions、sensitive 有一样写 "*"。"""
+    if name.strip().lower() in SEE_ALL_NAMES:
+        return True
+    return isinstance(fields, Mapping) and (fields.get("partitions") == ALL or fields.get("sensitive") == ALL)
+
+
+def sees_everything(identity: Identity) -> bool:
+    """认出来的身份是不是看全部的（同 sees_all_fields）。"""
+    return identity.name.strip().lower() in SEE_ALL_NAMES or identity.partitions is None or identity.sensitive is None
+
+
+def see_all_names(settings: Settings) -> frozenset[str] | None:
+    """看全部的身份有哪几个：SEE_ALL_NAMES，加身份配置里 partitions 或 sensitive 写 "*" 的。没配身份配置的只有
+    SEE_ALL_NAMES；读不了、样子不对的回 None（调用的人当“不知道”）。"""
+    if settings.access_file is None:
+        return SEE_ALL_NAMES
+    try:
+        data = load_yaml(settings.access_file.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError, RecursionError):
+        return None
+    identities = data.get("identities") if isinstance(data, Mapping) else None
+    if not isinstance(identities, Mapping):
+        return None
+    return SEE_ALL_NAMES | frozenset(str(name) for name, fields in identities.items() if sees_all_fields(str(name), fields))
+
+
+def see_all_allowed(identity: Identity, env: Mapping[str, str] | None = None) -> bool:
+    """这个进程里能不能用这个身份：不是看全部的都能；看全部的照 JAVMEM_SEE_ALL：admin 只给提了权的（以管理员身份运行），设了的
+    别的值一律当 never（写错的也是，第三回专审第 8 条），没设的照旧（开发、测试，跟以前一样）。"""
+    import os
+
+    found = (os.environ if env is None else env).get(SEE_ALL_ENV)
+    if found is None or not sees_everything(identity):
+        return True
+    return found.strip().lower() == "admin" and _elevated()
+
+
+def _elevated() -> bool:
+    """这个进程是不是提了权的（以管理员身份运行）。不是 Windows、看不了的当没有。"""
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.shell32.IsUserAnAdmin())  # type: ignore[attr-defined]
+    except (AttributeError, OSError):
+        return False
+
+
 def _placeholders(values: Iterable[object]) -> str:
     return ", ".join("?" for _ in values)
 

@@ -35,7 +35,7 @@ from typing import Any, Protocol
 from javmem.embedding import EmbeddingError, Embedder, EmbedStats, RecordCall, embed_all
 from javmem.graph import dirty
 from javmem.graph.gate import AdmitAll, Gate, GateItem, GateStats, Verdict
-from javmem.graph.neo import ALIAS_OF, ENTITY, INVOLVES, MARKER, RELATION, SCOPE, ALIAS, FACT, vector_blob, vector_floats
+from javmem.graph.neo import ALIAS_OF, ENTITY, INVOLVES, MARKER, RELATION, SCOPE, ALIAS, FACT, WIPE_BATCH, vector_blob, vector_floats
 from javmem.graph.project import CHUNK, PROJECTION_VERSION, Item, Projector, chunks, scope_text, vector_sha
 from javmem.ledger import transaction
 from javmem.pipeline.vectors import VectorCache
@@ -72,12 +72,15 @@ class Graph(Protocol):
     def upsert_facts(self, rows: Sequence[Mapping[str, Any]]) -> None: ...
     def upsert_relations(self, rows: Sequence[Mapping[str, Any]]) -> None: ...
     def delete(self, kind: str, ids: Sequence[str]) -> None: ...
-    def wipe(self, batch: int = 10_000) -> None: ...
+    def wipe(self, batch: int = WIPE_BATCH) -> None: ...
     def labels_and_types(self) -> tuple[dict[str, int], dict[str, int]]: ...
     def iter_items(self, kind: str, *, vectors: bool = True, page: int = 1000) -> Iterator[dict[str, Any]]: ...
 
 
 # ---------- 账本这边的状态 ----------
+
+# graph_state.projection 里的记号：图里可能还有以前的东西，没清干净——清空到一半停了，或者换上来的新账本接着旧账本那张图。清完了换成图的样子
+UNCLEAN = "unclean"
 
 
 @dataclass(frozen=True)
@@ -91,6 +94,11 @@ class GraphState:
     synced_at: str | None
     rebuilt_at: str | None
 
+    @property
+    def used(self) -> bool:
+        """图里可能有东西：这本账同步过，或者没清干净（UNCLEAN）。"""
+        return self.synced_at is not None or self.projection == UNCLEAN
+
 
 def read_state(conn: sqlite3.Connection) -> GraphState:
     row = conn.execute(
@@ -101,18 +109,18 @@ def read_state(conn: sqlite3.Connection) -> GraphState:
     return GraphState(bool(row[0]), row[1], int(row[2]), row[3], row[4], row[5], row[6], row[7])
 
 
-def enable(conn: sqlite3.Connection, marker_id: str) -> None:
+def enable(conn: sqlite3.Connection, marker_id: str, *, used: bool = False) -> None:
     """接上一个新图（javmem graph init）：记下标记、装上记欠账的触发器，清掉以前那个图的指纹、数数、欠着的
-    （下一次同步是整张的）。一个事务：装了一半不算。"""
+    （下一次同步是整张的）。一个事务：装了一半不算。used：图里已经有别的账本的东西（javmem release swap 换上来的新账本接着旧账本那张图）。"""
     with transaction(conn):
         conn.execute("DELETE FROM graph_items")
         conn.execute("DELETE FROM graph_entity_scopes")
         conn.execute("DELETE FROM graph_scopes")
         conn.execute("DELETE FROM graph_dirty")
         conn.execute(
-            "UPDATE graph_state SET enabled = 1, marker_id = ?, projection = NULL, gate = NULL, synced_at = NULL,"
+            "UPDATE graph_state SET enabled = 1, marker_id = ?, projection = ?, gate = NULL, synced_at = NULL,"
             " rebuilt_at = NULL WHERE id = 1",
-            (marker_id,),
+            (marker_id, UNCLEAN if used else None),
         )
         dirty.install_triggers(conn)
 
@@ -703,12 +711,15 @@ def sync(
         moment = time.perf_counter()
         run.say("清空图……")
         # 先清账本这边记的，再清图：反过来的话断在中间，图空了、账本却记着“都在”，以后按指纹全当没变（审阅第 2 条）。
-        # 这样断在中间的，下一次同步看 graph_items 是空的，照样整张重建
+        # 这样断在中间的，下一次同步看 graph_items 是空的，照样整张重建；清完以前记着“没清干净”，别的命令不把它当空的
         with transaction(conn):
             conn.execute("DELETE FROM graph_items")
             conn.execute("DELETE FROM graph_entity_scopes")
             conn.execute("DELETE FROM graph_scopes")
+            conn.execute("UPDATE graph_state SET projection = ? WHERE id = 1", (UNCLEAN,))
         graph.wipe()
+        with transaction(conn):
+            conn.execute("UPDATE graph_state SET projection = ? WHERE id = 1", (key,))
         graph.drop_search_indexes()
         report.seconds["wipe"] = time.perf_counter() - moment
     if full:

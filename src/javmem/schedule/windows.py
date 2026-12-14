@@ -41,6 +41,10 @@ TASK_LOGON_INTERACTIVE_TOKEN = 3
 STATE_TEXT = {0: "unknown", 1: "disabled", 2: "queued", 3: "ready", 4: "running"}
 HAS_NOT_RUN = 0x41303  # 任务计划程序的“还没跑过”
 RUNNING = 0x41301  # “正在跑”
+# 任务的优先级：7 是任务计划程序的默认，后台（处理器低于正常、读写盘低、内存排在后面）；4 三样都和手动跑一样（5、6 的内存还是
+# 排在后面）。备份拿着锁从盘上读，7 会慢好几倍；一轮也要读写账本。这两条写 4，别的不急，照旧 7
+BACKGROUND = 7
+PRIORITY = {"backup": 4, "round": 4, "query-service": 4}  # 常驻查询程序要快：普通优先级（后台的会被挤在小核上，D321）
 
 
 class SchedulerError(Exception):
@@ -341,6 +345,10 @@ def _duration(minutes: float) -> str:
     return "PT" + (f"{hours}H" if hours else "") + (f"{rest}M" if rest else "")
 
 
+REPEAT_MINUTES = 15  # 一直开着的（常驻查询程序）：每隔这么久看一回；正在跑的不另起（IgnoreNew），没在跑的再起
+REPEAT_FROM = "2026-01-01T00:00:00"  # 那个按时间的触发从这一刻（早就过去了）起算：装上、关了再开，都马上照它算下一回
+
+
 def _trigger_xml(trigger: Trigger, user: str, now: datetime) -> str:
     if trigger.kind == LOGON:
         delay = f"\n      <Delay>{_duration(trigger.delay_minutes)}</Delay>" if trigger.delay_minutes else ""
@@ -357,12 +365,27 @@ def _trigger_xml(trigger: Trigger, user: str, now: datetime) -> str:
             f"{schedule}\n    </CalendarTrigger>")
 
 
+def _repeat_xml() -> str:
+    """一直开着的另加一个按时间的触发：起点早就过去了，每 REPEAT_MINUTES 分钟一回，不限期。挂在登录触发上的重复，要登录那一下
+    触发过才开始算：登录以后才装上的、release.py 关了再开的，多半要等下回登录（deploy2 12-14 第三回）；这个装上、开回来就算。
+    任务计划程序（只核不装，TASK_VALIDATE_ONLY）核过这个写法：它收，触发里几样的先后不论。"""
+    return (f"    <TimeTrigger>\n      <Repetition>\n        <Interval>{_duration(REPEAT_MINUTES)}</Interval>\n      </Repetition>\n"
+            f"      <StartBoundary>{REPEAT_FROM}</StartBoundary>\n      <Enabled>true</Enabled>\n    </TimeTrigger>")
+
+
 def task_xml(task: Task, *, user: str, execute: str, arguments: str, workdir: str, now: datetime,
              source: str = SOURCE) -> str:
     """一条任务的 XML（任务计划程序 1.2 的写法）。now 是本机现在的时间（算第一次什么时候跑）；source 是“来源”那一栏。"""
-    triggers = "\n".join(_trigger_xml(trigger, user, now) for trigger in task.triggers)
+    triggers = "\n".join([*(_trigger_xml(trigger, user, now) for trigger in task.triggers),
+                          *([_repeat_xml()] if not task.timeout_minutes else [])])
     description = f"javmem schedule：{task.describe}。javmem 装的：要改就改 schedule.yaml 再 javmem schedule install，别在这里手改"
-    limit = _duration(task.total_minutes + 30)  # 忙了再试的加最后一回的时限：schedule run 自己先到点先停，这里是最后一道
+    # 忙了再试的加最后一回的时限：schedule run 自己先到点先停，这里是最后一道。不限时的（常驻查询程序）这里也不限（PT0S）
+    limit = _duration(task.total_minutes + 30) if task.timeout_minutes else "PT0S"
+    # 一直开着的（常驻查询程序）：任务计划程序认作“失败”的，隔一分钟再起，最多三回（专审 12-14 第 10 条）。程序自己退出、退出码
+    # 不是 0 的，任务计划程序多半当成“跑完了”，不归这一条管：另加的那个按时间的触发每 REPEAT_MINUTES 分钟来一回，正在跑的不另起
+    # （IgnoreNew），自己退出了的、起的时候口被占着没起来的，这么久里再起（第二回专审；deploy2 第三回：不挂在登录触发上）
+    restart = ("\n    <RestartOnFailure>\n      <Interval>PT1M</Interval>\n      <Count>3</Count>\n    </RestartOnFailure>"
+               if not task.timeout_minutes else "")
     return f"""<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="{TASK_NS}">
   <RegistrationInfo>
@@ -396,8 +419,8 @@ def task_xml(task: Task, *, user: str, execute: str, arguments: str, workdir: st
     <Hidden>false</Hidden>
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <WakeToRun>false</WakeToRun>
-    <ExecutionTimeLimit>{limit}</ExecutionTimeLimit>
-    <Priority>7</Priority>
+    <ExecutionTimeLimit>{limit}</ExecutionTimeLimit>{restart}
+    <Priority>{PRIORITY.get(task.name, BACKGROUND)}</Priority>
   </Settings>
   <Actions Context="Author">
     <Exec>

@@ -41,7 +41,9 @@ Repository = "https://github.com/xuxiaoxiang0721-tech/javmem"
 Issues = "https://github.com/xuxiaoxiang0721-tech/javmem/issues"
 
 [project.optional-dependencies]
-dev = ["pytest>=9.2,<10"]
+# 只在开发机、CI 上装，正式库不装（D314）：hypothesis 随机造输入、找到反例自动缩小，MPL-2.0（只用、不改），带进来
+# sortedcontainers（Apache-2.0）；pytest-xdist 让测试分几份一起跑，MIT，带进来 execnet（MIT）
+dev = ["pytest>=9.2,<10", "hypothesis>=6.170,<7", "pytest-xdist>=3.8,<4"]
 # 软变化判定调 Claude（J4.5，D20）：Anthropic 官方的 SDK，2.x 起是 Apache-2.0。只有真调时才 import，测试和 CI 用不着。
 # 版本连同它带进来的都写死：anyio、h11、truststore、jiter、docstring_parser、pydantic、pydantic_core、annotated-types、
 # typing-inspection 是 MIT；sniffio 是 MIT 或 Apache-2.0；httpx2、httpcore2、idna 是 BSD-3-Clause；opentelemetry-api 是 Apache-2.0
@@ -114,7 +116,6 @@ where = ["src"]
 "javmem.ledger" = ["migrations/*.sql"]
 "javmem.pipeline" = ["prompts/*.md"]
 "javmem.graph" = ["triggers.sql"]
-"javmem.drill" = ["poisons/*.yaml", "poisons/config/*.yaml", "poisons/packets/*/*.md"]  # 投毒演练编的毒包和诱饵清单（U2 乙）
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

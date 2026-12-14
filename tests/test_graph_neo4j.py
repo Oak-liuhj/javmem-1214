@@ -58,8 +58,8 @@ def real(neo_ready: None) -> Iterator[neo.NeoGraph]:
     if (markers and not all(marker.get("pytest") for marker in markers)) or (not markers and graph.has_other_content()):
         graph.close()
         pytest.skip("这个图接着别的数据（标记不是测试放的）：不清")
-    graph._auto("MATCH ()-[r]->() CALL (r) { DELETE r } IN TRANSACTIONS OF 10000 ROWS")
-    graph._auto("MATCH (n) CALL (n) { DETACH DELETE n } IN TRANSACTIONS OF 10000 ROWS")
+    graph.wipe()
+    graph.query(f"MATCH (m:{neo.MARKER}) DELETE m")
     graph.ensure_schema()
     try:
         yield graph
@@ -271,13 +271,31 @@ def test_a_new_graph_after_purge_comes_back_the_same(world: World, real: neo.Neo
     out = capsys.readouterr().out
     assert "磁盘上可能还留着" in out and "javmem graph init --reset --library prod" in out
     first = digest(graph)
-    real._auto("MATCH (n) CALL (n) { DETACH DELETE n } IN TRANSACTIONS OF 10000 ROWS")
+    real.wipe()
+    real.query(f"MATCH (m:{neo.MARKER}) DELETE m")
     assert real.markers() == []
     assert main(["graph", "init", "--library", "prod", "--reset"]) == 0
     assert main(["graph", "sync", "--library", "prod", "--fake-embeddings"]) == 0
     assert "主图：整张重建" in capsys.readouterr().out
     assert digest(real) == first
     assert_matches_ledger(world, real)
+
+
+def test_a_graph_full_of_real_vectors_can_be_cleared(real: neo.NeoGraph) -> None:
+    """事、关系都带着 2560 维的向量，各一万条：一批删太多，过了 Neo4j 的事务内存（主图、测试图都是 256 MB），一条也删不掉，整张重建、同步都停在
+    清空那一步（12-12 演练换账本时撞上，以前的测试都是小图）。向量由图那边算，检索的索引先删掉：放得快，占的内存一样。"""
+    real.create_marker("prod", PROJECTION_VERSION)
+    real.drop_search_indexes()
+    vector = f"[d IN range(1, {neo.EMBEDDING_DIM}) | toFloat((i * d) % 997) / 997]"
+    real.query(f"UNWIND ['E1', 'E2'] AS id CREATE (:{neo.ENTITY} {{id: id}})")
+    real._auto(f"UNWIND range(1, 10000) AS i CALL (i) {{ CREATE (n:{neo.FACT} {{id: 'F' + toString(i)}}) WITH n, i "
+               f"CALL db.create.setNodeVectorProperty(n, 'vector', {vector}) }} IN TRANSACTIONS OF 200 ROWS")
+    real._auto(f"UNWIND range(1, 10000) AS i CALL (i) {{ MATCH (a:{neo.ENTITY} {{id: 'E1'}}), (b:{neo.ENTITY} {{id: 'E2'}}) "
+               f"CREATE (a)-[r:{neo.RELATION} {{id: 'R' + toString(i)}}]->(b) WITH r, i "
+               f"CALL db.create.setRelationshipVectorProperty(r, 'vector', {vector}) }} IN TRANSACTIONS OF 200 ROWS")
+    assert real.labels_and_types() == ({neo.MARKER: 1, neo.ENTITY: 2, neo.FACT: 10_000}, {neo.RELATION: 10_000})
+    real.wipe()
+    assert real.labels_and_types() == ({neo.MARKER: 1}, {})
 
 
 def test_wipe_keeps_the_marker_and_the_side_group_is_never_ours(world: World, real: neo.NeoGraph) -> None:

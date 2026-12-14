@@ -1,7 +1,7 @@
 """L4 核对：L3 抽出来的每条事实，按 G1 到 G7 对着原文核一遍。这里全用规则，不调模型，不碰账本。
 
 规则过了的事实还可以让模型再看一遍原文支不支持（D63，javmem.pipeline.recheck）：模型在 `javmem extract --recheck`
-时调，判定存在结果库里；`javmem write --recheck`、`javmem verify --recheck` 按键取出来用（recheck.apply_rechecks），
+时调，判定存在结果库里；`javmem write --recheck`、`javmem verify --recheck` 按键取出来用（recheck_run.apply_rechecks，额外那一份），
 判部分支持、不支持的也算 G7 没过。不加 `--recheck` 的只用规则。
 
 比对用模型看到的那句（RenderedWindow.shown，就是窗口清单里的 shown：打过码、〔〕换成了［］），
@@ -216,7 +216,7 @@ class FactCheck:
     time_precision: str = "unknown"
     status: str = VERIFIED
     recheck: Mapping[str, str] | None = None  # 模型复核的判定 {verdict, problem}；没发去复核的是 None
-    judge: Mapping[str, object] | None = None  # 进图前检查判的经过（javmem.pipeline.precheck.apply 填，J5.3）；没判的是 None
+    judge: Mapping[str, object] | None = None  # 进图前检查判的经过（javmem.pipeline.precheck_run.apply 填，J5.3）；没判的是 None
 
     @property
     def passed(self) -> bool:
@@ -2219,7 +2219,7 @@ def summarize_checks(checks: Sequence[WindowCheck]) -> dict[str, object]:
 NO_RESULT = "no_result"  # 结果库里没有这个窗口现在的键：还没抽、抽失败了，或者窗口变了
 NOT_SENT = "not_sent"  # private 的、打码没打干净的，L3 没发
 ERROR = "error"  # 核这个窗口时出了想不到的错（代码的毛病），别的窗口照常；修好以后重跑
-NO_RECHECK = "no_recheck"  # 加了 --recheck，过了规则的事实还没有模型复核的判定（recheck.apply_rechecks 标的）
+NO_RECHECK = "no_recheck"  # 加了 --recheck，过了规则的事实还没有模型复核的判定（recheck_run.apply_rechecks 标的）
 
 
 @dataclass(frozen=True)

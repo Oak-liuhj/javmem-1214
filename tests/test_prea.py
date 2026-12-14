@@ -16,6 +16,7 @@ import pytest
 from helpers import World, build_packet, file_name
 from test_preb import LEXICON_YAML, FakeLocal, learn_entry, lexicon_from, save_notes
 
+import javmem
 from javmem.cli import main
 from javmem.llm import FakeModel
 from javmem.packet import parse_packet
@@ -330,7 +331,8 @@ def test_quotes_lose_stacked_labels() -> None:
 def test_only_the_a_prompts_do_a() -> None:
     """l3-v20、v21 加了 A；l3-v22、v23 是它们再加放进现有关系的那一句（J4.2 后一半），l3-v24、v25 是它们加隶属于（D210），
     照旧带 A。"""
-    assert PRE_A_PROMPTS == frozenset({SOL, LUNA, "l3-v22", "l3-v23", "l3-v24", "l3-v25"})
+    relations = {"l3-v22", "l3-v23"} if javmem.EXTRA is not None else set()  # 那两版在额外那一份里，接上了才登记（D314 ③）
+    assert PRE_A_PROMPTS == frozenset({SOL, LUNA, "l3-v24", "l3-v25"} | relations)
 
 
 def test_prepare_replays_saved_notes(store: ResultStore) -> None:

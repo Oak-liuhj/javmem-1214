@@ -22,6 +22,8 @@
 - 放进账本里的现有关系（J4.2 后一半，javmem.pipeline.prer）：提示词选了带这一句的（PRE_R_PROMPTS）才放，也不另加开关。
   抽之前照账本挑出两头都在这个窗口里的现行关系，写成开头说明下面的一段，存进结果库；写窗口时照存下的放（在 A、B 之后）。
   要一个包一个包抽、抽一个写一个（命令行的 extract 一次只抽导出最早的那个包），后面的包才看得到前面的包写的关系。
+  这两版（l3-v22、l3-v23）连同 prer、它们的提示词文件在额外那一份里（D314 ③，正式库没用过）：接上了那一半才登记进
+  PROMPTS、PRE_A_PROMPTS、PRE_R_PROMPTS；没接上 PRE_R_PROMPTS 是空的，JAVMEM_L3_PROMPT 写了它们报“这台没装”。
 - 包外面的提示词（D243 ②，loop 要的：试一版候选的提示词不用改代码）：JAVMEM_L3_PROMPT_FILE 指一个文件，开头几行声明
   带不带预处理 A、关系六种还是七种（read_prompt_file），名字照文件连同输出结构的指纹取（l3-file- 加指纹前 12 位）：改一个字
   就是另一版，结果库的键、账本的 extracted_by、javmem versions 都照这个名字记。登记过的那几版（PROMPTS）照旧，一个字不变。
@@ -44,20 +46,26 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from importlib import resources
+from importlib.resources.abc import Traversable
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
+import javmem
 from javmem.config import PROD, ConfigError
 from javmem.ledger import connect_readonly
 from javmem.llm import RATE_LIMIT, SERVER, TRANSPORT, UNAVAILABLE, ModelError, ModelReply, Usage
-from javmem.pipeline import prea, prer
+from javmem.pipeline import prea
 from javmem.pipeline.preb import PRE_B_VERSION, PreB, apply_notes, window_context
 from javmem.pipeline.render import RenderedWindow, render_window
-from javmem.pipeline.store import ResultStore
+from javmem.pipeline.store import FORMAT_ATTEMPTS, ResultStore
 from javmem.pipeline.window import Window, WindowLine
+from javmem.query.relation_types import D13_RELATION_TYPES, RELATION_TYPES  # 挪到那里了，一个字没改（H3.23 第四段）
 from javmem.redaction import RedactionPattern
 from javmem.timeutil import iso
 from javmem.usage import TokenLedger
+
+if TYPE_CHECKING:
+    from javmem.pipeline.prer import PreR
 
 # 能选的 L3 提示词：版本 → 提示词连同输出结构的指纹（prompt_fingerprint）
 PROMPTS = {
@@ -66,15 +74,21 @@ PROMPTS = {
     "l3-v17": "73a808e03ca6c68f54e07074384d7bd5d976d41d289aeac34d8e986a4e64b3dd",  # luna 线：l3-v9（放宽门槛、开始日子）+〔指〕
     "l3-v20": "c0703e37516d608827a4c0ce81bbe290ec8e765e6c4889ca0ca707a1da5e9764",  # sol 线：l3-v16 +〔日子〕（预处理 A）
     "l3-v21": "541f27d959bb16e370881d691b6283f8aabbdac33a0c3e42f63e6436c96ee811",  # luna 线：l3-v17 +〔日子〕（预处理 A）
-    "l3-v22": "a53b3d6ab0af7846403f5fbc49690aabc1d88886678764bc906caa250e187e75",  # sol 线：l3-v20 + 现有关系（J4.2 后一半）
-    "l3-v23": "51c6608323a954ee2561bd3de80e420ccc0e557989ded9711478ea1e09c948c6",  # luna 线：l3-v21 + 现有关系（J4.2 后一半）
     "l3-v24": "9694cb4cf2d80e3107064294c50b9aaa63002623810687ef1898157b889c1a83",  # sol 线：l3-v20 + 隶属于（D210、D213）
     "l3-v25": "709faeff59047c76e306be33551a726c9b6bb397c8184e3f2898ee45fa74f486",  # luna 线：l3-v21 + 隶属于（D210、D213）
 }
 # 带预处理 A 那一句的提示词：选了它们就做 A、写窗口时加 A（D150）；选别的不做，库里存着的 A 标注也不加
-PRE_A_PROMPTS = frozenset({"l3-v20", "l3-v21", "l3-v22", "l3-v23", "l3-v24", "l3-v25"})
+PRE_A_PROMPTS = frozenset({"l3-v20", "l3-v21", "l3-v24", "l3-v25"})
 # 带“放进账本里的现有关系”那一句的提示词：选了它们才放、写窗口时照存下的放（D154 第 4 条）；一次抽一个包
-PRE_R_PROMPTS = frozenset({"l3-v22", "l3-v23"})
+PRE_R_PROMPTS: frozenset[str] = frozenset()
+# 那两版（l3-v22、l3-v23）在额外那一份里（javmem.pipeline.prer，D314 ③）：接上了才登记进上面三张表（都带 A），先后照版本号
+RELATION_PROMPTS = ("l3-v22", "l3-v23")
+if javmem.EXTRA is not None:
+    from javmem.pipeline.prer import PROMPTS as _WITH_RELATIONS
+
+    PROMPTS = dict(sorted({**PROMPTS, **_WITH_RELATIONS}.items(), key=lambda item: int(item[0].rsplit("v", 1)[1])))
+    PRE_A_PROMPTS = PRE_A_PROMPTS | frozenset(_WITH_RELATIONS)
+    PRE_R_PROMPTS = frozenset(_WITH_RELATIONS)
 # 讲了第七种关系隶属于的提示词（D210、D213）：用七种的输出格式（SCHEMA_V5）。别的照旧用六种的 SCHEMA：老提示词的指纹不变、
 # 存下的结果照用，模型也填不了提示词没讲过的隶属于
 PART_OF_PROMPTS: frozenset[str] = frozenset({"l3-v24", "l3-v25"})
@@ -92,9 +106,6 @@ ENTITY_TYPES = ("人", "公司或机构", "项目", "订单或合同", "地点",
 PRECISIONS = ("minute", "day", "month", "quarter", "year", "unknown")
 CERTAINTIES = ("stated", "inferred", "vague")
 ROLES = ("subject", "object", "mention")
-D13_RELATION_TYPES = ("持有", "托管于", "负责", "任职于", "客户是", "亲属")  # 定义卡的六种（D13）：老提示词的输出格式
-# 关系清单（D210 加了隶属于：部门、分公司、子公司 → 它所属的那家）。账本里、查询接口、打分都照它：七种都可能有
-RELATION_TYPES = (*D13_RELATION_TYPES, "隶属于")
 RELATION_STATES = ("生效", "已结束", "暂停")  # 暂停：D101，“先不管”不算结束
 RELATION_CERTAINTIES = ("stated", "inferred")  # 含糊的、没定下来的不抽成关系（04 p3：含糊的不进图）
 
@@ -283,7 +294,8 @@ def prompt_from_env(env: Mapping[str, str] | None = None) -> str:
         return found.name
     value = env.get(ENV_PROMPT, "").strip() or DEFAULT_PROMPT
     if value not in PROMPTS:
-        raise ConfigError(f"{ENV_PROMPT} 只能写这几个：{'、'.join(PROMPTS)}")
+        missing = f"；{value} 在额外那一份里（放进账本里的现有关系那两版），这台没装" if value in RELATION_PROMPTS else ""
+        raise ConfigError(f"{ENV_PROMPT} 只能写这几个：{'、'.join(PROMPTS)}{missing}")
     return value
 
 
@@ -298,11 +310,22 @@ def prompt_for(library: str, env: Mapping[str, str] | None = None) -> str:
     return prompt_from_env(env)
 
 
+def _prompt_file(version: str) -> Traversable:
+    """登记过的那一版的文件：在主包 `prompts/` 下；放进账本里的现有关系那两版在额外那一半 `javmem/pipeline/prompts/` 下
+    （接上了才找得到）。"""
+    found = resources.files("javmem.pipeline") / "prompts" / f"{version}.md"
+    if not found.is_file() and javmem.EXTRA is not None:
+        extra = Path(javmem.EXTRA, "javmem", "pipeline", "prompts", f"{version}.md")
+        if extra.is_file():
+            return extra
+    return found
+
+
 def load_prompt(version: str = PROMPT_VERSION) -> str:
     found = _FILE_PROMPTS.get(version)
     if found is not None:
         return found.text
-    text = (resources.files("javmem.pipeline") / "prompts" / f"{version}.md").read_text(encoding="utf-8")
+    text = _prompt_file(version).read_text(encoding="utf-8")
     return text.replace("\r\n", "\n")
 
 
@@ -543,7 +566,7 @@ class ExtractOptions:
     concurrency: int = 2
     rate_limit_retries: int = 6
     transport_retries: int = 5  # 网络出错（连不上、服务器出错、发出去没回音，几种一起数）以后最多再试几次（D284）
-    format_retries: int = 1
+    format_retries: int = FORMAT_ATTEMPTS - 1  # 格式错重试几次；重试过还是错才算重调也没用（store.final_failure）
     backoff_base: float = 2.0  # 限流时自己往上翻的等法
     backoff_cap: float = 60.0
     stop_after_transport_failures: int = 3  # 连着几个窗口都网络出错，就停下
@@ -752,7 +775,7 @@ def window_row(window: Window, rendered: RenderedWindow, key: str, model: str, p
 
 
 class _Request(Protocol):
-    """一次要发的：给模型的文字。L3 是 RenderedWindow，L4 的模型复核是 recheck.RecheckRequest。"""
+    """一次要发的：给模型的文字。L3 是 RenderedWindow，L4 的模型复核是 recheck_run.RecheckRequest。"""
 
     @property
     def text(self) -> str: ...
@@ -1118,7 +1141,7 @@ def prepare(
     store: ResultStore | None = None,
     prompt: str = PROMPT_VERSION,
     fresh_a: bool = False,
-    fresh_r: prer.PreR | None = None,
+    fresh_r: PreR | None = None,
 ) -> list[tuple[Window, RenderedWindow, str]]:
     """每个窗口写成文字、打码、算出键。给了结果库的：库里存着这个窗口的标注就照原样加上，和抽的时候一字不差，
     键也一样（核对、写账、合并工具、接着跑都靠这个）。没标过的照原样。
@@ -1129,6 +1152,8 @@ def prepare(
     fresh_a、fresh_r（空跑用）：A、现有关系没存过的窗口当场算，不存，算出来的文字、键和真跑一样。"""
     with_a = uses_pre_a(prompt)
     with_r = prompt in PRE_R_PROMPTS
+    if with_r:  # 放现有关系的那一半在额外那一份里：PRE_R_PROMPTS 只有接上了才不空
+        from javmem.pipeline import prer
     prepared = []
     for window in windows:
         rendered = render_window(window, patterns)
@@ -1166,7 +1191,7 @@ def run_extraction(
     log: Callable[[str], None] | None = None,
     prompt: str = PROMPT_VERSION,
     pre_b: PreB | None = None,
-    pre_r: prer.PreR | None = None,
+    pre_r: PreR | None = None,
 ) -> RunResult:
     """L3。存过的直接用，private 的不发，打码没打干净的不发，其余的调模型。断了重跑接着来。
 
@@ -1198,7 +1223,9 @@ def run_extraction(
     if uses_pre_a(prompt):
         described["pre_a"] = prea.PRE_A_VERSION
     if pre_r is not None:
-        described["pre_r"] = prer.PRE_R_VERSION
+        from javmem.pipeline.prer import PRE_R_VERSION
+
+        described["pre_r"] = PRE_R_VERSION
     if pre_b is not None:
         described["pre_b"] = PRE_B_VERSION
         pre_b.deadline = options.deadline  # 过了时间本机模型也不再问（一个包当中也停）

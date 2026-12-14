@@ -232,8 +232,8 @@ def run_task(args: argparse.Namespace, settings: Settings, *, out: Out = print, 
         raise ConfigError("-- 后面要写 javmem 的参数（跑哪一条命令）")
     if args.keep_days < 1:
         raise ConfigError("--keep-days 要大于 0")
-    if not args.timeout_minutes > 0:
-        raise ConfigError("--timeout-minutes 要大于 0")
+    if not 0 <= args.timeout_minutes < float("inf"):
+        raise ConfigError("--timeout-minutes 要写成 0（不限时，常驻查询程序）或更大的分钟数")
     if not 0 <= busy_retry_seconds(args) < float("inf"):
         raise ConfigError("--busy-retry-minutes 要写成 0 或更大的分钟数")
     log_dir = Path(args.log_dir) if args.log_dir else default_log_dir(settings)
@@ -265,7 +265,7 @@ def child_env(tries: int) -> dict[str, str] | None:
 def _attempt(child: Child, argv: list[str], args: argparse.Namespace, task_dir: Path, log: object,
              json_path: Path | None, env: Mapping[str, str] | None) -> tuple[int, bool]:
     """跑一回那条命令：返回（退出码，是不是到了时限）。到点、起不来、被信号停掉的记成 5。env 给了就照它，不给照这个进程的环境。"""
-    timeout = float(args.timeout_minutes) * 60
+    timeout = float(args.timeout_minutes) * 60 or None  # 0 是不限时（常驻查询程序）
     if json_path is not None:
         with open(json_path, "wb") as stdout:
             code = child(argv, env=env, cwd=task_dir, timeout=timeout, stdout=stdout, stderr=log)

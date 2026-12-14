@@ -114,6 +114,10 @@ def stale_search_indexes(report: Mapping[str, Mapping[str, Any]]) -> list[str]:
 
 _LABEL_OF = {"entity": ENTITY, "alias": ALIAS, "fact": FACT, "scope": SCOPE}
 
+# 清空时一批删几个。每条事、每条关系都带着 2560 维的向量，一批占的事务内存照个数涨，主图、测试图一共只给 256 MB，过了就一个也删不掉：
+# 2 万条事实的图上，一批 5,000 个过得去、7,500 个过不去（12-12 演练换账本时量的；以前一批 10,000 个，正好清不掉）
+WIPE_BATCH = 1_000
+
 
 class GraphRefused(Exception):
     """防串库：这个图不是这本账本的（不空又没有标记、标记对不上、库对不上……），一个字不写。消息里没有内容。"""
@@ -424,8 +428,9 @@ class NeoGraph:
         label = _LABEL_OF[kind]
         self._write(lambda tx: tx.run(f"UNWIND $ids AS id MATCH (n:{label} {{id: id}}) DETACH DELETE n", ids=ids).consume())
 
-    def wipe(self, batch: int = 10_000) -> None:
-        """除了标记全删：先一批批删边（一个实体可能连着几十万条），再一批批删节点，每一批一个事务，不超过事务内存的上限。"""
+    def wipe(self, batch: int = WIPE_BATCH) -> None:
+        """除了标记全删：先一批批删边（一个实体可能连着几十万条），再一批批删节点，每一批一个事务，不超过事务内存的上限。断在半路的，删掉的
+        就是没了，再清一次接着删。"""
         self._auto(f"MATCH ()-[r]->() CALL (r) {{ DELETE r }} IN TRANSACTIONS OF {int(batch)} ROWS")
         self._auto(f"MATCH (n) WHERE NOT n:{MARKER} CALL (n) {{ DETACH DELETE n }} IN TRANSACTIONS OF {int(batch)} ROWS")
 

@@ -54,6 +54,11 @@ QUOTE_MISMATCH = "quote_mismatch"
 INCONSISTENT = "inconsistent"  # 说没说到它，却判了改它
 DATE_UNREADABLE = "date_unreadable"  # 要改旧的，写的哪天认不出
 NOT_JUDGED = "not_judged"  # 还没有结论
+OWNER_WORDS = "owner_words"  # 要改的那条是主人说过、点过的，这一句是外部内容：模型判了也不改，问主人（D322）
+REASON_TEXT = {
+    UNCLEAR: "判断不了", NOT_SURE: "没把握", QUOTE_MISMATCH: "引的原话对不上", INCONSISTENT: "前后说不通",
+    DATE_UNREADABLE: "写的哪天认不出", NOT_JUDGED: "还没判", OWNER_WORDS: "要改的那条是你说过的，这一句是外部内容",
+}
 
 
 @dataclass(frozen=True)

@@ -100,6 +100,24 @@ def connect_graph(world: World, graph: MemoryGraph | None = None) -> MemoryGraph
     return graph
 
 
+class StopsHalfWay(MemoryGraph):
+    """stop 以后头一次清空，清到一半停了：边都删了，点还剩一半。"""
+
+    stop = False
+
+    def wipe(self, *batch: int) -> None:
+        if not self.stop:
+            return super().wipe(*batch)
+        self.stop = False
+        self.relations.clear()
+        self.involves.clear()
+        self.alias_of.clear()
+        for rows in self.nodes.values():
+            for one in sorted(rows)[::2]:
+                del rows[one]
+        raise neo.GraphUnavailable("ServiceUnavailable")
+
+
 def run_sync(world: World, graph: MemoryGraph, *, mode: str = "incremental", gate=None, embedder=None, chunk: int = 500):
     conn = ledger(world)
     try:

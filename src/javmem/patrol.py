@@ -62,6 +62,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from javmem import repeats
 from javmem.config import ConfigError, Library, PatrolLimits, Settings
 from javmem.embedding import Embedder, EmbeddingReply
 from javmem.graph.dirty import WITHDRAWN_CONDITION
@@ -78,6 +79,7 @@ from javmem.newbot import PENDING_FILE, PendingUnreadable, pending_message, pend
 from javmem.pipeline.write import LEXICON_RULE, WriteRun, ledger_lexicon
 from javmem.query.common import DENIED_LOG
 from javmem.query.qalog import found_in_logs
+from javmem.review import lapsed_line
 from javmem.sources import Registry, load_registry
 from javmem.versions import (
     BASELINE_FILE,
@@ -107,6 +109,8 @@ _WARNING_TEXT = {
     "redaction_hit": "打码模式表命中",
     "same_revision_different": "revision 相同、内容却不一样",
     "withdrawn_resent": "撤回过的包号又来了",
+    "withdrawn_repeat": "Bot 又原样说了点名撤回过的话，挡住了，没进记忆",
+    "withdrawn_fact": "Bot 换个说法又说了点名撤回过的事实，挡住了，没进记忆；你自己、同事再说一遍才重新算数",
     "registration_lost": "登记了但文件不见了，这次没收下",
     "archive_conflict": "归档里有包登记不认识的同名文件，已挪开",
     "index_failed": "这个包收到一半出错了，还没收完",
@@ -150,10 +154,12 @@ def _skipped(reason: str, kinds: Sequence[str], why: str) -> PatrolItem:
 
 @dataclass(frozen=True)
 class PatrolReport:
-    """一回巡检：要看的（items），和这一回没看的那几种（skipped，每个原因一条 checks_skipped）。"""
+    """一回巡检：要看的（items），和这一回没看的那几种（skipped，每个原因一条 checks_skipped）。notes 是说一声的话：不用管，
+    不算要看的，也不在 --json 里。"""
 
     items: list[PatrolItem]
     skipped: list[PatrolItem]
+    notes: list[str] = field(default_factory=list)
 
     def everything(self) -> list[PatrolItem]:
         """--json 打的：要看的在前，没看的跟在后面。"""
@@ -308,7 +314,6 @@ _FAILURE_TEXT = {  # 写账记在 extraction_note 里的种类（pipeline.write.
     "private": "按规矩不发（private）",
     "write_error": "写账出错",
 }
-_RETRYABLE = {"length", "refusal", "too_long", "content_rejected", "format_error"}  # --retry-failed 才重调的那几种
 _REDONE = {"unredacted", "too_big"}  # 每次都重看的：改好了照常抽就发，--retry-failed 管不着
 _WRITE_ERROR = "write_error"  # 抽出来了、写账的时候出错（H3.23 A6）：重调模型没用，每次写账都再试
 _RETRY = (
@@ -577,6 +582,20 @@ def _warning_items(library: Library, conn: sqlite3.Connection) -> list[PatrolIte
             )
         )
     return items
+
+
+def _repeat_notes(settings: Settings, library: Library, conn: sqlite3.Connection) -> list[str]:
+    """最近 stale_hours 收件时挡下的：撤回过的话，Bot 又原样说了一遍（D343）。只说一声；主人点名撤回过的另有一条要看的
+    （withdrawn_repeat，_WARNING_TEXT）。"""
+    start, end = _window(settings)
+    blocked = [row[1] for row in conn.execute(
+        "SELECT a.created_at, a.packet_id FROM audit_log AS a JOIN withdrawn_packets AS w ON w.packet_id = json_extract(a.basis, '$[0]')"
+        " WHERE a.check_kind = ? AND a.trusted = ? AND a.item_kind = 'sentence'", (repeats.REPEATED, repeats.BLOCKED))
+        if (moment := parse_aware(row[0])) is not None and start <= moment <= end]
+    if not blocked:
+        return []
+    return [f"[{library.name}] 最近 {settings.stale_hours:g} 小时挡住了 Bot 又原样说的撤回过的话 {len(blocked)} 句（{len(set(blocked))} 个包），"
+            "没进记忆，不用管；是哪几句看 javmem audit --packet 包号"]
 
 
 def _archive_items(settings: Settings, library: Library, conn: sqlite3.Connection) -> list[PatrolItem]:
@@ -1715,6 +1734,7 @@ def patrol_report(settings: Settings, env: Mapping[str, str] | None = None) -> P
     version_items, version_skipped = _versions_items(settings, os.environ if env is None else env)
     items.extend(version_items)
     skipped: list[PatrolItem] = [*query_service_skipped, *see_all_skipped, *release_skipped]  # type: ignore[list-item]
+    notes: list[str] = []
     try:
         registry: Registry | None = load_registry(settings.sources_file)
     except ConfigError as error:
@@ -1746,6 +1766,8 @@ def patrol_report(settings: Settings, env: Mapping[str, str] | None = None) -> P
             items.extend(_extraction_items(library, conn))
             items.extend(_gap_items(library, conn))
             items.extend(_warning_items(library, conn))
+            notes.extend(_repeat_notes(settings, library, conn))
+            notes.extend(f"[{library.name}] {line}" for line in (lapsed_line(conn),) if line)
             items.extend(_lexicon_items(library, conn, fingerprint))
             items.extend(_rules_mixed_items(library, conn))
             items.extend(_graph_items(settings, library, conn))
@@ -1761,4 +1783,4 @@ def patrol_report(settings: Settings, env: Mapping[str, str] | None = None) -> P
             # 撤回、合并、处理待确认这类也拿收件锁，不光是收件
             skipped.append(_skipped("intake_busy", SETTLED_KINDS, "收件锁被占着（收件、撤回、合并这类正在跑），这几样这回没看，下次再看"))
     skipped.extend(version_skipped)  # 模型、版本那几样没看的跟在最后
-    return PatrolReport(items, skipped)
+    return PatrolReport(items, skipped, notes)

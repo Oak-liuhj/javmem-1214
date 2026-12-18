@@ -10,12 +10,14 @@ import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Iterator
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
 from helpers import SHANGHAI, World
 
+from javmem import cli
 from javmem.config import ConfigError, Settings
 from javmem.schedule import cli as schedule_cli
 from javmem.schedule import quiet, runlog
@@ -727,3 +729,52 @@ def test_only_the_always_on_task_gets_the_every_15_minutes_trigger(files: dict[s
     for task in plan.tasks:
         xml = task_xml(task, user=USER, execute="x.exe", arguments="", workdir="Q:\\", now=datetime(2031, 3, 7, tzinfo=SHANGHAI))
         assert ("TimeTrigger" in xml) is (task.name == "query-service"), task.name
+
+
+# ---------- 真从命令行走（v0.11.1） ----------
+# v0.11.0 换上正式库以后，计划任务一跑就 TypeError：外层照 args.command 认是哪条命令，schedule run 自己的参数里也有一个 command（-- 后面那条），
+# 把外层的盖掉了。上面那些测试都直接叫 run_task，没有一条从 main() 走。
+
+
+def every_parser(parser: argparse.ArgumentParser) -> Iterator[argparse.ArgumentParser]:
+    yield parser
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for child in action.choices.values():
+                yield from every_parser(child)
+
+
+@pytest.mark.parametrize("tasks", [None, SERVICE_TASK], ids=["round、remind、patrol、backup、versions、graph-up", "query-service"])
+def test_every_task_s_own_line_gets_through_the_command_line(files: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                             tasks: str | None) -> None:
+    """单子上每一条，照装进计划任务的那一行（run_args）从 main() 走：都到得了 run_task，-- 后面那条一字不差。"""
+    plan = parse_plan(plan_text(files) if tasks is None else plan_text(files, tasks=tasks))
+    seen: list[tuple[str, list[str]]] = []
+
+    def run_task(args: argparse.Namespace, settings: Settings, **rest: object) -> int:
+        seen.append((args.name, [part for part in args.command if part != "--"]))
+        return 0
+
+    monkeypatch.setattr(runlog, "run_task", run_task)
+    for task in plan.tasks:
+        assert cli.main(schedule_cli.run_args(task, plan, tmp_path / "logs")) == 0, task.name
+    assert seen == [(task.name, [part for part in task.command if part != "--"]) for task in plan.tasks] and seen
+
+
+def test_schedule_run_really_runs_a_command_from_the_command_line(tmp_path: Path) -> None:
+    """不换掉任何东西，真起子进程跑一条不动数据的：退出码 0，日志里有它打的字。"""
+    logs = tmp_path / "logs"
+    assert cli.main(["schedule", "run", "--name", "versions", "--log-dir", str(logs), "--", "versions", "--help"]) == 0
+    assert any("--check" in path.read_text(encoding="utf-8", errors="replace") for path in logs.rglob("*.log"))
+
+
+def test_no_command_s_own_arguments_hide_which_command_it_is() -> None:
+    """命令行上每条命令（连它底下的子命令）自己的参数，都不许跟外层认命令用的那两个同名：同名的会把外层的盖掉。"""
+    (commands,) = [action for action in cli.build_parser()._actions if isinstance(action, argparse._SubParsersAction)]
+    assert set(cli._FORWARDED) <= set(commands.choices)
+    for name, parser in commands.choices.items():
+        for one in every_parser(parser):
+            clash = {action.dest for action in one._actions} & {"func", "forwarded"}
+            assert not clash, (name, clash)
+    for name in cli._FORWARDED:
+        assert commands.choices[name].get_default("forwarded") == name

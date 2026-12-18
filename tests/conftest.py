@@ -13,8 +13,10 @@ from hypothesis import settings
 from javmem.config import Settings
 
 # 随机造输入的测试（hypothesis，D314）：平时、CI 每条一百个，每次造的一样（红了谁跑都红），不限时，不在仓库里留找到过的反例；
-# 合代码以前想多试的，python -m pytest --hypothesis-profile=deep：每条两万个，每次不一样
+# 合代码以前想多试的，python -m pytest --hypothesis-profile=deep：每条两万个，每次不一样；medium 每条两千个，tests/property 里
+# 造账本的那些一条几分钟（属性测试平时每条只跑十几二十个，见 tests/property/props_world.py 的 tier）
 settings.register_profile("javmem", max_examples=100, deadline=None, database=None, derandomize=True)
+settings.register_profile("medium", max_examples=2_000, deadline=None, database=None)
 settings.register_profile("deep", max_examples=20_000, deadline=None, database=None)
 settings.load_profile("javmem")
 

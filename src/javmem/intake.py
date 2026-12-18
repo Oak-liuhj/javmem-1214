@@ -21,6 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from javmem.config import Library, Settings
+from javmem.filelock import held
 from javmem.ledger import open_ledger, transaction
 from javmem.packet import Packet, Rejected, content_hash, parse_packet, validate_packet
 from javmem.packet.errors import BAD_HEADER, UNKNOWN_SOURCE
@@ -30,10 +31,6 @@ from javmem.redaction import RedactionPattern, load_patterns, scan_types
 from javmem.sources import Registry, load_registry
 from javmem.timeutil import epoch, iso
 
-if os.name == "nt":
-    import msvcrt
-else:
-    import fcntl
 
 UNKNOWN_DIR = "_unknown"
 SKIPPED_DIR = "skipped"
@@ -83,23 +80,8 @@ class IntakeReport:
 def intake_lock(data_dir: Path) -> Iterator[None]:
     """同一时间只有一个收件在跑。锁跟着进程走，进程死了系统会放开，不会卡死。"""
     data_dir.mkdir(parents=True, exist_ok=True)
-    with open(data_dir / ".intake.lock", "a+b") as handle:
-        try:
-            if os.name == "nt":
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise IntakeBusy("已经有一个收件在跑") from None
-        try:
-            yield
-        finally:
-            if os.name == "nt":
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(handle, fcntl.LOCK_UN)
+    with held(data_dir / ".intake.lock", IntakeBusy("已经有一个收件在跑")):
+        yield
 
 
 def _numbered(stem: str, suffix: str, number: int) -> str:
@@ -184,6 +166,7 @@ class _LibraryIntake:
         self.library = library
         self.conn = conn
         self.registry = registry
+        self._bot_names: frozenset[str] | None = None  # 用到才读：别的 Bot 的名字（D343）
         self.patterns = patterns
         self.report = report
         self.data_dir = settings.require_data_dir()
@@ -520,11 +503,17 @@ class _LibraryIntake:
             current = self._current_row(packet_id)
             if current is not None:
                 self._retire(current, archived, now)
-            replace_packet_sentences(self.conn, packet)
-            # 新来的这一版里，复述、引用撤回内容的句子也标上撤回（指纹只认得出原来那一句）
-            from javmem.withdraw import mark_on_arrival  # 撤回那边引用收件这边的东西，放这里免得互相引用
+            # 新来的这一版里，复述、引用撤回内容的句子也标上撤回（指纹只认得出原来那一句）；Bot 又原样说了撤回过的话的挡住（D343）
+            from javmem import repeats  # 撤回那边引用收件这边的东西，放这里免得互相引用
+            from javmem.withdraw import mark_on_arrival
 
-            mark_on_arrival(self.conn, packet, now)
+            if self._bot_names is None:
+                self._bot_names = repeats.bot_names(self.settings)
+            if current is not None:
+                repeats.remember(self.conn, self._bot_names)  # 旧版本的原文句换掉以前，撤回过的先记下指纹
+                repeats.leaving(self.conn, packet, self._bot_names, now)
+            replace_packet_sentences(self.conn, packet)
+            mark_on_arrival(self.conn, packet, now, self._bot_names)
             for warning in packet.warnings:
                 add_warning(
                     self.conn,
@@ -540,6 +529,10 @@ class _LibraryIntake:
                 "UPDATE packets SET state = 'current', indexed_at = ? WHERE packet_id = ? AND revision = ?",
                 (now, packet_id, revision),
             )
+            if current is not None:
+                from javmem.pipeline.write import follow_packet  # 处理线引用收件这边的东西，放这里免得互相引用
+
+                follow_packet(self.conn, packet_id)  # 冻结的事实：新的一版收窄了，可见范围跟着收（D340）
 
     def _retire(self, old: sqlite3.Row, archived: Path, now: str) -> None:
         """旧版本让位：留档的路径写回登记，它的警告不再提醒，派生的东西清掉。"""

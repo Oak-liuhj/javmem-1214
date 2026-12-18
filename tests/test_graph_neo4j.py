@@ -20,7 +20,7 @@ from test_write import day_packet, deliver, l3_fact, write
 from javmem.cli import main
 from javmem.graph import neo
 from javmem.graph.config import GraphTarget
-from javmem.graph.memory import MemoryGraph
+from memory_graph import MemoryGraph
 from javmem.graph.project import PROJECTION_VERSION
 from javmem.graph.sync import enable
 from javmem.pipeline.window import Window

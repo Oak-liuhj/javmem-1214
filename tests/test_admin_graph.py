@@ -1,6 +1,6 @@
 """管理命令改完账本当场同步主图（J5.6）：撤回、彻底删除、解除撤回、冻结、处理待确认、每天的提醒、合并拆开。
 
-图用内存里的（javmem.graph.memory.MemoryGraph），命令行连图都连到它；要真 Neo4j 的在 test_graph_neo4j.py。名字和句子都是编的。
+图用内存里的（tests/memory_graph.py 的 MemoryGraph），命令行连图都连到它；要真 Neo4j 的在 test_graph_neo4j.py。名字和句子都是编的。
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from test_write import deliver, write
 from javmem.cli import main
 from javmem.graph import hook, neo
 from javmem.graph.gate import AdmitAll
-from javmem.graph.memory import MemoryGraph
+from memory_graph import MemoryGraph
 from javmem.graph.project import Projector
 from javmem.graph.sync import enable, graph_lock, needs_full
 from javmem.ledger import transaction

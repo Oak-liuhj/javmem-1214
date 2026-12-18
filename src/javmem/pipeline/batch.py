@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -27,6 +27,7 @@ from javmem.config import Settings
 from javmem.ledger import LedgerError, connect_readonly, latest_version, schema_version
 from javmem.packet import Rejected, parse_packet
 from javmem.pipeline.normalize import MailNotInstalled, NormalizedPacket, normalize
+from javmem.raw.index import withdrawn_lines
 from javmem.raw.sentences import iter_sentences
 
 _USABLE = (
@@ -81,7 +82,7 @@ def load_queued(
                 found = conn.execute(_PREVIOUS, (packet_id,)).fetchone()
                 if found is not None:
                     previous.append(found)
-            withdrawn: dict[str, set[str]] = {}
+            withdrawn: dict[str, dict[str, str | None]] = {}  # 包号 → 单条撤回了的句子 → 因为什么
             indexed: dict[str, str] = {}  # 包号 → 原文索引里 (句子编号, 原文) 的指纹
             for row in [*rows, *previous]:
                 indexed[row["packet_id"]], withdrawn[row["packet_id"]] = _indexed(conn, row["packet_id"])
@@ -90,13 +91,13 @@ def load_queued(
 
         batch = Batch()
         for row in rows:
-            loaded = _load(data_dir, row, indexed[row["packet_id"]], withdrawn.get(row["packet_id"], set()))
+            loaded = _load(data_dir, row, indexed[row["packet_id"]], withdrawn.get(row["packet_id"], {}))
             if isinstance(loaded, str):
                 batch.problems.append((row["packet_id"], loaded))
             else:
                 batch.packets.append(loaded)
         for row in previous:  # 上一包有问题就不当上文，窗口少几句上文，不算这一批的问题
-            loaded = _load(data_dir, row, indexed[row["packet_id"]], withdrawn.get(row["packet_id"], set()))
+            loaded = _load(data_dir, row, indexed[row["packet_id"]], withdrawn.get(row["packet_id"], {}))
             if not isinstance(loaded, str):
                 batch.context.append(loaded)
         if wanted is not None:
@@ -125,20 +126,15 @@ def queued_packets(settings: Settings, library: str) -> list[tuple[str, float, s
     return sorted(((packet_id, when, state) for packet_id, (when, state) in found.items()), key=lambda one: (one[1], one[0]))
 
 
-def _indexed(conn: sqlite3.Connection, packet_id: str) -> tuple[str, set[str]]:
-    """原文索引里这个包 (句子编号, 原文) 的指纹，和单条撤回了的句子。"""
+def _indexed(conn: sqlite3.Connection, packet_id: str) -> tuple[str, dict[str, str | None]]:
+    """原文索引里这个包 (句子编号, 原文) 的指纹，和单条撤回了的句子（连同因为什么）。"""
     digest = hashlib.sha256()
-    withdrawn: set[str] = set()
-    for sentence in conn.execute(
-        "SELECT sentence_id, text, withdrawn_at FROM raw_sentences WHERE packet_id = ? ORDER BY seq", (packet_id,)
-    ):
+    for sentence in conn.execute("SELECT sentence_id, text FROM raw_sentences WHERE packet_id = ? ORDER BY seq", (packet_id,)):
         digest.update(f"{sentence['sentence_id']}\t{sentence['text']}\n".encode("utf-8"))
-        if sentence["withdrawn_at"] is not None:
-            withdrawn.add(sentence["sentence_id"])
-    return digest.hexdigest(), withdrawn
+    return digest.hexdigest(), withdrawn_lines(conn, packet_id)
 
 
-def _load(data_dir: Path, row: sqlite3.Row, indexed: str, withdrawn: set[str]) -> NormalizedPacket | str:
+def _load(data_dir: Path, row: sqlite3.Row, indexed: str, withdrawn: Mapping[str, str | None]) -> NormalizedPacket | str:
     """读归档、核对、做 L1。用不上的返回原因。"""
     packet_id = row["packet_id"]
     try:
@@ -183,6 +179,3 @@ def _quote_steps(conn: sqlite3.Connection, data_dir: Path, batch: Batch) -> None
     withdrawn_insertions(conn, batch)
     choose_quote_evidence(conn, data_dir, batch)
 
-
-def explain(error: sqlite3.Error) -> str:
-    return f"账本读不了：{type(error).__name__}"

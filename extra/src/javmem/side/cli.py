@@ -28,10 +28,9 @@ import time
 from collections.abc import Callable
 from pathlib import Path
 
-from javmem.config import ConfigError, Settings
+from javmem.config import ConfigError, Settings, inside_repo
 from javmem.embedding import EmbeddingSettings, OpenAIEmbeddings
 from javmem.ledger import LedgerError
-from javmem.scoring.run import inside_repo
 from javmem.side.config import SideSettings, embedding_endpoint
 from javmem.side.netguard import NetGuard
 from javmem.side.store import SideBusy, SideStore, SideStoreError, side_dir, side_lock

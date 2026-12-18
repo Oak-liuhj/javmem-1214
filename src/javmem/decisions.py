@@ -11,11 +11,12 @@ L5 改了算法、抽取写的文字变了，编号也会变，所以搬的时�
 导回（import_decisions，`--import 文件`）：新账本整本重建、写完账以后导，一个事务，先拿收件锁和写账的锁。
 
 1. 认事实。编号一样的就是它。编号对不上的按证据认：同一个可见范围、证据里有一句指纹一样（说话人加原句），再看
-   属性和值一样（没有属性和值的看事实文字），主体也一样的只剩一条就是它；主体换了（L5 合并了实体）、只剩一条
+   属性和值一样（没有值的看事实文字，几条文字一样的认属性也一样的），主体也一样的只剩一条就是它；主体换了（L5 合并了实体）、只剩一条
    属性和值一样的也是它。别的都算认不出来，不猜。
 2. 认不出来的冻结事实照旧样子补回来：编号、文字、主体、状态、藏没藏都照旧，没有说法（和以前替换、撤回以后的冻结
    事实一样，算主人担保）；证据按指纹对到新账本里这个包现在那一版的句子上（撤回了的不对），对不上、那一版又不在
-   新账本里的证据不要。认不出来的不冻结的事实（冲突的新说法那一方这类）不补。
+   新账本里的证据不要。认不出来的不冻结的事实（冲突的新说法那一方这类）不补。补上就照包收窄可见范围（D340），
+   范围窄的先补；那句话还在现行那一版里、写在别的范围里的，冻结跟过去，补的那条并掉。
 3. 认出来的冻结事实标上冻结；它在旧账本里藏着（证据都撤回了）、新账本里又有说法撑着的，放出来，那条
    “证据都撤回了”的待确认记成 resupported（和写账时自动放回来一样）。
 4. 待确认按原来的先后照搬，定的时间、谁定的、建的时间都不变：和冻结的冲突、证据都撤回了的冻结事实，按认出来的
@@ -45,6 +46,8 @@ from javmem.pipeline.write import (
     CLOSED_BY_FREEZE,
     DROP,
     EVIDENCE_WITHDRAWN,
+    KEEP_FROZEN,
+    ORIGIN_NOTED,
     RESUPPORTED,
     SAME_TIME,
     SHARE_REASONS,
@@ -128,6 +131,30 @@ def _ids_in(claims: Mapping[str, object], *names: str) -> list[str]:
     return [str(claims[name]) for name in names if isinstance(claims.get(name), str)]
 
 
+def _described(row: sqlite3.Row, key: str, item_id: str, columns: Sequence[str]) -> dict[str, object]:
+    """一条事实（关系）导出的开头那几样，事实、关系一样：编号、各列、冻没冻、可见范围、记号、来源。"""
+    item: dict[str, object] = {key: item_id, **{name: row[name] for name in columns}}
+    item["frozen"] = bool(row["frozen"])
+    item["scope"] = {"partitions": json.loads(row["scope_partitions"]), "sensitive": json.loads(row["scope_sensitive"])}
+    item["notes"] = json.loads(row["notes"])
+    item["sources"], item["origins"] = json.loads(row["sources"]), json.loads(row["origins"])
+    return item
+
+
+def _evidence_of(conn: sqlite3.Connection, table: str, key: str, item_id: str) -> list[dict[str, object]]:
+    """一条事实（关系）的证据，照编号的先后（evidence / relation_evidence）。"""
+    return [
+        {**{name: found[name] for name in _EVIDENCE_COLUMNS}, "position": json.loads(found["position"])}
+        for found in conn.execute(f"SELECT * FROM {table} WHERE {key} = ? ORDER BY evidence_id", (item_id,))
+    ]
+
+
+def _said(conn: sqlite3.Connection, table: str, key: str, item_id: str, as_of: object) -> tuple[object, int]:
+    """最早说的那一句的时候（没有说法的照 as_of）、有几条说法（fact_claims / relation_claims）。"""
+    said = conn.execute(f"SELECT min(said_from), count(*) FROM {table} WHERE {key} = ?", (item_id,)).fetchone()
+    return said[0] or as_of, int(said[1])
+
+
 def _describe(conn: sqlite3.Connection, fact_id: str) -> dict[str, object] | None:
     row = conn.execute(
         "SELECT f.*, e.canonical_name AS subject_name, e.type AS subject_type FROM facts AS f"
@@ -136,11 +163,7 @@ def _describe(conn: sqlite3.Connection, fact_id: str) -> dict[str, object] | Non
     ).fetchone()
     if row is None:
         return None
-    fact: dict[str, object] = {"fact_id": fact_id, **{name: row[name] for name in _FACT_COLUMNS}}
-    fact["frozen"] = bool(row["frozen"])
-    fact["scope"] = {"partitions": json.loads(row["scope_partitions"]), "sensitive": json.loads(row["scope_sensitive"])}
-    fact["notes"] = json.loads(row["notes"])
-    fact["sources"], fact["origins"] = json.loads(row["sources"]), json.loads(row["origins"])
+    fact = _described(row, "fact_id", fact_id, _FACT_COLUMNS)
     fact["subject"] = (
         {"entity_id": row["subject_entity_id"], "name": row["subject_name"], "type": row["subject_type"]}
         if row["subject_entity_id"] is not None
@@ -154,12 +177,8 @@ def _describe(conn: sqlite3.Connection, fact_id: str) -> dict[str, object] | Non
             (fact_id,),
         )
     ]
-    fact["evidence"] = [
-        {**{name: found[name] for name in _EVIDENCE_COLUMNS}, "position": json.loads(found["position"])}
-        for found in conn.execute("SELECT * FROM evidence WHERE fact_id = ? ORDER BY evidence_id", (fact_id,))
-    ]
-    said = conn.execute("SELECT min(said_from), count(*) FROM fact_claims WHERE fact_id = ?", (fact_id,)).fetchone()
-    fact["said_from"], fact["claims"] = said[0] or row["as_of"], int(said[1])
+    fact["evidence"] = _evidence_of(conn, "evidence", "fact_id", fact_id)
+    fact["said_from"], fact["claims"] = _said(conn, "fact_claims", "fact_id", fact_id, row["as_of"])
     fact["siblings"] = _siblings(conn, row, fact["evidence"])  # type: ignore[arg-type]
     return fact
 
@@ -176,20 +195,12 @@ def _describe_relation(conn: sqlite3.Connection, relation_id: str) -> dict[str, 
     row = conn.execute("SELECT * FROM relations WHERE relation_id = ?", (relation_id,)).fetchone()
     if row is None:
         return None
-    relation: dict[str, object] = {"relation_id": relation_id, **{name: row[name] for name in _RELATION_COLUMNS}}
-    relation["frozen"] = bool(row["frozen"])
-    relation["scope"] = {"partitions": json.loads(row["scope_partitions"]), "sensitive": json.loads(row["scope_sensitive"])}
-    relation["notes"] = json.loads(row["notes"])
-    relation["sources"], relation["origins"] = json.loads(row["sources"]), json.loads(row["origins"])
+    relation = _described(row, "relation_id", relation_id, _RELATION_COLUMNS)
     relation["subject"] = _entity_of(conn, row["subject_entity_id"])
     relation["object"] = _entity_of(conn, row["object_entity_id"])
     relation["org"] = _entity_of(conn, row["org_entity_id"])
-    relation["evidence"] = [
-        {**{name: found[name] for name in _EVIDENCE_COLUMNS}, "position": json.loads(found["position"])}
-        for found in conn.execute("SELECT * FROM relation_evidence WHERE relation_id = ? ORDER BY evidence_id", (relation_id,))
-    ]
-    said = conn.execute("SELECT min(said_from), count(*) FROM relation_claims WHERE relation_id = ?", (relation_id,)).fetchone()
-    relation["said_from"], relation["claims"] = said[0] or row["as_of"], int(said[1])
+    relation["evidence"] = _evidence_of(conn, "relation_evidence", "relation_id", relation_id)
+    relation["said_from"], relation["claims"] = _said(conn, "relation_claims", "relation_id", relation_id, row["as_of"])
     return relation
 
 
@@ -207,10 +218,10 @@ def _about_now(conn: sqlite3.Connection, claims: Mapping[str, object]) -> list[l
 
 
 def _claim_key(attribute: object, value: object, content: object) -> tuple[str, str]:
-    """说的是哪件事：属性和值都有的按属性和值，没有的按事实文字（key_text）。"""
+    """说的是哪件事：属性和值都有的按属性和值，没有值的按属性和事实文字（key_text）。"""
     if key_text(attribute) and key_text(value):  # type: ignore[arg-type]
         return ("value", f"{key_text(attribute)}\n{key_text(value)}")  # type: ignore[arg-type]
-    return ("text", key_text(str(content or "")))
+    return ("text", f"{key_text(attribute)}\n{key_text(str(content or ''))}")  # type: ignore[arg-type]
 
 
 def _siblings(conn: sqlite3.Connection, row: sqlite3.Row, evidence: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
@@ -395,6 +406,7 @@ class _Importer:
         self.open_pairs: dict[tuple[str, str], Mapping[str, object]] = {}  # 没处理的冲突：(冻结的, 新说法) → 旧的那一行
         self.open_relations: list[Mapping[str, object]] = []  # 没处理的关系冲突：照他以前定的重算完再认是哪两段（_recompute）
         self.hidden_now: dict[str, set[str]] = {}  # 补回来时证据在新账本里都撤回了、藏起来的：编号 → 撤回了的包
+        self.bare_now: dict[str, set[str]] = {}  # 补回来时证据落不下的（那一版不在新账本里）：编号 → 那几个包
         self.keep_age: list[tuple[str, str, str]] = []  # 没处理的、新账本又会进一条的：(种类, 怎么认, 旧的建的时间)
         self.held_facts: set[str] = set()  # 进图前检查转人工的事实（J5.3），导回了主人定的：重算这一条（新编号）
         # 和冻结的冲突里，重建时照对话又认过的已经删过的那几对：一对只删一次，后面导进来的不再被当成重建时认的删掉（复审第 2 条）
@@ -407,15 +419,19 @@ class _Importer:
             found = self._match(fact)
             if found is not None:
                 self.map[old] = found
-        for old, fact in sorted(self.facts.items()):
-            if old in self.map:
-                continue
-            if fact.get("frozen"):
-                self.map[old] = self._recreate(fact)
-                self.recreated.add(old)
-                self.report.recreated.append(old)
-            else:
-                self.report.unmatched.append(old)
+        self.report.unmatched += [old for old, fact in sorted(self.facts.items()) if old not in self.map and not fact.get("frozen")]
+        self.report.recreated += [old for old in sorted(self.facts) if old not in self.map and self.facts[old].get("frozen")]
+        # 范围窄的先补：补上就照包收窄，宽的也许正好收成窄的那一条（同一件事，编号也一样）。先补宽的会占掉它的编号，撞上了整本导不进去
+        for old in sorted(self.report.recreated, key=lambda one: (len(_scope_of(self.facts[one])[0]), -len(_scope_of(self.facts[one])[1]), one)):
+            self.map[old] = self._recreate(self.facts[old])
+            self.recreated.add(old)
+        for old in self.report.recreated:  # 都补完了再看：后补的那条收窄以后，也许让先补的、藏着的那条又看得到了
+            new = self.map[old]
+            if self.conn.execute("SELECT withdrawn_at FROM facts WHERE fact_id = ?", (new,)).fetchone()[0] is None:
+                self.hidden_now.pop(new, None)
+                if self.facts[old].get("withdrawn_at") is not None:
+                    self.report.resupported.append(old)  # 旧账本里藏着，收窄以后和看得到的一条成了同一条：放出来，不再问
+        self.report.hidden += sorted(self.hidden_now)
         # 关系（J4.4）照事实的办法：先都认，再补冻结的。冻结的先办完（H3.23 B2）：冻上、照它原来那几句话重算了，别人后来说它结束了、
         # 换了别家的那几处在新账本里才有自己的一行，没冻结的（和它冲突的那一条）才认得出
         frozen = {old: relation for old, relation in sorted(self.relations.items()) if relation.get("frozen")}
@@ -456,6 +472,13 @@ class _Importer:
                 self._insert(
                     {"created_at": self.now}, "other", {name: item_id, "reason": EVIDENCE_WITHDRAWN, "packets": sorted(packets)}, []
                 )
+        for old in sorted(self.recreated):  # 收窄以后成了同一条的，也只问一遍（D340）
+            self.writer.ask_once(self.map[old])
+        for item_id, packets in sorted(self.bare_now.items()):  # 照常看得到，只记下它出自哪几个包：以后那几个包变窄，它跟着收（D340）
+            self.conn.execute(
+                "INSERT INTO review_queue (kind, claims, quotes, decision, decided_at, decided_by, created_at) VALUES ('other', ?, '[]', ?, ?, 'auto', ?)",
+                (_json({"fact": item_id, "reason": EVIDENCE_WITHDRAWN, "packets": sorted(packets)}), KEEP_FROZEN, self.now, self.now),
+            )
         self._recompute()
         self._keep_ages()
         self.writer.follow_shares(self.now)  # 点名共享：原条在新账本里认不认得出（编号变了的照证据认回来）
@@ -518,26 +541,34 @@ class _Importer:
 
     # ---------- 认事实 ----------
 
-    def _match(self, fact: Mapping[str, object]) -> str | None:
-        old = str(fact["fact_id"])
-        if self.conn.execute("SELECT 1 FROM facts WHERE fact_id = ?", (old,)).fetchone() is not None:
-            self.report.same_id += 1
-            return old
-        partitions, sensitive = _scope_of(fact)
+    def _by_evidence(self, item: Mapping[str, object], table: str, key: str, only: str = "") -> set[str]:
+        """导出的这一条（事实、关系）的每一句证据在新账本里落在哪几条上（table 那张证据表，key 那一栏）：有指纹的照指纹认，
+        邮件的还要同一封信（同一个人两封信里一字不差的一句是两句话）；没有指纹的旧证据照同一个包、同一个句子编号。"""
         candidates: set[str] = set()
-        for evidence in fact.get("evidence") or []:
-            if evidence.get("sentence_hash"):  # 邮件的还要同一封信：同一个人两封信里一字不差的一句是两句话
+        for evidence in item.get("evidence") or []:  # type: ignore[union-attr]
+            if evidence.get("sentence_hash"):
                 rows = self.conn.execute(
-                    "SELECT DISTINCT fact_id FROM evidence WHERE fact_id IS NOT NULL AND packet_id = ? AND sentence_hash = ?"
+                    f"SELECT DISTINCT {key} FROM {table} WHERE {only}packet_id = ? AND sentence_hash = ?"
                     " AND (? IS NULL OR message_id IS NULL OR message_id = ?)",
                     (evidence["packet_id"], evidence["sentence_hash"], evidence.get("message_id"), evidence.get("message_id")),
                 )
-            else:  # 没有指纹的旧证据：同一个包、同一个句子编号
+            else:
                 rows = self.conn.execute(
-                    "SELECT DISTINCT fact_id FROM evidence WHERE fact_id IS NOT NULL AND packet_id = ? AND sentence_id = ?",
+                    f"SELECT DISTINCT {key} FROM {table} WHERE {only}packet_id = ? AND sentence_id = ?",
                     (evidence["packet_id"], evidence["sentence_id"]),
                 )
-            candidates |= {row[0] for row in rows}
+            candidates |= {str(row[0]) for row in rows}
+        return candidates
+
+    def _match(self, fact: Mapping[str, object]) -> str | None:
+        old, kind = str(fact["fact_id"]), key_text(fact.get("attribute"))  # type: ignore[arg-type]
+        there = self.conn.execute("SELECT attribute FROM facts WHERE fact_id = ?", (old,)).fetchone()
+        # 属性也要一样：l5-v13 以前没有值的编号里没有属性，现在用着这个编号的是同一句话没抽出属性的那一条（INV-K-1）
+        if there is not None and key_text(there["attribute"]) == kind:
+            self.report.same_id += 1
+            return old
+        partitions, sensitive = _scope_of(fact)
+        candidates = self._by_evidence(fact, "evidence", "fact_id", "fact_id IS NOT NULL AND ")
         same_scope = []
         for candidate in sorted(candidates):
             row = self.conn.execute(
@@ -554,6 +585,7 @@ class _Importer:
         subject = fact.get("subject")
         subject_key = (subject["type"], name_key(str(subject["name"]))) if isinstance(subject, Mapping) and subject.get("name") else None
         same_claim = [row for row in same_scope if self._same_claim(fact, row, said)]
+        same_claim = [row for row in same_claim if key_text(row["attribute"]) == kind] or same_claim  # 同一句话、几种属性的是几条
         with_subject = [
             row for row in same_claim
             if ((row["type"], name_key(str(row["canonical_name"]))) if row["canonical_name"] is not None else None) == subject_key
@@ -565,7 +597,7 @@ class _Importer:
                 found = str(tier[0]["fact_id"])
                 self.report.by_evidence[old] = found
                 return found
-        return None
+        return None if there is None else old  # 没有更像的：编号一样的也是同一句话，还认它
 
     @staticmethod
     def _same_claim(fact: Mapping[str, object], row: sqlite3.Row, said: str) -> bool:
@@ -606,20 +638,7 @@ class _Importer:
             self.report.same_id += 1
             return old
         partitions, sensitive = _scope_of(relation)
-        candidates: set[str] = set()
-        for evidence in relation.get("evidence") or []:  # type: ignore[union-attr]
-            if evidence.get("sentence_hash"):
-                rows = self.conn.execute(
-                    "SELECT DISTINCT relation_id FROM relation_evidence WHERE packet_id = ? AND sentence_hash = ?"
-                    " AND (? IS NULL OR message_id IS NULL OR message_id = ?)",
-                    (evidence["packet_id"], evidence["sentence_hash"], evidence.get("message_id"), evidence.get("message_id")),
-                )
-            else:
-                rows = self.conn.execute(
-                    "SELECT DISTINCT relation_id FROM relation_evidence WHERE packet_id = ? AND sentence_id = ?",
-                    (evidence["packet_id"], evidence["sentence_id"]),
-                )
-            candidates |= {str(row[0]) for row in rows}
+        candidates = self._by_evidence(relation, "relation_evidence", "relation_id")
         found = []
         for candidate in sorted(candidates):
             row = self.conn.execute(
@@ -810,36 +829,48 @@ class _Importer:
         )
         kept = 0
         withdrawn: set[str] = set()
+        lost: set[str] = set()
+        since: dict[str, int | None] = dict.fromkeys(self._packets_noted(str(fact["fact_id"])))  # 出自哪几个包 → 第几版
         for evidence in fact.get("evidence") or []:
+            packet_id, revision = str(evidence["packet_id"]), int(evidence["revision"])
+            since[packet_id] = min(since.get(packet_id) or revision, revision)
             anchored, gone = self._anchor(evidence)
-            if anchored is None:
-                if gone:
-                    withdrawn.add(str(evidence["packet_id"]))
+            # 落不下的：撤回了，或者那一版不在新账本里（包登记里也没有）
+            if anchored is None or not self._put_evidence("evidence", "fact_id", fact_id, evidence, *anchored):
+                (withdrawn if gone else lost).add(str(evidence["packet_id"]))
                 self.report.evidence_dropped += 1
                 continue
-            sentence_id, revision, position = anchored
-            meta = self.writer._evidence_meta(str(evidence["packet_id"]), revision, sentence_id)
-            if meta[0] is None:  # 包登记里没有这一版
-                self.report.evidence_dropped += 1
-                continue
-            quote = str(evidence.get("quote") or "")
-            row = self.conn.execute("SELECT text FROM raw_sentences WHERE sentence_id = ? AND revision = ?", (sentence_id, revision)).fetchone()
-            if row is not None and quote not in row[0]:
-                quote = row[0]
-            self.conn.execute(
-                "INSERT OR IGNORE INTO evidence (fact_id, packet_id, revision, sentence_id, quote, position, created_at,"
-                " source, origin, speaker_role, sentence_hash, message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (fact_id, evidence["packet_id"], revision, sentence_id, quote, _json(position), self.now, *meta),
-            )
             kept += 1
-        if not kept and withdrawn and fact.get("withdrawn_at") is None:
+        hidden = not kept and bool(withdrawn) and fact.get("withdrawn_at") is None
+        if hidden:
             # 证据在新账本里都撤回了（导出冻结标记以后才撤回的）：和撤回时一样，藏起来、进待确认，等主人定
             self.conn.execute("UPDATE facts SET withdrawn_at = ? WHERE fact_id = ?", (self.now, fact_id))
-            self.hidden_now[fact_id] = withdrawn
-            self.report.hidden.append(fact_id)
         self._mask_withdrawn_senders(fact_id, fact)
         self.writer._provenance(fact_id)  # 来源、origin 按补回来的证据算；原话还是推断照旧
-        return fact_id
+        # 范围照新账本里的包收窄（D340）：以前的代码导出的还是包以前那一版的；重建时带了补包的，包比导出时又高了一版。证据落不下的、
+        # 早就都撤回了的也照收：包号导出文件里有（证据里的、“证据都撤回了”那条待确认里记的）。从写出它的那一版起，中间更窄的一版也算。现行那
+        # 一版里还说着它、写在别的范围里的，冻结跟过去
+        new = self.writer.rescope_frozen(fact_id, self.now, since)[0]
+        touched = self.writer._fact_entities(new)
+        written = [str(row[0]) for row in self.conn.execute(
+            "SELECT DISTINCT fact_id FROM evidence WHERE fact_id IS NOT NULL AND packet_id IN (SELECT value FROM json_each(?))", (_json(sorted(since)),))]
+        new = self.writer._carry_freeze(new, written, self.now, since)[0]
+        self.writer._drop_orphan_entities(touched)
+        if hidden:
+            self.hidden_now.setdefault(new, set()).update(withdrawn)
+        if lost and not self.writer._claims_of(new):
+            self.bare_now.setdefault(new, set()).update(lost)
+        return new
+
+    def _packets_noted(self, fact_id: str) -> set[str]:
+        """导出文件里“证据都撤回了”那条待确认记着的、这条事实出自的包（和 LedgerWriter._packets_behind 一样，自动关掉的、记一笔的不算）。"""
+        return {
+            str(packet)
+            for review in self.reviews
+            if isinstance(claims := review.get("claims"), Mapping) and claims.get("reason") == EVIDENCE_WITHDRAWN and claims.get("fact") == fact_id
+            and review.get("decision") not in (RESUPPORTED, ORIGIN_NOTED)
+            for packet in claims.get("packets") or []
+        }
 
     def _mask_withdrawn_senders(
         self, fact_id: str, fact: Mapping[str, object], *, table: str = "facts", column: str = "fact_id"
@@ -888,12 +919,12 @@ class _Importer:
             new = self.map[old]
             self.report.frozen += 1
             self.touched.add(new)
+            if self.conn.execute("SELECT 1 FROM fact_claims WHERE fact_id = ? AND judge_hold IS NOT NULL LIMIT 1", (new,)).fetchone():
+                self.held_facts.add(new)  # 有进图前检查转人工的说法（J5.3）：冻结的是主人担保的，最后照冻结重算这一条
             if old in self.recreated:
                 continue  # 补回来时就是冻结的，藏没藏照旧
             hidden = self.conn.execute("SELECT withdrawn_at FROM facts WHERE fact_id = ?", (new,)).fetchone()[0]
             self.conn.execute("UPDATE facts SET frozen = 1, updated_at = ? WHERE fact_id = ?", (self.now, new))
-            if self.conn.execute("SELECT 1 FROM fact_claims WHERE fact_id = ? AND judge_hold IS NOT NULL LIMIT 1", (new,)).fetchone():
-                self.held_facts.add(new)  # 有进图前检查转人工的说法（J5.3）：冻结的是主人担保的，最后照冻结重算这一条
             if fact.get("withdrawn_at") is not None and hidden is None:
                 self.report.resupported.append(old)  # 旧账本里藏着，新账本里又有说法撑着：放出来
 
@@ -951,9 +982,10 @@ class _Importer:
             ),
         )
 
-    def _relation_evidence(self, relation_id: str, evidence: Mapping[str, object], sentence_id: str, revision: int,
-                           position: Mapping[str, object]) -> bool:
-        """导出的一句证据写到新账本的这一行上（落在哪一句由 _anchor 认）。包登记里没有这一版的不写，返回 False。"""
+    def _put_evidence(self, table: str, key: str, item_id: str, evidence: Mapping[str, object], sentence_id: str,
+                      revision: int, position: Mapping[str, object]) -> bool:
+        """导出的一句证据写到新账本的这一行上（落在哪一句由 _anchor 认；事实的进 evidence、关系的进 relation_evidence）。
+        包登记里没有这一版的不写，返回 False。引文在那一句里找不到的换成那一句的原文。"""
         meta = self.writer._evidence_meta(str(evidence["packet_id"]), revision, sentence_id)
         if meta[0] is None:
             return False
@@ -962,11 +994,15 @@ class _Importer:
         if row is not None and quote not in row[0]:
             quote = row[0]
         self.conn.execute(
-            "INSERT OR IGNORE INTO relation_evidence (relation_id, packet_id, revision, sentence_id, quote, position, created_at,"
+            f"INSERT OR IGNORE INTO {table} ({key}, packet_id, revision, sentence_id, quote, position, created_at,"
             " source, origin, speaker_role, sentence_hash, message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (relation_id, evidence["packet_id"], revision, sentence_id, quote, _json(position), self.now, *meta),
+            (item_id, evidence["packet_id"], revision, sentence_id, quote, _json(position), self.now, *meta),
         )
         return True
+
+    def _relation_evidence(self, relation_id: str, evidence: Mapping[str, object], sentence_id: str, revision: int,
+                           position: Mapping[str, object]) -> bool:
+        return self._put_evidence("relation_evidence", "relation_id", relation_id, evidence, sentence_id, revision, position)
 
     # ---------- 待确认 ----------
 

@@ -12,7 +12,10 @@ PYTHONPATH 里带上 `extra/src`），才把**和这份 src 同一个检出里**
 import os as _os
 import sys as _sys
 
-__version__ = "0.1.0"
+# 程序报的号只写在这一行（H3.24，D327）：主.次.补，三段都是数字。pyproject.toml 照它读（dynamic），不另写；改号不算要重装。
+# 合进 main 的那一回改：只修毛病补号加 1，有新功能次号加 1、补号归 0，1.0 留给能拿出去演示的那一刻；dev 上平时是上一回合进 main
+# 的号。标签 v号 指着的提交里一定是这个号，正式库的 release.py 换以前核，换好以后在开发库本机打标签（见 ops/README 第四节）
+__version__ = "0.11.1"
 
 MARKER = "javmem_extra"
 EXTRA: str | None = None

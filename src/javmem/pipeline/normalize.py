@@ -39,7 +39,7 @@ from __future__ import annotations
 
 import re
 from collections import deque
-from collections.abc import Collection, Iterator
+from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 
@@ -94,7 +94,6 @@ QUOTE_CONTENT = frozenset({NEW, FORWARDED, SIGNATURE_INFO})
 ORIGINAL_KINDS = frozenset({NEW, FORWARDED, ATTACHMENT, SIGNATURE_INFO})
 CONTEXT_KINDS = frozenset({QUOTED, QUOTE_HEADER, SIGNATURE, FORWARD_HEADER, RESTATEMENT, ATTACHMENT_REF})
 DROPPED_KINDS = frozenset({PROTOCOL, MACHINE_EVENT, WITHDRAWN})
-ALL_KINDS = TARGET_KINDS | CONTEXT_KINDS | DROPPED_KINDS
 
 PRIVATE_TAG = "private"
 
@@ -238,6 +237,11 @@ def normal_text(text: str) -> str:
 def quote_body(text: str) -> str:
     """引用行去掉开头的 > 和 [引用 时间 说话人]，剩下的是引用的原话。"""
     return normal_text(_QUOTE_TAG.sub("", _QUOTE_PREFIX.sub("", text)))
+
+
+def attachment_only(text: str) -> bool:
+    """整行只有附件的记号（[文件:…]、[图片:…]），没有别的话。"""
+    return _ATTACHMENT_ONLY.fullmatch(_strip_markers(text)) is not None
 
 
 def _strip_markers(text: str) -> str:
@@ -508,8 +512,9 @@ def _with_attachments(
 
     全文（source_text）也接上附件的每一行，打码时跨行的密码照样认得出。那句话、那封信每一句都撤回了的
     （引用行不算），附件也算撤回了：主人撤回的是这条消息，不该留下它带的文件。写着附件名的那一句撤回了的也是。
-    找不到那个 Unit 的（那句话没有一句原文）不进窗口。
+    找不到那个 Unit 的（那句话没有一句原文）不进窗口。因为 Bot 又说了一遍才挡下的句子不算：它的附件是新的（见 normalize）。
     """
+    blocked = {one for one, cause in withdrawn.items() if cause is not None} if isinstance(withdrawn, Mapping) else set()
     by_owner: dict[tuple[int, int | None], int] = {
         (unit.section_no, unit.line_no): index for index, unit in enumerate(units)
     }
@@ -521,11 +526,11 @@ def _with_attachments(
         unit = units[index]
         own = [line for line in unit.lines if line.attachment is None]
         said = [line for line in own if not line.quoted] or own  # 引用行不算新说的（规范第 5 节）
-        owner_withdrawn = bool(said) and all(line.kind == WITHDRAWN for line in said)
+        owner_withdrawn = bool(said) and all(line.kind == WITHDRAWN and line.sentence_id not in blocked for line in said)
         # 写着附件名的那一句撤回了，附件也撤回：写给模型的抬头里有附件名。对话是这句话里写着名字的一句；
         # 邮件只认邮件头的附件名那一句（它列着这封信的所有附件），正文里提到附件名的不算（规范第 3 节，D79 第 14 条）
         named_withdrawn = any(
-            line.kind == WITHDRAWN
+            line.kind == WITHDRAWN and line.sentence_id not in blocked
             and (line.field == "attachments" if unit.mail is not None else line.field is None and body.name in line.text)
             for line in own
         )
@@ -557,7 +562,8 @@ def _with_attachments(
 
 
 def normalize(packet: Packet, *, withdrawn: Collection[str] = (), quote_evidence: Collection[str] = ()) -> NormalizedPacket:
-    """L1。withdrawn 是单条撤回了的句子编号（原文索引里 withdrawn_at 不是空的）。quote_evidence 是当证据的引用行
+    """L1。withdrawn 是单条撤回了的句子编号（原文索引里 withdrawn_at 不是空的）；给的是“编号 → 因为什么”（raw.withdrawn_lines，主人点名的
+    是空的）时，因为 Bot 又说了一遍挡下的、跟着它标上的，不带走它的附件：附件是新的，没撤回过。quote_evidence 是当证据的引用行
     （D101，load_queued 按账本定：整本账本里找不到原话的，最早的那一份），这些行标 quoted_only。"""
     chat_groups: dict[tuple[int, int], list[Sentence]] = {}
     mail_groups: dict[int, list[Sentence]] = {}

@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import sqlite3
 import time
 from collections import Counter
@@ -33,6 +32,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from javmem.embedding import EmbeddingError, Embedder, EmbedStats, RecordCall, embed_all
+from javmem.filelock import lock, unlock
 from javmem.graph import dirty
 from javmem.graph.gate import AdmitAll, Gate, GateItem, GateStats, Verdict
 from javmem.graph.neo import ALIAS_OF, ENTITY, INVOLVES, MARKER, RELATION, SCOPE, ALIAS, FACT, WIPE_BATCH, vector_blob, vector_floats
@@ -41,10 +41,6 @@ from javmem.ledger import transaction
 from javmem.pipeline.vectors import VectorCache
 from javmem.timeutil import iso
 
-if os.name == "nt":
-    import msvcrt
-else:  # pragma: no cover
-    import fcntl
 
 ITEM_KINDS = ("fact", "relation", "alias")  # 先写的三样；实体、范围按它们算
 
@@ -58,7 +54,7 @@ class GraphBusy(Exception):
 
 
 class Graph(Protocol):
-    """同步要的那几样（javmem.graph.neo.NeoGraph、javmem.graph.memory.MemoryGraph 都是）。"""
+    """同步要的那几样（javmem.graph.neo.NeoGraph、测试用的 tests/memory_graph.py 的 MemoryGraph 都是）。"""
 
     def check_marker(self, marker_id: str | None, library: str) -> None: ...
     def set_marker_projection(self, projection: str) -> None: ...
@@ -149,11 +145,7 @@ def graph_lock(data_dir: Path, library: str, *, wait: float = 0.0,
         deadline = time.monotonic() + wait
         while True:
             try:
-                if os.name == "nt":
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:  # pragma: no cover
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock(handle)
                 break
             except OSError:
                 left = deadline - time.monotonic()
@@ -163,11 +155,7 @@ def graph_lock(data_dir: Path, library: str, *, wait: float = 0.0,
         try:
             yield
         finally:
-            if os.name == "nt":
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:  # pragma: no cover
-                fcntl.flock(handle, fcntl.LOCK_UN)
+            unlock(handle)
 
 
 @contextmanager

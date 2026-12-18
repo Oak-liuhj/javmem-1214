@@ -579,6 +579,30 @@ class LedgerView:
             return "ended"
         return state
 
+    def end_said(self, row: sqlite3.Row) -> tuple[int, str] | None:
+        """结束了又不知道哪天的，按哪一刻算：被替代、被纠正的时间，再没有用最早说它结束的那一处的时间。"""
+        for column in ("superseded_at", "corrected_at"):
+            moment = said_epoch(row[column])
+            if moment is not None:
+                return moment, str(row[column])
+        found = self.conn.execute(
+            "SELECT said_from_epoch, said_from FROM relation_claims WHERE relation_id = ? AND state = 'ended'"
+            " ORDER BY said_from_epoch LIMIT 1",
+            (row["relation_id"],),
+        ).fetchone()
+        return None if found is None else (int(found[0]), str(found[1]))
+
+    def never_began(self, row: sqlite3.Row) -> bool:
+        """说好哪天开始、没到那天就换了、不算了（D342）：账本记着已结束，没了的那天（不知道哪天的按 end_said）早于写的开始那天。"""
+        start = period(row["valid_from"], self.settings.timezone)
+        if row["state"] != "ended" or start is None:
+            return False
+        end = period(row["valid_to"], self.settings.timezone)
+        if end is not None:
+            return end[1] <= start[0]
+        said = self.end_said(row)
+        return said is not None and said[0] < start[0]
+
     def _relation_text(self, row: sqlite3.Row, column: str) -> object:
         """关系的一栏字（亲属说法、另带的字段、暂停条件），两头和代表的那一家看不到的叫法换掉了的。"""
         ends = [str(one) for one in (row["subject_entity_id"], row["object_entity_id"], row["org_entity_id"]) if one]
@@ -598,6 +622,8 @@ class LedgerView:
         for column, label in (("valid_from_basis", "开始日子"), ("valid_to_basis", "结束日子")):
             if row[column] in _BASIS_TEXT and row[column.replace("_basis", "")]:
                 details.append(f"{label}是{_BASIS_TEXT[row[column]]}的")
+        if self.never_began(row):
+            details.append(f"本来定 {row['valid_from']} 开始，没到那天就{'换了' if row['superseded_by'] else '不算了'}")
         return text + (f"（{'，'.join(details)}）" if details else "")
 
     def relation_item(self, row: sqlite3.Row) -> dict[str, Any]:

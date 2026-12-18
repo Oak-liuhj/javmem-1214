@@ -20,7 +20,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import timedelta
 
 from javmem.config import Settings
-from javmem.intake import IntakeBusy, intake_lock
+from javmem.intake import IntakeBusy
 from javmem.ledger import open_ledger, transaction
 from javmem.packet.model import ORIGIN_SAID
 from javmem.pipeline import answers
@@ -40,8 +40,8 @@ from javmem.pipeline.write import (
     SOFT_VERDICTS,
     LedgerWriter,
     WriteBusy,
-    WriteLock,
     _review_type,
+    admin_ledger,
 )
 from javmem.raw.search import SENTENCE_COLUMNS, evidence_of, masked_fields
 from javmem.timeutil import iso, parse_aware
@@ -240,7 +240,9 @@ def _detail(conn: sqlite3.Connection, kind: str, claims: dict[str, object]) -> d
     if kind == EVIDENCE_WITHDRAWN:
         if "relation" in claims:  # 证据都撤回了的冻结关系（J4.4）
             return {"relation": _relation(conn, claims.get("relation")), "packets": claims.get("packets") or []}
-        return {"fact": _fact(conn, claims.get("fact")), "packets": claims.get("packets") or []}
+        # withdrawn、said 只有冻结的那一句还出自没撤回的包时才有（LedgerWriter._still_there）：撤回的是哪几包、没撤回的是哪一句
+        return {"fact": _fact(conn, claims.get("fact")), **{name: claims[name] for name in ("withdrawn", "said") if name in claims},
+                "packets": claims.get("packets") or []}
     if kind in SHARE_REASONS:  # 点名共享（H3.4）：共享清单那一行，原条（还在的）、替代它的那条
         share = conn.execute("SELECT * FROM shares WHERE share_id = ?", (claims.get("share"),)).fetchone()
         if share is None:
@@ -281,6 +283,22 @@ def open_items(conn: sqlite3.Connection, settings: Settings) -> list[ReviewItem]
     return items
 
 
+VERDICT_TEXT = {"pause": "先停", "end": "不做了", "replace": "改成别的"}
+
+
+def lapsed_line(conn: sqlite3.Connection) -> str | None:
+    """定过、现在不算的软变化（D344）：几条、各是哪一条、怎么定的、哪天起不算。没有的是 None。"""
+    rows = conn.execute(
+        "SELECT review_id, json_extract(claims, '$.action.kind') AS kind, json_extract(claims, '$.lapsed') AS since FROM review_queue"
+        " WHERE kind = 'soft_change' AND decided_at IS NOT NULL AND json_extract(claims, '$.lapsed') IS NOT NULL ORDER BY review_id"
+    ).fetchall()
+    if not rows:
+        return None
+    named = "、".join(f"#{row['review_id']}（{VERDICT_TEXT.get(row['kind'], row['kind'])}，{str(row['since'])[:10]} 起）" for row in rows[:10])
+    return (f"定过的软变化有 {len(rows)} 条现在不算：要改的那句话没了（撤回了，或者包换了版本）。那句回来了又照算，不用重新定："
+            f"{named}{' 等' if len(rows) > 10 else ''}")
+
+
 def resolve(conn: sqlite3.Connection, reference: int | str) -> int:
     """--decide 点名的那一条：编号（数字）或者 D83 的编号（Q 开头）。Q 开头的只认没处理的那几条；没有、几条撞了的抛
     ReviewError。"""
@@ -316,33 +334,30 @@ def freeze(settings: Settings, library_name: str, fact_ids: Sequence[str], *, fr
     """冻结或者解除冻结。点名的可以是事实（F 开头），也可以是关系（R 开头，J4.4）。点名的有一个不在库里、或者藏着的
     （证据都撤回了，先处理那条待确认），什么都不动。返回改了的。拿不到锁抛 IntakeBusy、WriteBusy。"""
     data_dir = settings.require_data_dir()
-    with intake_lock(data_dir), WriteLock(data_dir):
-        conn = open_ledger(settings.library(library_name))
-        try:
-            rows = {
-                fact_id: conn.execute(
-                    "SELECT frozen, withdrawn_at FROM facts WHERE fact_id = ?1"
-                    " UNION ALL SELECT frozen, withdrawn_at FROM relations WHERE relation_id = ?1",
-                    (fact_id,),
-                ).fetchone()
-                for fact_id in dict.fromkeys(fact_ids)
-            }
-            unknown = [fact_id for fact_id, row in rows.items() if row is None]
-            if unknown:
-                raise ReviewError(f"库里没有这些事实、关系：{'、'.join(unknown)}")
-            hidden = [fact_id for fact_id, row in rows.items() if row["withdrawn_at"] is not None]
-            if hidden:
-                raise ReviewError(f"这些藏着（证据都撤回了），先用 javmem review 处理那条待确认：{'、'.join(hidden)}")
-            changed = [fact_id for fact_id, row in rows.items() if bool(row["frozen"]) != frozen]
-            now = iso(settings.now())
-            with transaction(conn):
-                writer = _writer(conn)
-                for fact_id in changed:
-                    writer.set_frozen(fact_id, frozen, now)
-                writer.follow_shares(now)  # 冻结、解除冻结以后原条可能被替代了（点名共享，H3.4）
-            return changed
-        finally:
-            conn.close()
+    library = settings.library(library_name)  # 先算好再拿锁（跟另外 7 处一样）：库名不对先报这个，不先报忙
+    with admin_ledger(data_dir, library) as conn:
+        rows = {
+            fact_id: conn.execute(
+                "SELECT frozen, withdrawn_at FROM facts WHERE fact_id = ?1"
+                " UNION ALL SELECT frozen, withdrawn_at FROM relations WHERE relation_id = ?1",
+                (fact_id,),
+            ).fetchone()
+            for fact_id in dict.fromkeys(fact_ids)
+        }
+        unknown = [fact_id for fact_id, row in rows.items() if row is None]
+        if unknown:
+            raise ReviewError(f"库里没有这些事实、关系：{'、'.join(unknown)}")
+        hidden = [fact_id for fact_id, row in rows.items() if row["withdrawn_at"] is not None]
+        if hidden:
+            raise ReviewError(f"这些藏着（证据都撤回了），先用 javmem review 处理那条待确认：{'、'.join(hidden)}")
+        changed = [fact_id for fact_id, row in rows.items() if bool(row["frozen"]) != frozen]
+        now = iso(settings.now())
+        with transaction(conn):
+            writer = _writer(conn)
+            for fact_id in changed:
+                writer.set_frozen(fact_id, frozen, now)
+            writer.follow_shares(now)  # 冻结、解除冻结以后原条可能被替代了（点名共享，H3.4）
+        return changed
 
 
 def decide(
@@ -376,19 +391,16 @@ def decide(
             raise ReviewError(str(error)) from None
         return number
     data_dir = settings.require_data_dir()
-    with intake_lock(data_dir), WriteLock(data_dir):
-        conn = open_ledger(settings.library(library_name))
-        try:
-            with transaction(conn):
-                number = resolve(conn, review_id)
-                writer = _writer(conn)
-                try:
-                    writer.decide_review(number, decision, iso(settings.now()), at=at, condition=condition)
-                except ValueError as error:
-                    raise ReviewError(str(error)) from None
-                writer.follow_shares(iso(settings.now()))  # 定了以后原条可能被替代了（点名共享，H3.4）
-        finally:
-            conn.close()
+    library = settings.library(library_name)  # 先算好再拿锁（跟另外 7 处一样）：库名不对先报这个，不先报忙
+    with admin_ledger(data_dir, library) as conn:
+        with transaction(conn):
+            number = resolve(conn, review_id)
+            writer = _writer(conn)
+            try:
+                writer.decide_review(number, decision, iso(settings.now()), at=at, condition=condition)
+            except ValueError as error:
+                raise ReviewError(str(error)) from None
+            writer.follow_shares(iso(settings.now()))  # 定了以后原条可能被替代了（点名共享，H3.4）
     return number
 
 
@@ -433,16 +445,12 @@ def remind(settings: Settings, library_name: str, *, force: bool = False) -> Rem
     expired: list[int] = []
     skipped = False
     try:
-        with intake_lock(data_dir), WriteLock(data_dir):
-            conn = open_ledger(library)
-            try:
-                with transaction(conn):
-                    writer = _writer(conn)
-                    # 点名共享（H3.4）：每天一回兜底看一眼原条（恢复备份、整本重建以后漏掉的这里补上），再关 30 天没人管的
-                    writer.follow_shares(iso(now))
-                    expired = writer.expire_reviews(iso(now), iso(now - timedelta(days=EXPIRE_DAYS)))
-            finally:
-                conn.close()
+        with admin_ledger(data_dir, library) as conn:
+            with transaction(conn):
+                writer = _writer(conn)
+                # 点名共享（H3.4）：每天一回兜底看一眼原条（恢复备份、整本重建以后漏掉的这里补上），再关 30 天没人管的
+                writer.follow_shares(iso(now))
+                expired = writer.expire_reviews(iso(now), iso(now - timedelta(days=EXPIRE_DAYS)))
     except (IntakeBusy, WriteBusy):
         skipped = True
     conn = open_ledger(library)

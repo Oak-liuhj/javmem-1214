@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -15,6 +17,7 @@ from helpers import World
 from test_write import day_packet, deliver
 
 from javmem.cli import main
+from javmem.config import Settings
 from javmem.rebuild import child_env, current_packets, parse_dry_run
 
 P1 = "2026-11-01_2330_desk-bot"
@@ -1099,3 +1102,523 @@ def test_the_silenced_line_points_at_the_full_list_and_does_not_claim_one_cause(
     line = silenced_line("prod", gaps)
     assert "还有 2 段" in line and "acks_silenced" in line and "多半是" in line and "孤儿" in line
     assert silenced_line("prod", []) is None
+
+
+# ---------- 补包（D313 补漏，12-15）：归档里的各版收完，再收比现行高一版的改正版 ----------
+
+
+BOAT = "纸船比赛的 36 张报名表收齐了"  # 带数字：假模型照它抽出一条事实
+BOT_LINE = f"别的 Bot（投资）：{BOAT}。"
+
+
+def put(folder: Path, *packets: str, source: str = "desk-bot", name: str | None = None) -> Path:
+    """补包照 <来源>/<包号>.md 放好（打包那边就是这样出的）。"""
+    for packet in packets:
+        packet_id = next(line.split(": ", 1)[1] for line in packet.splitlines() if line.startswith("packet_id: "))
+        (folder / source).mkdir(parents=True, exist_ok=True)
+        (folder / source / f"{name or packet_id}.md").write_text(packet, encoding="utf-8", newline="\n")
+    return folder
+
+
+@pytest.fixture
+def mislabelled(world: World) -> World:
+    """P1 里一句别的 Bot 的汇报标成了“我”；P2 接着 P1（窗口开头带着 P1 末尾几行当前文）。"""
+    deliver(world, chat("2026-11-01", "我：老周 9 点到仓库。", f"我：{BOAT}。"),
+            chat("2026-11-02", "我：样品下周寄出。", continues=P1))
+    fake_round()
+    return world
+
+
+def relabelled(revision: int = 2) -> str:
+    return chat("2026-11-01", "我：老周 9 点到仓库。", BOT_LINE, revision=revision)
+
+
+def test_corrections_go_in_as_the_next_revision(mislabelled: World, tmp_path: Path) -> None:
+    """补包高一版：重建照归档先收第 1 版，再收补包，补包成现行的、第 1 版让位；只给有补包的包加一版，快照一个字不动。
+    下一包的窗口开头带着上一包的末尾，前文里的说话人也换了，跟着重抽。"""
+    snap = snapshot(mislabelled, tmp_path)
+    archive = {path.name: path.read_bytes() for path in (snap / "data" / "archive").rglob("*.md")}
+    fixes = put(tmp_path / "fixes", relabelled())
+    target, report = tmp_path / "rebuilt", tmp_path / "report.json"
+    assert rebuild("--from", str(snap), "--to", str(target), "--corrections", str(fixes), "--fake", "--fake-embeddings",
+                   "--json", str(report)) == 0
+    ledger = target / "ledger" / "prod.db"
+    assert q(ledger, "SELECT revision, state FROM packets WHERE packet_id = ? ORDER BY revision", P1) == [(1, "superseded"), (2, "current")]
+    assert q(ledger, "SELECT revision, state FROM packets WHERE packet_id = ?", P2) == [(1, "current")]
+    assert q(ledger, "SELECT speaker FROM raw_sentences WHERE packet_id = ? AND revision = 2 AND text LIKE ?", P1,
+             f"%{BOAT}%") == [("别的 Bot（投资）",)]
+    found = json.loads(report.read_text(encoding="utf-8"))["libraries"]["prod"]
+    assert found["packets"] == 2 and found["old_revisions"] == 1 and found["corrected"] == 1
+    assert found["extract"]["new"] == 2  # P1 自己的窗口，和接着它的 P2 的窗口
+    (text,) = q(target / "l3" / "l3.db", "SELECT input_text FROM windows WHERE window_id LIKE ? ORDER BY built_at DESC LIMIT 1", f"{P2}%")[0]
+    assert "别的 Bot（投资）" in text
+    assert {path.name for path in (target / "archive").rglob(f"{P1}*.md")} == {f"{P1}.md", f"{P1}.r1.md"}
+    assert {path.name: path.read_bytes() for path in (snap / "data" / "archive").rglob("*.md")} == archive
+
+
+@pytest.mark.parametrize("case", ["same-revision", "skips-one", "unknown", "withdrawn", "wrong-folder", "wrong-name", "broken",
+                                  "not-a-folder", "empty", "stray"])
+def test_corrections_that_do_not_fit_stop_before_anything_is_built(mislabelled: World, tmp_path: Path, case: str) -> None:
+    """补包放错、版本不对、包不在现行的里面：设置错误（2），什么都不建（新数据目录都不起）。"""
+    if case == "withdrawn":
+        assert main(["withdraw", "--library", "prod", "--packet", P1]) == 0
+    snap = snapshot(mislabelled, tmp_path)
+    fixes = tmp_path / "fixes"
+    if case == "same-revision":
+        put(fixes, relabelled(1))
+    elif case == "skips-one":
+        put(fixes, relabelled(3))
+    elif case == "unknown":
+        put(fixes, chat("2026-11-05", BOT_LINE, revision=2))
+    elif case == "withdrawn":
+        put(fixes, relabelled())
+    elif case == "wrong-folder":
+        put(fixes, relabelled(), source="other-bot")
+    elif case == "wrong-name":
+        put(fixes, relabelled(), name=P2)
+    elif case == "broken":
+        put(fixes, relabelled())
+        (fixes / "desk-bot" / f"{P1}.md").write_text("没有包头\n", encoding="utf-8")
+    elif case == "not-a-folder":
+        fixes.write_text("不是目录\n", encoding="utf-8")
+    elif case == "empty":
+        fixes.mkdir()
+    else:  # 清单这类别的文件混在里面，多半是目录填错了
+        put(fixes, relabelled())
+        (fixes / "manifest.json").write_text("{}\n", encoding="utf-8")
+    target, report = tmp_path / "rebuilt", tmp_path / "report.json"
+    assert rebuild("--from", str(snap), "--to", str(target), "--corrections", str(fixes), "--fake", "--fake-embeddings",
+                   "--json", str(report)) == 2
+    assert "补包" in json.loads(report.read_text(encoding="utf-8"))["problems"][0]
+    assert not target.exists()
+
+
+def fixed_packet(**changes: object) -> str:
+    """P1 的补包（换了说话人），包头再改几栏：有这一栏的换掉，没有的加上。"""
+    packet = relabelled()
+    for name, value in changes.items():
+        packet, count = re.subn(rf"(?m)^{name}: .*$", f"{name}: {value}", packet, count=1)
+        if not count:
+            packet = packet.replace("\n---\n", f"\n{name}: {value}\n---\n", 1)
+    return packet
+
+
+def refused_before_building(snap: Path, tmp_path: Path, fixes: Path) -> str:
+    """带着这一份补包重建：建以前就停（2），新数据目录都不起。回说的那一句。"""
+    target, report = tmp_path / "rebuilt", tmp_path / "report.json"
+    assert rebuild("--from", str(snap), "--to", str(target), "--corrections", str(fixes), "--fake", "--fake-embeddings",
+                   "--json", str(report)) == 2
+    assert not target.exists()
+    (problem,) = json.loads(report.read_text(encoding="utf-8"))["problems"]
+    assert "补包" in problem and P1 in problem
+    return str(problem)
+
+
+@pytest.mark.parametrize("changes, name", [({"privacy": "private"}, "privacy"), ({"covers_to": "2026-11-02T23:30:00+08:00"}, "covers_to"),
+                                           ({"continues": P2}, "continues"), ({"covers_to": "2026-11-01T15:30:00+00:00"}, "covers_to")],
+                         ids=["privacy", "covers_to", "continues", "same-moment-other-zone"])
+def test_a_correction_may_not_change_the_header(mislabelled: World, tmp_path: Path, changes: dict, name: str) -> None:
+    """包头跟现行那一版比，除了第几版、打包时刻、实体，有一栏不一样就停、说是哪一栏：私密的改成能送模型的、分区换了、起止挪了，
+    谁看得到、送不送模型都跟着变。时刻连时区一起比：同一刻换成别的时区写，只写几点几分的行日期和时区照 covers_to 认，每句话都跟着挪。"""
+    assert name in refused_before_building(snapshot(mislabelled, tmp_path), tmp_path, put(tmp_path / "fixes", fixed_packet(**changes)))
+
+
+def test_a_correction_may_change_the_packing_time_and_entities(mislabelled: World, tmp_path: Path) -> None:
+    """第几版、打包时刻、实体本来就会变：照收。"""
+    fixes = put(tmp_path / "fixes", fixed_packet(created_at="2026-12-15T16:00:00+08:00", entities="[纸船比赛]"))
+    target = tmp_path / "rebuilt"
+    assert rebuild("--from", str(snapshot(mislabelled, tmp_path)), "--to", str(target), "--corrections", str(fixes), "--fake",
+                   "--fake-embeddings") == 0
+    assert q(target / "ledger" / "prod.db", "SELECT revision FROM packets WHERE packet_id = ? AND state = 'current'", P1) == [(2,)]
+
+
+@pytest.mark.parametrize("case", ["env", "domain", "no-raw"])
+def test_a_correction_the_intake_would_reject_is_named_before_building(mislabelled: World, tmp_path: Path, case: str) -> None:
+    """收件会拒的（env 写错、分区不认得、没有原话小节）：建以前就照收件那一套连登记表核完，说是哪个包，不白建一半。"""
+    if case == "no-raw":
+        packet = fixed_packet().split("## 原话")[0] + "## 附件\n"
+    else:
+        packet = fixed_packet(**({"env": "produ"} if case == "env" else {"domain": "[no-such-area]"}))
+    refused_before_building(snapshot(mislabelled, tmp_path), tmp_path, put(tmp_path / "fixes", packet))
+
+
+@pytest.mark.parametrize("env", ["prod", "test"])
+def test_a_correction_goes_to_the_library_its_env_names(mislabelled: World, tmp_path: Path, env: str) -> None:
+    """正式库、测试库有同一个包号：照包头 env 认库，只改那一个库的。"""
+    mislabelled.drop("inbox-test/desk-bot", chat("2026-11-01", "我：老周 9 点到仓库。").replace("env: prod", "env: test"))
+    mislabelled.intake()
+    target = tmp_path / "rebuilt"
+    fixes = put(tmp_path / "fixes", fixed_packet(env=env))
+    assert rebuild("--from", str(snapshot(mislabelled, tmp_path)), "--to", str(target), "--corrections", str(fixes), "--fake",
+                   "--fake-embeddings") in (0, 1)
+    found = {name: q(target / "ledger" / f"{name}.db", "SELECT max(revision) FROM packets WHERE packet_id = ? AND state = 'current'", P1)
+             for name in ("prod", "test")}
+    assert found == {name: [(2 if name == env else 1,)] for name in ("prod", "test")}
+
+
+def test_a_correction_shadowed_by_the_archive_stops(mislabelled: World, tmp_path: Path) -> None:
+    """快照归档里已经有同一版、内容不一样的（拍在收件归档了、还没转正的那一下）：收件当成收过了跳过，补包没收进去。收完比内容
+    的指纹，对不上就停（2：快照没换，再跑多少回都一样，要换编号）、说是哪个包，不说“补了 1 个”。"""
+    snap = snapshot(mislabelled, tmp_path)
+    (current,) = list((snap / "data" / "archive").rglob(f"{P1}.md"))
+    current.rename(current.with_name(f"{P1}.r1.md"))
+    current.write_text(fixed_packet().replace(BOT_LINE, f"我：{BOAT}。"), encoding="utf-8", newline="\n")
+    report = tmp_path / "report.json"
+    assert rebuild("--from", str(snap), "--to", str(tmp_path / "rebuilt"), "--corrections", str(put(tmp_path / "fixes", fixed_packet())),
+                   "--fake", "--fake-embeddings", "--json", str(report)) == 2
+    found = json.loads(report.read_text(encoding="utf-8"))
+    assert found["finished"] is False and P1 in found["problems"][0] and "内容" in found["problems"][0]
+
+
+def test_a_snapshot_file_that_cannot_be_read_now_is_not_blamed_on_the_corrections(mislabelled: World, tmp_path: Path) -> None:
+    """快照归档里现行那一版一时读不了（被别的程序占着）：算读写出错（5），再跑一回就过；话里不提补包，release.py 不会叫人换编号、
+    白丢一回建好的。测试里拿同名的目录顶着，读它一样是读不了。"""
+    snap = snapshot(mislabelled, tmp_path)
+    (current,) = list((snap / "data" / "archive").rglob(f"{P1}.md"))
+    current.unlink()
+    current.mkdir()
+    report = tmp_path / "report.json"
+    assert rebuild("--from", str(snap), "--to", str(tmp_path / "rebuilt"), "--corrections", str(put(tmp_path / "fixes", relabelled())),
+                   "--fake", "--fake-embeddings", "--json", str(report)) == 5
+    (problem,) = json.loads(report.read_text(encoding="utf-8"))["problems"]
+    assert "补包" not in problem and problem.startswith("读写出错（")  # 报错的名字各系统不一样：Windows 是 PermissionError，别的是 IsADirectoryError
+
+
+def withdraw_line(world: World, text: str, how: str) -> None:
+    """点名撤回 P1 里这一句，或者撤回靠它的那条事实（它的证据原句都标撤回）。"""
+    ledger = world.settings.library("prod").db_path
+    (sentence,) = q(ledger, "SELECT sentence_id FROM raw_sentences WHERE packet_id = ? AND text LIKE ?", P1, f"%{text}%")[0]
+    target = sentence if how == "sentence" else q(ledger, "SELECT fact_id FROM evidence WHERE sentence_id = ?", sentence)[0][0]
+    assert main(["withdraw", "--library", "prod", f"--{how}", target]) in (0, 1)
+
+
+@pytest.mark.parametrize("who", ["别的 Bot（投资）", "老周"])
+@pytest.mark.parametrize("how", ["sentence", "fact"])
+def test_a_withdrawn_line_does_not_come_back_when_its_speaker_changes(mislabelled: World, tmp_path: Path, how: str, who: str) -> None:
+    """主人单条撤回过的那一句，补包换了说话人：照包号加原话认，还是撤回的（D343）。建得完，撤回过的那条事实不重新抽，原话不发给模型。
+    同一份快照不带补包照常建，撤回也还在。"""
+    withdraw_line(mislabelled, BOAT, how)
+    snap = snapshot(mislabelled, tmp_path)
+    fixes = put(tmp_path / "fixes", chat("2026-11-01", "我：老周 9 点到仓库。", f"{who}：{BOAT}。", revision=2))
+    for target, extra, said_by in ((tmp_path / "rebuilt", ("--corrections", str(fixes)), who), (tmp_path / "plain", (), "我")):
+        assert rebuild("--from", str(snap), "--to", str(target), *extra, "--fake", "--fake-embeddings") in (0, 1)
+        ledger = target / "ledger" / "prod.db"
+        assert q(ledger, "SELECT speaker, withdrawn_at IS NOT NULL FROM raw_sentences WHERE packet_id = ? AND text LIKE ?", P1,
+                 f"%{BOAT}%") == [(said_by, 1)]
+        assert q(ledger, "SELECT count(*) FROM facts WHERE content LIKE ?", f"%{BOAT}%") == [(0,)]
+        assert q(target / "l3" / "l3.db", "SELECT count(*) FROM windows WHERE instr(input_text, ?) > 0", BOAT) == [(0,)]
+
+
+def stopped_on_withdrawn(snap: Path, target: Path, *packets: str) -> str:
+    """带着这几个补包重建（没给的不带）：收完、抽以前停下（2），结果库还没拷。回说的那一句。"""
+    report = target.with_suffix(".json")
+    extra = ("--corrections", str(put(target.with_suffix(".fixes"), *packets))) if packets else ()
+    assert rebuild("--from", str(snap), "--to", str(target), *extra, "--fake", "--fake-embeddings", "--json", str(report)) == 2
+    found = json.loads(report.read_text(encoding="utf-8"))
+    state = json.loads((target / "rebuild" / "state.json").read_text(encoding="utf-8"))
+    assert found["finished"] is False and state["caches"] is False and "packets" not in state["libraries"]["prod"]["done"]
+    (problem,) = found["problems"]
+    assert "撤回" in problem and BOAT not in problem
+    return str(problem)
+
+
+HOUSE = "我：老周 9 点到仓库。"
+TOUCHED = {
+    "no-full-stop": f"别的 Bot（投资）：{BOAT}",
+    "full-width": f"别的 Bot（投资）：{BOAT.replace('36', '３６')}。",
+    "one-more-space": f"别的 Bot（投资）：{BOAT.replace('36 张', '36  张')}。",
+    "marked-as-relayed": f"我：[转发 自 投资] {BOAT}。",
+}
+CUT = {
+    "two-in-one": [f"我：老周 9 点到仓库。{BOAT}。"],
+    "one-in-two": [HOUSE, "我：纸船比赛的 36 张报名表", "我：收齐了。"],
+    "dropped": [HOUSE],
+}
+
+
+@pytest.mark.parametrize("line", list(TOUCHED.values()), ids=list(TOUCHED))
+def test_a_withdrawn_line_the_correction_touches_up_stays_withdrawn(mislabelled: World, tmp_path: Path, line: str) -> None:
+    """撤回过的那一句，补包换说话人时顺手少个句号、全角数字、多个空格、加了转发标记：归一以后还是那一句，照样是撤回的，建得完，不发给模型。"""
+    withdraw_line(mislabelled, BOAT, "sentence")
+    fixes, target = put(tmp_path / "fixes", chat("2026-11-01", HOUSE, line, revision=2)), tmp_path / "rebuilt"
+    assert rebuild("--from", str(snapshot(mislabelled, tmp_path)), "--to", str(target), "--corrections", str(fixes), "--fake",
+                   "--fake-embeddings") in (0, 1)
+    assert q(target / "ledger" / "prod.db", "SELECT withdrawn_at IS NOT NULL FROM raw_sentences WHERE packet_id = ? AND revision = 2"
+             " AND text LIKE '%报名表%'", P1) == [(1,)]
+    assert q(target / "l3" / "l3.db", "SELECT count(*) FROM windows WHERE instr(input_text, '报名表') > 0") == [(0,)]
+
+
+@pytest.mark.parametrize("lines", list(CUT.values()), ids=list(CUT))
+def test_a_withdrawn_line_the_correction_cuts_up_still_stops(mislabelled: World, tmp_path: Path, lines: list[str]) -> None:
+    """撤回过的那一句，补包把它和别的并成一句、拆成两句，或者删掉了：认不出哪句是它。照包号、时刻、原话数撤回的，快照里撤回了几句，新账本里
+    就得还有几句撤回着，少一句就停。"""
+    withdraw_line(mislabelled, BOAT, "sentence")
+    problem = stopped_on_withdrawn(snapshot(mislabelled, tmp_path), tmp_path / "rebuilt", chat("2026-11-01", *lines, revision=2))
+    assert f"{P1} 1 句" in problem and "补包" in problem
+
+
+def test_a_withdrawn_line_hidden_by_another_speaker_s_changed_line_stops(world: World, tmp_path: Path) -> None:
+    """同一句老周也说过、没撤回：撤回的那句改成了老周说的，认不出哪句是哪句（他自己说的不动），他那句又动了一个标点，没撤回的一进一出
+    数对上了。照撤回的数，还是少一句，停。"""
+    deliver(world, chat("2026-11-01", f"我：{BOAT}。", f"老周：{BOAT}。"))
+    fake_round()
+    withdraw_line(world, BOAT, "sentence")
+    problem = stopped_on_withdrawn(snapshot(world, tmp_path), tmp_path / "rebuilt",
+                                   chat("2026-11-01", f"老周：{BOAT}。", f"老周：{BOAT}！", revision=2))
+    assert f"{P1} 1 句" in problem
+
+
+def test_a_line_withdrawn_in_an_older_revision_is_not_brought_back(world: World, tmp_path: Path) -> None:
+    """第 1 版里撤回过、现行的第 2 版里已经没有的那句，补包（第 3 版）又带回来：说话人换没换都认得出，还是撤回的。第 1 版彻底删除了、撤回
+    清单又是以前的代码导的（没记“不分是谁说的”那一条）：没得比，照撤回了的话的指纹（不带说话人）认出来，停。"""
+    from javmem.raw import sentence_hash
+
+    deliver(world, chat("2026-11-01", HOUSE, f"我：{BOAT}。"))
+    fake_round()
+    withdraw_line(world, BOAT, "sentence")
+    deliver(world, chat("2026-11-01", HOUSE, revision=2))
+    fake_round()
+    snap = snapshot(world, tmp_path)
+    for name, line in (("changed", BOT_LINE), ("as-it-was", f"我：{BOAT}。")):
+        assert rebuild("--from", str(snap), "--to", str(tmp_path / name), "--corrections",
+                       str(put(tmp_path / f"{name}-fixes", chat("2026-11-01", HOUSE, line, revision=3))), "--fake", "--fake-embeddings") in (0, 1)
+        assert q(tmp_path / name / "ledger" / "prod.db", "SELECT withdrawn_at IS NOT NULL FROM raw_sentences WHERE packet_id = ?"
+                 " AND revision = 3 AND text LIKE ?", P1, f"%{BOAT}%") == [(1,)]
+    assert main(["purge", "--library", "prod", "--packet", P1, "--revision", "1", "--yes"]) == 0
+    (tmp_path / "later").mkdir()
+    old = snapshot(world, tmp_path / "later")
+    path = old / "exports" / "withdrawals-prod.json"
+    records = json.loads(path.read_text(encoding="utf-8"))
+    records["sentences"] = [one for one in records["sentences"] if one["sentence_hash"] == sentence_hash("我", f"{BOAT}。")]
+    path.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
+    assert f"{P1} 1 句" in stopped_on_withdrawn(old, tmp_path / "purged", chat("2026-11-01", HOUSE, BOT_LINE, revision=3))
+
+
+def test_a_lost_withdrawal_without_corrections_does_not_blame_them(mislabelled: World, tmp_path: Path) -> None:
+    """没带补包、撤回没照上的（这里从快照的导出里抠掉那一条）：照样停，话里不提补包，release.py 不会叫人“改好补包”。"""
+    withdraw_line(mislabelled, BOAT, "sentence")
+    snap = snapshot(mislabelled, tmp_path)
+    path = snap / "exports" / "withdrawals-prod.json"
+    records = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**records, "sentences": []}, ensure_ascii=False), encoding="utf-8")
+    assert "补包" not in stopped_on_withdrawn(snap, tmp_path / "rebuilt")
+
+
+def test_lines_withdrawn_elsewhere_do_not_stop_the_corrections(world: World, tmp_path: Path) -> None:
+    """撤回的那一句说话人没改，别人说过一字不差的话也在（只撤回了一个人的）：不算回来，照常收补包，撤回的还是撤回的。"""
+    deliver(world, chat("2026-11-01", "我：老周 9 点到仓库。", "老周：老周 9 点到仓库。", f"我：{BOAT}。"))
+    fake_round()
+    ledger = world.settings.library("prod").db_path
+    sentence = q(ledger, "SELECT sentence_id FROM raw_sentences WHERE packet_id = ? AND speaker = '我' AND text LIKE '%仓库%'", P1)[0][0]
+    assert main(["withdraw", "--library", "prod", "--sentence", sentence]) in (0, 1)
+    fixes = put(tmp_path / "fixes", chat("2026-11-01", "我：老周 9 点到仓库。", "老周：老周 9 点到仓库。", BOT_LINE, revision=2))
+    target = tmp_path / "rebuilt"
+    assert rebuild("--from", str(snapshot(world, tmp_path)), "--to", str(target), "--corrections", str(fixes), "--fake",
+                   "--fake-embeddings") in (0, 1)
+    assert q(target / "ledger" / "prod.db", "SELECT speaker, withdrawn_at IS NOT NULL FROM raw_sentences WHERE packet_id = ? AND revision = 2"
+             " AND text LIKE '%仓库%' ORDER BY line_no", P1) == [("我", 1), ("老周", 0)]
+
+
+# ---------- Bot 又说了撤回过的话（D343、D354，javmem.repeats）：整本重建以后和原来一样 ----------
+
+
+SAID = "青柚那批瓷砖 12 月 9 日到港，一共 83 箱。"
+LOOSE = "青柚那批瓷砖12月9日到港, 一共83箱"
+P5 = "2026-11-05_2330_desk-bot"
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch):  # noqa: ANN201
+    """编的钟：收件、撤回、重建都照它。"""
+    state = {"now": "2026-11-01T23:40:00+08:00"}
+    monkeypatch.setattr(Settings, "now", lambda self: datetime.fromisoformat(state["now"]))
+    return lambda moment: state.update(now=f"2026-{moment}:00+08:00")
+
+
+def lines_of(ledger: Path) -> list[tuple]:
+    """那句话现在在哪几个包里（没撤回的包）、谁说的、撤回了没有。"""
+    return q(ledger, "SELECT s.packet_id, s.speaker, s.withdrawn_at IS NOT NULL FROM raw_sentences AS s JOIN packets AS p ON p.packet_id = s.packet_id"
+             " AND p.revision = s.revision WHERE s.text LIKE '%83%' AND p.withdrawn_at IS NULL ORDER BY s.packet_id, s.seq")
+
+
+def traces_of(ledger: Path) -> list[tuple]:
+    """挡 Bot 又说的每一句，最后一行留痕怎么写的。"""
+    return q(ledger, "SELECT item_id, trusted, basis, created_at FROM audit_log AS a WHERE check_kind = 'withdrawn_repeat' AND NOT EXISTS (SELECT 1"
+             " FROM audit_log AS b WHERE b.item_id = a.item_id AND b.check_kind = a.check_kind AND b.audit_id > a.audit_id) ORDER BY item_id")
+
+
+@pytest.mark.parametrize("how", ["packet", "sentence"])
+def test_a_snapshot_from_before_the_fingerprints_gets_them(world: World, tmp_path: Path, clock, how: str) -> None:  # noqa: ANN001
+    """老代码的快照：撤回过、只有给引用行比的那种指纹，Bot 换了标点又说的那句当时没挡。重建时趁快照里还有原文，把指纹补上：收的时候就挡下，
+    写不成事实，留痕。正式库头一回换上去走的就是这条路。"""
+    deliver(world, chat("2026-11-01", f"我：{SAID}", "我：老周 9 点到仓库。"), chat("2026-11-03", f"desk-bot：{LOOSE}", "我：样品下周寄出。"))
+    fake_round()
+    ledger = world.settings.library("prod").db_path
+    clock("11-02T08:00")
+    assert main(["withdraw", "--library", "prod", *(("--packet", P1) if how == "packet" else ("--sentence", f"{P1}#1.1.1"))]) == 0
+    old_code(world, "UPDATE raw_sentences SET withdrawn_at = NULL WHERE packet_id = '2026-11-03_2330_desk-bot'",
+             "DELETE FROM withdrawn_sentences WHERE packet_id = '2026-11-03_2330_desk-bot'")
+    clock("11-06T08:00")
+    snap, target = snapshot(world, tmp_path), tmp_path / "rebuilt"
+    path = snap / "exports" / "withdrawals-prod.json"
+    records = json.loads(path.read_text(encoding="utf-8"))
+    records["texts"] = [{"key_hash": one["key_hash"], "cause": one["cause"]} for one in records["texts"] if ":" not in one["key_hash"]]
+    path.write_text(json.dumps(records, ensure_ascii=False), encoding="utf-8")
+    old_code(World(snap / "data", world.settings), "DELETE FROM withdrawn_texts WHERE instr(key_hash, ':') > 0")
+    assert (P3, "desk-bot", 0) in lines_of(ledger)
+    clock("11-07T08:00")
+    assert rebuild("--from", str(snap), "--to", str(target), "--fake", "--fake-embeddings") in (0, 1)
+    there = target / "ledger" / "prod.db"
+    assert (P3, "desk-bot", 1) in lines_of(there) and [row[:2] for row in traces_of(there)] == [(f"{P3}#1.1.1", "blocked")]
+    assert q(there, "SELECT content FROM facts WHERE content LIKE '%83%'") == []
+    assert "83 箱" not in "".join(path.read_text(encoding="utf-8") for path in (target / "rebuild").glob("*.json"))
+
+
+def old_code(world: World, *statements: str) -> None:
+    """把账本改成老代码留下的样子。"""
+    conn = sqlite3.connect(world.data / "ledger" / "prod.db")
+    with conn:
+        for statement in statements:
+            conn.execute(statement)
+    conn.close()
+
+
+def test_the_traces_survive_a_rebuild(world: World, tmp_path: Path, clock) -> None:  # noqa: ANN001
+    """挡下的几句（整包撤回的、点名撤回的，连同跟着标上的）在新账本里靠记录标上：留痕照记录补上，巡检还报，时刻、原因都一样；解除撤回还放得
+    回来。换过一回再重建一回，也一样。"""
+    other = "松岚的合同周五以前要寄给客户，一共 83 页。"
+    deliver(world, chat("2026-11-01", f"我：{SAID}"), chat("2026-11-02", f"我：{other}"))
+    fake_round()
+    clock("11-03T08:00")
+    assert main(["withdraw", "--library", "prod", "--packet", P1]) == 0
+    assert main(["withdraw", "--library", "prod", "--sentence", f"{P2}#1.1.1"]) == 0
+    clock("11-03T23:40")
+    deliver(world, chat("2026-11-03", f"别的 Bot（投资）：{SAID}", f"desk-bot：收到，{SAID[:-1]}，我盯着。", f"desk-bot：{other}"))
+    fake_round()
+    source, clock_now = world.data, "11-05T08:00"
+    for name in ("once", "twice"):
+        clock(clock_now)
+        ledger = source / "ledger" / "prod.db"
+        before = lines_of(ledger), traces_of(ledger), q(ledger, "SELECT kind, packet_id, detail FROM patrol_warnings WHERE kind = 'withdrawn_repeat'")
+        assert [row[2] for row in before[0]] == [1, 1, 1, 1] and [row[0] for row in before[1]] == [f"{P3}#1.1.1", f"{P3}#1.3.1"]
+        assert main(["patrol", "--ack-kind", "daily_gap"]) == 0
+        snap, target = tmp_path / f"snap-{name}", tmp_path / name
+        assert main(["backup", "--to", str(snap)]) == 0
+        assert rebuild("--from", str(snap), "--to", str(target), "--fake", "--fake-embeddings") in (0, 1)
+        there = target / "ledger" / "prod.db"
+        assert (lines_of(there), traces_of(there), q(there, "SELECT kind, packet_id, detail FROM patrol_warnings WHERE kind = 'withdrawn_repeat'")) \
+            == before
+        source, clock_now = target, "11-06T08:00"
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setenv("JAVMEM_DATA_DIR", str(target))
+            if name == "twice":
+                clock("11-07T08:00")
+                assert main(["withdraw", "--library", "prod", "--undo", "--packet", P1]) == 0
+                assert [row[2] for row in lines_of(there) if row[0] == P3] == [0, 0, 1]
+                assert [row[1] for row in traces_of(there)] == ["released", "blocked"]
+
+
+def said_again(revision: int, *lines: str) -> str:
+    """11 月 2 日撤回以后又说的一包，4 日又发一版。"""
+    from helpers import build_packet
+
+    body = "## 原话 · 10:30–10:59\n" + "".join(f"- [10:{30 + at}] {line}\n" for at, line in enumerate(lines))
+    return build_packet(stamp="2026-11-02_2340", created_at=f"2026-11-0{2 * revision}T23:40:00+08:00", covers_from="2026-11-02T00:00:00+08:00",
+                        covers_to="2026-11-02T23:30:00+08:00", body=body, **({"revision": revision} if revision > 1 else {}))
+
+
+@pytest.mark.parametrize("how", ["packet", "sentence"])
+@pytest.mark.parametrize(("day", "blocked"), [(3, 0), (5, 1)])
+def test_words_only_a_middle_version_had(world: World, tmp_path: Path, clock, how: str, day: int, blocked: int) -> None:  # noqa: ANN001
+    """撤回以后老周又说了那句，他那一包第 2 版里又没有了：第 2 版以前 Bot 说的还算数，以后说的挡下。重建是一版一版地收：收到第 1 版时，后来挡下的
+    也放回来了，都收完再认一遍；不停在半路，原地再跑一回也一样。"""
+    deliver(world, chat("2026-11-01", f"我：{SAID}", HOUSE))
+    clock("11-02T08:00")
+    assert main(["withdraw", "--library", "prod", *(("--packet", P1) if how == "packet" else ("--sentence", f"{P1}#1.1.1"))]) == 0
+    arriving = {2: said_again(1, f"老周：{SAID}", HOUSE), day: chat(f"2026-11-0{day}", f"desk-bot：{SAID}"), 4: said_again(2, HOUSE)}
+    for received in sorted(arriving):
+        clock(f"11-0{received}T23:45")
+        deliver(world, arriving[received])
+    before = lines_of(world.settings.library("prod").db_path)
+    assert before[-1] == (P3 if day == 3 else P5, "desk-bot", blocked)
+    same_after_a_rebuild(world, tmp_path, clock, before)
+
+
+def same_after_a_rebuild(world: World, tmp_path: Path, clock, before: list[tuple]) -> None:  # noqa: ANN001
+    clock("11-06T08:00")
+    snap, target = snapshot(world, tmp_path), tmp_path / "rebuilt"
+    for _ in range(2):  # 原地再跑一回也一样
+        assert rebuild("--from", str(snap), "--to", str(target), "--fake", "--fake-embeddings") in (0, 1)
+        assert lines_of(target / "ledger" / "prod.db") == before
+
+
+@pytest.mark.parametrize(("withdrawn", "blocked"), [("after-it-was-dropped", 1), ("before-it-was-dropped", 0)])
+def test_the_rebuild_takes_the_moment_from_the_old_ledger(world: World, tmp_path: Path, clock, withdrawn: str, blocked: int) -> None:  # noqa: ANN001
+    """老周那一包第 1 版里有那句、3 日收到的第 2 版里没有了。4 日才撤回主人那一包：那会儿没什么好记的，Bot 5 日说的挡下；重建时从头就认得那句，
+    不能把换版本的时刻当成重建的这一刻，把它放回来。反过来，2 日就撤回了、用老代码收的（没记那一刻）：Bot 3 日早上说的，那会儿还算数。"""
+    deliver(world, chat("2026-11-01", f"我：{SAID}", HOUSE))
+    first = withdrawn == "before-it-was-dropped"
+    for moment in ("11-02T08:00", "11-02T23:45", "11-03T23:45", "11-04T08:00"):
+        clock(moment)
+        if moment == ("11-02T08:00" if first else "11-04T08:00"):
+            assert main(["withdraw", "--library", "prod", "--packet", P1]) == 0
+        elif moment == "11-02T23:45":
+            deliver(world, said_again(1, f"老周：{SAID}", HOUSE))
+        elif moment == "11-03T23:45":
+            if first:
+                deliver(world, chat("2026-11-03", f"desk-bot：{SAID}"))
+            deliver(world, said_again(2, HOUSE))
+    clock("11-05T23:45")
+    if first:
+        old_code(world, "DELETE FROM withdrawn_texts WHERE key_hash LIKE 'was:%'")
+    else:
+        deliver(world, chat("2026-11-05", f"desk-bot：{SAID}"))
+    before = lines_of(world.settings.library("prod").db_path)
+    assert before[-1] == (P3 if first else P5, "desk-bot", blocked)
+    same_after_a_rebuild(world, tmp_path, clock, before)
+
+
+@pytest.mark.parametrize("how", ["packet", "sentence"])
+def test_a_correction_that_gives_a_blocked_line_to_him_is_followed(world: World, tmp_path: Path, clock, how: str) -> None:  # noqa: ANN001
+    """挡下的那句，补包说其实是主人说的（打包时标错了人）：照主人说的算，建得完。反过来，写成“我”、其实是别的 Bot 说的那句改对了：挡下。"""
+    deliver(world, chat("2026-11-01", f"我：{SAID}", HOUSE))
+    clock("11-02T08:00")
+    assert main(["withdraw", "--library", "prod", *(("--packet", P1) if how == "packet" else ("--sentence", f"{P1}#1.1.1"))]) == 0
+    clock("11-03T23:40")
+    for who, right, blocked in (("别的 Bot（投资）", "我", 0), ("我", "别的 Bot（投资）", 1)):
+        deliver(world, chat("2026-11-03", f"{who}：{SAID}", revision=1 + blocked))
+        assert lines_of(world.settings.library("prod").db_path)[-1] == (P3, who, 1 - blocked)
+        snap, target = tmp_path / f"snap{blocked}", tmp_path / f"rebuilt{blocked}"
+        assert main(["backup", "--to", str(snap)]) == 0
+        fixes = put(tmp_path / f"fixes{blocked}", chat("2026-11-03", f"{right}：{SAID}", revision=2 + blocked))
+        assert rebuild("--from", str(snap), "--to", str(target), "--corrections", str(fixes), "--fake", "--fake-embeddings") in (0, 1)
+        assert lines_of(target / "ledger" / "prod.db")[-1] == (P3, right, blocked)
+
+
+def test_resuming_with_other_corrections_is_refused(mislabelled: World, tmp_path: Path) -> None:
+    """建到一半（封顶、到点）再跑：补包要跟第一回一模一样，换了字、少给了都停；一样的接着建完。"""
+    snap = snapshot(mislabelled, tmp_path)
+    fixes = put(tmp_path / "fixes", relabelled())
+    target, report = tmp_path / "rebuilt", tmp_path / "report.json"
+    common = ("--from", str(snap), "--to", str(target), "--fake", "--fake-embeddings", "--json", str(report))
+    assert rebuild(*common, "--corrections", str(fixes), "--dry-run") == 1
+    assert rebuild(*common) == 2 and "补包" in json.loads(report.read_text(encoding="utf-8"))["problems"][0]
+    changed = put(tmp_path / "changed", relabelled().replace("9 点", "10 点"))
+    assert rebuild(*common, "--corrections", str(changed)) == 2
+    assert rebuild(*common, "--corrections", str(fixes)) == 0
+    assert q(target / "ledger" / "prod.db", "SELECT revision FROM packets WHERE packet_id = ? AND state = 'current'", P1) == [(2,)]
+
+
+def test_a_rebuild_after_the_swap_keeps_the_corrections(mislabelled: World, tmp_path: Path) -> None:
+    """换上以后补包就在归档里，是现行的：以后拍快照整本重建（退回去、下一回换版）不用再给补包，也不会变回“我”。"""
+    snap = snapshot(mislabelled, tmp_path)
+    fixes = put(tmp_path / "fixes", relabelled())
+    final = tmp_path / "final"
+    assert rebuild("--from", str(snap), "--to", str(final), "--corrections", str(fixes), "--fake", "--fake-embeddings") == 0
+    assert main(["release", "swap", "--with", str(final), "--park", str(tmp_path / "park"), "--snapshot", str(snap)]) == 0
+    later = tmp_path / "later"
+    assert main(["backup", "--to", str(later)]) == 0
+    again = tmp_path / "again"
+    assert rebuild("--from", str(later), "--to", str(again), "--fake", "--fake-embeddings") == 0
+    assert q(again / "ledger" / "prod.db", "SELECT revision, state FROM packets WHERE packet_id = ? ORDER BY revision", P1) \
+        == [(1, "superseded"), (2, "current")]

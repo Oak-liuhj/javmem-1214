@@ -167,7 +167,7 @@ identities:
 
 | `kind` | 多带 | 说明 |
 | --- | --- | --- |
-| `fact` | `fact: {subject, attribute, value, frozen}` | 主体、属性、值、是否冻结。`subject` 是 `{id, name}`。被替代了的事实另带 `superseded_by`、`superseded_at`：替代它的那条和被替代的时间。`memory_search` 默认只返回现行的，`include_history` 打开时才带上被替代的 |
+| `fact` | `fact: {subject, attribute, value, frozen}` | 主体、属性、值、是否冻结。`subject` 是 `{id, name}`。被替代了的事实另带 `superseded_by`、`superseded_at`：替代它的那条和被替代的时间；`superseded_by` 是它自己的编号的，是主人定过它不算，没有别的一条可查。`memory_search` 默认只返回现行的，`include_history` 打开时才带上被替代的 |
 | `relation` | `relation: {subject, type, object, state, pause_condition, replaces, superseded_by}` | `type` 是关系名。`state` 是现在的状态：`active` 生效、`paused` 暂停、`ended` 已结束。`pause_condition` 是等什么条件，不是暂停时写 `null`。生效时间在将来的关系也算 `active`，调用方对照 `as_of` 说“从某天起” |
 | `raw` | `extraction`、`quoted`，可选 `context` | 见 5.5 和第 9 节 |
 
@@ -658,7 +658,7 @@ identities:
 | `entity` | 同 5.2 |
 | `range` | `{from, to}`，这次实际查的时间段 |
 | `items[].at` | 这一条排在什么时间。事实是发生时间，关系是开始或结束的时间。时间不知道时用最早证据的 `said_at` |
-| `items[].change` | 只有关系有：`started` 开始、`paused` 暂停、`ended` 结束。一条关系在这段时间里又开始又结束，就出现两条，`id` 相同 |
+| `items[].change` | 只有关系有：`started` 开始、`paused` 暂停、`ended` 结束。一条关系在这段时间里又开始又结束，就出现两条，`id` 相同。说好哪天开始、没到那天就换了人或者不算了的，没有开始过，只有 `ended` 这一条，排在换掉那天，`content` 里写着本来定的哪天 |
 
 按事情发生的时间排，不按包到的时间排。晚到的旧消息排在它说的那个时间。被替代的事实也在时间线里（这是看历史的），`fact` 里写明 `superseded_by`、`superseded_at`；同一个时间先写结束的、再写开始的，事实排在后面。
 

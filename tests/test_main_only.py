@@ -13,9 +13,13 @@ site-packages（第三方的包从那儿来，和 d187_search 一样）。走一
 
 from __future__ import annotations
 
+import ast
+import hashlib
 import json
 import os
+import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import sysconfig
@@ -83,7 +87,9 @@ work = Path(sys.argv[1])
 (work / "logs").mkdir()
 qalog._check_place(work, "logs/query-log.jsonl")
 backup._repo_check(work / "stage", "暂存")
-print(json.dumps(sorted(name for name in sys.modules if name.split(".")[:2] == ["javmem", "scoring"])))
+import javmem
+print(json.dumps({"loaded": sorted(name for name in sys.modules if name.split(".")[:2] == ["javmem", "scoring"]),
+                  "extra": javmem.EXTRA is not None}))
 """
 
 
@@ -141,13 +147,81 @@ def test_every_module_imports_with_only_src() -> None:
     assert found["extra"] is None  # 没接上别的什么
 
 
-def test_checking_the_repo_does_not_load_the_scoring_package(tmp_path: Path) -> None:
+@pytest.mark.parametrize("both", [False, True])
+def test_checking_the_repo_does_not_load_the_scoring_package(tmp_path: Path, both: bool) -> None:
     """减肥块 1 审阅低 2：问答日志每记一条都核一遍“不在仓库里”（qalog._check_place），备份核暂存、输出也是（backup._repo_check）。
-    原来两处都在函数里从 javmem.scoring.run 拿 inside_repo：常驻程序记第一条就把打分那一家（十个模块）载进来；打分以后搬走，
-    要走到那一步才炸，上面“每个模块单独 import”拦不住。现在都在模块开头从 javmem.config 拿。"""
-    done = run_only_src("-c", NO_SCORING, str(tmp_path))
+    原来两处都在函数里从 javmem.scoring.run 拿 inside_repo：常驻程序记第一条就把打分那一家（十个模块）载进来。现在都在模块开头
+    从 javmem.config 拿。打分搬进了额外那一份（块 6）：只装 src 的，走到这里再 import 它就炸；两半都装的（开发机），也不许载。"""
+    env = only_src_env()
+    if both:
+        env["PYTHONPATH"] = os.pathsep.join([str(SRC), str(SRC.parent / "extra" / "src"), SITE])
+    done = subprocess.run([sys.executable, "-S", "-X", "utf8", "-c", NO_SCORING, str(tmp_path)], env=env, cwd=str(SRC.parent),
+                          capture_output=True, encoding="utf-8", errors="replace", check=False)
     assert done.returncode == 0, done.stdout + done.stderr
-    assert json.loads(done.stdout.strip().splitlines()[-1]) == []
+    assert json.loads(done.stdout.strip().splitlines()[-1]) == {"loaded": [], "extra": both}
+
+
+# 主包里提到额外那一份的模块，全在这张单子上（文件 → 模块）。都是有意留的口子：用到才 import，没装的就说没装、绕过去，或者只给类型
+# 检查看。要加一处，先想好只装主包时怎么办，再写进来；拿掉了就从这里删
+EXTRA_DOORS: dict[str, set[str]] = {
+    "javmem/backup.py": {"javmem.side.store", "javmem.side.sweep", "javmem.side.witness"},  # 恢复核对：接上了才扫支线
+    "javmem/cli.py": {"javmem.extra_commands", "javmem.pipeline.prer"},  # 挂命令：接上了才挂；prer 只在选了那两版提示词时
+    "javmem/pipeline/batch.py": {"javmem.pipeline.quotes"},
+    "javmem/pipeline/extract.py": {"javmem.pipeline.prer"},
+    "javmem/pipeline/normalize.py": {"javmem.pipeline.normalize_mail"},
+    "javmem/pipeline/precheck.py": {"javmem.pipeline.precheck_run"},
+    "javmem/pipeline/recheck.py": {"javmem.pipeline.recheck_run"},
+    "javmem/pipeline/window.py": {"javmem.pipeline.window_mail"},
+    "javmem/samecheck.py": {"javmem.samecheck_run"},
+    "javmem/schedule/cli.py": {"javmem.schedule.cron", "javmem.schedule.moved"},
+    "javmem/versions.py": {"javmem.pipeline.prer"},
+    "javmem/withdraw.py": {"javmem.side", "javmem.side.hook"},
+}
+
+
+def half_modules(base: Path) -> set[str]:
+    """一半里有哪些模块（包写成包名）。"""
+    found = set()
+    for path in (base / "javmem").rglob("*.py"):
+        parts = path.relative_to(base).with_suffix("").parts
+        found.add(".".join(parts[:-1] if parts[-1] == "__init__" else parts))
+    return found
+
+
+def extra_mentions() -> dict[str, set[str]]:
+    """src/javmem 每个文件、每一层（连函数里的、只给类型检查看的）的 import，连同 import_module("javmem.…") 那样写成字的，
+    指到只在额外那一份里有的模块的。"""
+    main, extra = half_modules(SRC), half_modules(SRC.parent / "extra" / "src")
+    assert len(main) > 100 and len(extra) > 50 and not main & extra  # 找对了目录，两半没有同名的
+    found: dict[str, set[str]] = {}
+    for path in sorted((SRC / "javmem").rglob("*.py")):
+        file = path.relative_to(SRC).as_posix()
+        module = ".".join(path.relative_to(SRC).with_suffix("").parts).removesuffix(".__init__")
+        package = module if path.name == "__init__.py" else module.rpartition(".")[0]
+        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                base = ".".join(package.split(".")[:len(package.split(".")) - node.level + 1]) if node.level else ""
+                source = ".".join(one for one in (base, node.module) if one)
+                names = [source, *(f"{source}.{alias.name}" for alias in node.names)]
+            elif (isinstance(node, ast.Constant) and isinstance(node.value, str)
+                  and re.fullmatch(r"javmem(\.[A-Za-z_]\w*)+", node.value)):
+                names = [node.value]
+            else:
+                continue
+            for name in names:
+                while name and name not in main | extra:
+                    name = name.rpartition(".")[0]
+                if name in extra:
+                    found.setdefault(file, set()).add(name)
+    return found
+
+
+def test_the_main_package_reaches_the_extra_half_only_through_the_listed_doors() -> None:
+    """只装主包的地方（正式库）没有额外那一份：主包里哪一处没想好就 import 它，走到那里才炸（常驻查询起不来、查询回 500），
+    上面“每个模块单独 import”和跑一圈都不一定走得到。这里静态地扫：和单子一处不差，多了少了都红。"""
+    assert extra_mentions() == EXTRA_DOORS
 
 
 def test_the_loop_search_tool_only_needs_src() -> None:
@@ -379,12 +453,33 @@ def test_a_new_revision_of_a_mail_packet_with_a_withdrawn_sentence_is_received_w
     imported = bare("withdraw", "--library", "prod", "--import", str(records), JAVMEM_GRAPH_SYNC="off")
     assert imported.returncode == 1, imported.stdout + imported.stderr
     assert f"撤回记录里有邮件包里的单句（{MAIL}），这台没装邮件那一半" in imported.stderr
+    # message_id 空的（迁移 0011 以前撤的）、没有这一栏的（更老的导出）也照包号挡（审阅减肥块 4 低 4）
+    exported = json.loads(records.read_text(encoding="utf-8"))
+    for how in ("blank", "missing"):
+        for item in exported["sentences"]:
+            if how == "blank":
+                item["message_id"] = ""
+            else:
+                item.pop("message_id", None)
+        records.write_text(json.dumps(exported, ensure_ascii=False), encoding="utf-8")
+        imported = bare("withdraw", "--library", "prod", "--import", str(records), JAVMEM_GRAPH_SYNC="off")
+        assert imported.returncode == 1, (how, imported.stdout + imported.stderr)
+        assert f"撤回记录里有邮件包里的单句（{MAIL}），这台没装邮件那一半" in imported.stderr, how
     assert world.rows("SELECT count(*) FROM raw_sentences WHERE withdrawn_at IS NOT NULL")[0][0] == before
+
+    # 归档读不了的那一回没找成：警告留着、那一行照旧没标；放回来再撤一回才补上、才关（审阅减肥块 4 低 1）
+    unmarked = "SELECT count(*) FROM patrol_warnings WHERE kind = 'followers_unmarked' AND resolved_at IS NULL"
+    aside = archived.with_name(archived.name + ".aside")
+    archived.rename(aside)
+    assert joined_main(["withdraw", "--library", "prod"]) == 0
+    assert world.rows(quoted, MAIL)[0][0] is None
+    assert world.rows(unmarked)[0][0] == 1
+    aside.rename(archived)
 
     # 两半都装的地方随便撤回一回（不写目标）就补上（审阅减肥块 3 低 2）：旧信那一行标上撤回，警告关了
     assert joined_main(["withdraw", "--library", "prod"]) == 0
     assert world.rows(quoted, MAIL)[0][0] is not None
-    assert world.rows("SELECT count(*) FROM patrol_warnings WHERE kind = 'followers_unmarked' AND resolved_at IS NULL")[0][0] == 0
+    assert world.rows(unmarked)[0][0] == 0
 
 
 
@@ -432,12 +527,20 @@ def no_schedule_half(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "javmem.schedule.cron", None)
 
 
+UNKNOWN_SAYS = "这里只装了主包，认不出这个数据目录是从那里搬过来的还是拷来的，不动它们"
+
+
+def remove_here(log_dir: Path) -> str:
+    """只装 src 碰上别处装的，几句话里给的那条路（从这边 remove --log-dir 这边的日志目录 --yes）。"""
+    return f"javmem schedule remove --log-dir {subprocess.list2cmdline([str(log_dir)])} --yes"
+
+
 def test_a_moved_data_dir_leaves_the_old_tasks_alone_with_only_src(world: World, tmp_path: Path, files: dict[str, Path],
                                                                    fixed: Path, no_schedule_half: None) -> None:
-    """只装 src：installed.json 记着的是别处装的（这里是整个搬过来的），认不出是搬过来的还是拷来的，当别处装的、一条不碰：
-    install 碰上同名的拒装（报 2），status 说没装上（报 1），start 说这边没装（报 2），remove 不拿。照 deploy.md 第 5 节从这边
-    remove --log-dir 这边的日志目录 --yes 拿掉原来那几条，再 install 就装上了，最后只有一套。同一个目录换个写法装的照旧是这里
-    装的（test_m29_schedule 里那几条，只装 src 也过）。"""
+    """只装 src：installed.json 记着的是别处装的（这里是整个搬过来的），认不出是搬过来的还是拷来的，当别处装的、一条不碰。
+    话照实说（审阅减肥块 4 低 5）：那几条还在的时候 install、remove、start 报 2，status 多报一条，都说 installed.json 记着的是
+    哪个数据目录装的、这里认不出，给从这边 remove --log-dir 这边的日志目录 --yes 那条路；照做拿掉原来那几条，再 install 就装上，
+    最后只有一套。同一个目录换个写法装的照旧是这里装的（test_m29_schedule 里那几条，只装 src 也过）。"""
     from javmem.schedule.cli import moved_half
     from javmem.schedule.windows import source_for
 
@@ -451,25 +554,82 @@ def test_a_moved_data_dir_leaves_the_old_tasks_alone_with_only_src(world: World,
     new_data.parent.mkdir()
     shutil.move(str(world.settings.data_dir), str(new_data))
     here = replace(world.settings, data_dir=new_data)
+    log_dir = new_data / "logs" / "schedule"
+    there = json.loads((log_dir / "installed.json").read_text(encoding="utf-8"))["data_dir"]
     before = {name: task.source for name, task in fake.tasks.items()}
     assert before == {"javmem-embed": "", "round": old, "patrol": old}
 
     code, said = install(here, plan, fake, "--yes")
-    assert code == 2 and any("同名、是另一个数据目录装的" in line for line in said), said
+    text = "\n".join(said)
+    assert code == 2 and UNKNOWN_SAYS in text and remove_here(log_dir) in text and f"是 {there} 装的" in text, said
+    assert "拒装，一条都没动" in text and "installed.json 没跟过来" not in text, said
     code, said = _command(here, fake, "status")
-    assert code == 1 and "没装上" in "\n".join(said), said
+    problems = json.loads(said[0])["problems"]
+    assert code == 1 and any(UNKNOWN_SAYS in line and remove_here(log_dir) in line for line in problems), problems
     code, said = _command(here, fake, "start")
-    assert code == 2 and any("没有这个数据目录装的 round" in line for line in said), said
+    assert code == 2 and UNKNOWN_SAYS in "\n".join(said), said
     code, said = _command(here, fake, "remove")
-    assert code == 0 and fake.deleted == [], said
+    assert code == 2 and UNKNOWN_SAYS in "\n".join(said) and fake.deleted == [], said
     assert {name: task.source for name, task in fake.tasks.items()} == before
 
-    code, said = _command(here, fake, "remove", log_dir=str(new_data / "logs" / "schedule"))
+    code, said = _command(here, fake, "remove", log_dir=str(log_dir))
     assert code == 0 and sorted(fake.deleted) == ["patrol", "round"], said
     code, said = install(here, plan, fake, "--yes")
     assert code == 0, said
     mine = source_for(new_data)
     assert {name: task.source for name, task in fake.tasks.items()} == {"javmem-embed": "", "round": mine, "patrol": mine}
+
+
+class Folders(FakeScheduler):
+    """几个文件夹的假任务计划程序：每个文件夹各记各的（FakeScheduler 只认 \\javmem\\ 一个）。"""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.folders: dict[str, dict[str, object]] = {}
+
+    def _use(self, folder: str) -> None:
+        self.tasks = self.folders.setdefault(folder, {})  # type: ignore[assignment]
+
+    def list(self, folder: str) -> list:  # type: ignore[override]
+        self._use(folder)
+        return list(self.tasks.values())
+
+    def create(self, folder: str, name: str, xml: str) -> None:
+        self._use(folder)
+        super().create(folder, name, xml)
+
+    def delete(self, folder: str, name: str) -> None:
+        self._use(folder)
+        super().delete(folder, name)
+
+
+def test_a_copy_with_another_folder_is_not_sent_round_in_circles_with_only_src(
+        world: World, tmp_path: Path, files: dict[str, Path], fixed: Path, no_schedule_half: None) -> None:
+    """只装 src、拷来的数据目录（原来那个还在）、单子里又换了文件夹（审阅减肥块 4 低 5 的绕圈）：以前 install 先撞上换文件夹那道挡，
+    叫人先 remove --yes，照做什么都不动，再 install 还是被挡。现在记着的是别处装的不走那道挡：原来那几条还在，install 报 2，说是
+    哪儿装的、给 remove --log-dir 那条路；照做以后 install 装进新文件夹，原来那个文件夹空了。"""
+    from javmem.schedule.windows import source_for
+
+    fake = Folders()
+    assert install(world.settings, write_plan(tmp_path, plan_text(files, tasks=TWO)), fake, "--yes")[0] == 0
+    assert world.settings.data_dir is not None
+    copy = tmp_path / "copy" / "data"
+    shutil.copytree(world.settings.data_dir, copy)
+    here = replace(world.settings, data_dir=copy)
+    log_dir = copy / "logs" / "schedule"
+    elsewhere = write_plan(tmp_path, plan_text(files, tasks=TWO, extra="folder: '\\javmem-copy\\'\n"))
+
+    code, said = install(here, elsewhere, fake, "--yes")
+    text = "\n".join(said)
+    assert code == 2 and UNKNOWN_SAYS in text and remove_here(log_dir) in text, said
+    assert "单子里改成了" not in text, said  # 换文件夹那道挡不再叫人先 remove --yes
+    code, said = _command(here, fake, "remove", log_dir=str(log_dir))
+    assert code == 0 and sorted(fake.deleted) == ["patrol", "round"], said
+    code, said = install(here, elsewhere, fake, "--yes")
+    assert code == 0, said
+    mine = source_for(copy)
+    assert {name: task.source for name, task in fake.folders["\\javmem-copy\\"].items()} == {"round": mine, "patrol": mine}
+    assert fake.folders["\\javmem\\"] == {}
 
 
 def test_crontab_lines_are_not_installed_with_only_src(world: World, tmp_path: Path, files: dict[str, Path],
@@ -481,3 +641,279 @@ def test_crontab_lines_are_not_installed_with_only_src(world: World, tmp_path: P
     with pytest.raises(ConfigError) as caught:
         install(world.settings, write_plan(tmp_path, plan_text(files)), None, platform="posix")
     assert str(caught.value) == CRON_NOT_INSTALLED
+
+
+# ---------- 减肥块 6：支线在额外那一份里 ----------
+
+SIDE_PACKET = "2031-04-02_2330_desk-bot"
+SIDE_SAYS = "支线在额外那一份里，这里没装"
+# 支线的库怎么来的 → 算不算用过支线（审阅块 6 上一份中 1）：没有；敲过一句只看的 side status（空壳，只有 meta）；0 字节的；
+# 只接过体检库（meta 里有 marker_id）；跑过、有一组；坏得读不了的、是个文件夹的（照停）
+SIDE_FILES = {"none": False, "status": False, "zero": False, "marker": True, "group": True, "broken": True, "folder": True}
+# (支线的库, 账本里有第二证人的待确认)：支线的库算用过的，停在它那里，待确认有没有都一样，只走没有的
+SIDE_CASES = [*((kind, False) for kind in SIDE_FILES), *((kind, True) for kind, used in SIDE_FILES.items() if not used)]
+
+
+def side_db(world: World, kind: str) -> Path:
+    """照 kind 造支线的库（side/prod/side.db）；none 不造。"""
+    from javmem.cli import main
+    from javmem.side.store import SideStore
+
+    path = world.data / "side" / "prod" / "side.db"
+    if kind == "status":
+        assert main(["side", "status", "--library", "prod"]) == 0
+        assert path.is_file()
+    elif kind == "zero":
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"")
+    elif kind == "broken":
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"made-up bytes 2031, not a database\n" * 40)
+    elif kind == "folder":
+        path.mkdir(parents=True)
+    elif kind in ("marker", "group"):
+        with SideStore.open(world.data, "prod") as store:
+            if kind == "marker":
+                store.set_meta("marker_id", "made-up-2031")
+            else:
+                store.conn.execute("INSERT INTO groups (group_id, packet_id, revision, partitions, sensitive, state, started_at)"
+                                   " VALUES ('made-up-group', '2031-04-01_2330_desk-bot', 1, '[]', '[]', 'done',"
+                                   " '2031-04-01T23:40:00+08:00')")
+                store.conn.commit()
+    return path
+
+
+def side_world(world: World, kind: str, witness: bool) -> None:
+    """一个只有对话包的库，写过账；再造“用过支线”的两样：支线的库（照 kind）、第二证人的待确认一条。"""
+    from test_write import deliver, ship_extract, write
+
+    deliver(world, day_packet("2031-04-02", "我：越南那批订单 11-15 出货。", "desk-bot：记下了。"))
+    write(world, ship_extract).close()
+    side_db(world, kind)
+    if witness:
+        claims = {"key": "k-2031", "witness": "graphiti", "kind": "missing", "packet": SIDE_PACKET, "revision": 1,
+                  "relation": "说过", "main": {}, "side": {}}
+        conn = sqlite3.connect(world.settings.library("prod").db_path)
+        with conn:
+            conn.execute("INSERT INTO review_queue (kind, claims, quotes, created_at) VALUES (?, ?, ?, ?)",
+                         ("witness_mismatch", json.dumps(claims, ensure_ascii=False), "[]", "2031-04-03T09:00:00+08:00"))
+        conn.close()
+
+
+def fingerprint(directory: Path) -> dict[str, str]:
+    """数据目录里每个文件的指纹（-wal、-shm 是 SQLite 开着时的临时文件，不算）。"""
+    return {path.relative_to(directory).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+            for path in sorted(directory.rglob("*")) if path.is_file() and not path.name.endswith(("-wal", "-shm"))}
+
+
+def test_the_side_kind_and_folder_are_the_ones_the_side_line_uses() -> None:
+    """主包不 import 支线，认“用过支线”的那两样自己写了一份（javmem.withdraw.side_used）：和支线的要一模一样。"""
+    from javmem.side.store import side_dir
+    from javmem.side.witness import KIND
+    from javmem.withdraw import SIDE_KIND, side_half
+
+    assert SIDE_KIND == KIND
+    assert side_dir(Path("数据"), "prod") / "side.db" == Path("数据") / "side" / "prod" / "side.db"
+    assert side_half() is not None  # 这里两半都装了
+
+
+@pytest.mark.parametrize("kind", [kind for kind in SIDE_FILES if kind != "none"])
+def test_an_empty_side_db_is_a_shell(world: World, kind: str) -> None:
+    """支线的库算不算用过（javmem.withdraw.side_empty）：刚建好、什么都没跑过的，0 字节的是空壳。"""
+    from javmem.withdraw import side_empty
+
+    assert side_empty(side_db(world, kind)) is not SIDE_FILES[kind]
+
+
+def test_a_fresh_side_db_holds_just_the_two_meta_rows_the_main_package_knows(world: World) -> None:
+    """空壳照 meta 里正好这两行认（SIDE_SHELL_META）：支线刚建库时写的哪天变了，这里红，主包跟着改。"""
+    from javmem.side.store import SideStore
+    from javmem.withdraw import SIDE_SHELL_META
+
+    with SideStore.open(world.data, "prod") as store:
+        assert {row[0] for row in store.conn.execute("SELECT key FROM meta")} == SIDE_SHELL_META
+
+
+def test_a_side_db_that_only_looks_empty_is_not_a_shell(world: World, tmp_path: Path) -> None:
+    """样子像空壳、其实用过（或者说不清）的，都当用过，撤回、彻底删除照停（审阅打分那一份低 2）：东西在没拷来的 -wal 里，主文件只剩第一页；
+    主文件 0 字节、-wal 里还有东西（一打开 SQLite 会删掉它，所以不许动它）；旁边有没收尾的 -journal；meta 里多一行、少一行、
+    换了名字；软链接过来的，-wal 在真文件旁边。旁边只有空的 -wal 的 0 字节文件，还是空壳。"""
+    from javmem.side.store import SideStore
+    from javmem.withdraw import side_empty
+
+    def copy(name: str) -> Path:
+        path = tmp_path / name / "side.db"
+        path.parent.mkdir()
+        return path
+
+    with SideStore.open(world.data, "prod") as store:
+        store.conn.execute("INSERT INTO blocked (at, host, layer) VALUES ('2031-04-01T23:40:00+08:00', '192.0.2.1', '主图')")
+        store.conn.commit()
+        path = world.data / "side" / "prod" / "side.db"
+        first_page = copy("first-page")
+        shutil.copyfile(path, first_page)
+        assert path.with_name("side.db-wal").stat().st_size > 0
+        zero = copy("zero")
+        zero.write_bytes(b"")
+        shutil.copyfile(path.with_name("side.db-wal"), zero.with_name("side.db-wal"))
+        try:
+            link = copy("link")
+            link.symlink_to(path)
+        except OSError:  # 这台建不了软链接（Windows 没开发者模式）
+            link = None
+        else:
+            assert not side_empty(link)
+    assert not side_empty(first_page)
+    wal = zero.with_name("side.db-wal")
+    size = wal.stat().st_size
+    assert not side_empty(zero) and wal.stat().st_size == size
+    wal.write_bytes(b"")
+    assert side_empty(zero)
+
+    for name, keys in (("more", ["schema", "library", "marker"]), ("less", ["schema"]), ("renamed", ["schema", "name"]),
+                       ("journal", ["schema", "library"]), ("shell", ["schema", "library"])):
+        made = copy(name)
+        conn = sqlite3.connect(made)
+        with conn:
+            conn.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            conn.execute("CREATE TABLE groups (group_id TEXT PRIMARY KEY)")
+            conn.executemany("INSERT INTO meta VALUES (?, '1')", [(key,) for key in keys])
+        conn.close()
+        if name == "journal":
+            made.with_name("side.db-journal").write_bytes(b"made-up journal 2031")
+        assert side_empty(made) is (name == "shell"), name
+
+
+def test_a_side_db_with_rows_only_in_its_wal_is_not_a_shell(world: World, tmp_path: Path) -> None:
+    """支线正在跑、东西还在 -wal 里没收尾的，照样看得见；side.db 是个文件夹的，当用过。"""
+    from javmem.side.store import SideStore
+    from javmem.withdraw import side_empty
+
+    with SideStore.open(world.data, "prod") as store:
+        store.conn.execute("INSERT INTO blocked (at, host, layer) VALUES ('2031-04-01T23:40:00+08:00', '192.0.2.1', '主图')")
+        store.conn.commit()
+        path = world.data / "side" / "prod" / "side.db"
+        assert path.with_name("side.db-wal").stat().st_size > 0
+        assert not side_empty(path)
+    (tmp_path / "side.db").mkdir()
+    assert not side_empty(tmp_path / "side.db")
+
+
+@pytest.mark.parametrize(("kind", "witness"), SIDE_CASES)
+def test_withdraw_and_purge_stop_first_when_the_side_line_was_used_with_only_src(
+        world: World, bare: Callable[..., subprocess.CompletedProcess[str]], kind: str, witness: bool) -> None:
+    """只装 src：用过支线的库（支线的库里有东西、接过体检库，或者读不了；或者账本里有第二证人的待确认）撤回、彻底删除一开头就停，
+    退出码 2，数据目录一个字节不变（做完以后支线那边清不了）。没用过的（正式库；敲过一句 side status 的空壳、0 字节的也算）照常。"""
+    side_world(world, kind, witness)
+    before = fingerprint(world.data)
+    withdraw = bare("withdraw", "--library", "prod", "--packet", SIDE_PACKET)
+    if not (SIDE_FILES[kind] or witness):
+        assert withdraw.returncode == 0, withdraw.stdout + withdraw.stderr
+        purge = bare("purge", "--library", "prod", "--packet", SIDE_PACKET, "--yes")
+        assert purge.returncode == 0, purge.stdout + purge.stderr
+        assert "支线" not in withdraw.stdout + withdraw.stderr + purge.stdout + purge.stderr
+        return
+    assert withdraw.returncode == 2, withdraw.stdout + withdraw.stderr
+    assert SIDE_SAYS in withdraw.stderr and "什么都没动" in withdraw.stderr
+    assert ("数据目录里有支线的库" if SIDE_FILES[kind] else "账本里有第二证人的待确认") in withdraw.stderr
+    assert fingerprint(world.data) == before
+    purge = bare("purge", "--library", "prod", "--packet", SIDE_PACKET, "--yes")
+    assert purge.returncode == 2, purge.stdout + purge.stderr
+    assert SIDE_SAYS in purge.stderr
+    assert fingerprint(world.data) == before
+
+
+@pytest.mark.parametrize(("kind", "witness"), [("none", False), ("status", False), ("zero", False), ("marker", False),
+                                               ("broken", False), ("none", True), ("status", True)])
+def test_withdraw_and_purge_sweep_the_side_line_as_before_with_both_halves(world: World, kind: str, witness: bool) -> None:
+    """两半都装：用没用过支线都照常撤回、彻底删除，做完以后照旧扫一遍支线（第二证人的待确认按账本的现状删；有组的在 test_side_hook）。"""
+    from javmem.cli import main
+
+    side_world(world, kind, witness)
+    assert main(["withdraw", "--library", "prod", "--packet", SIDE_PACKET]) == 0
+    assert main(["purge", "--library", "prod", "--packet", SIDE_PACKET, "--yes"]) == 0
+    assert world.rows("SELECT count(*) AS n FROM review_queue WHERE kind = 'witness_mismatch'")[0]["n"] == 0
+
+
+@pytest.mark.parametrize(("kind", "witness"), SIDE_CASES)
+def test_restore_check_stops_first_when_the_backup_used_the_side_line_with_only_src(
+        world: World, tmp_path: Path, bare: Callable[..., subprocess.CompletedProcess[str]], kind: str, witness: bool) -> None:
+    """只装 src：备份里有用过的支线的库，恢复核对一开头就停（什么都没恢复）；账本里有第二证人的待确认，恢复、打开以后、再删一遍
+    以前就停。没用过的（正式库，空壳也算）照常核完。都不动正在用的数据目录和暂存。"""
+    from javmem.backup import MANIFEST
+
+    side_world(world, kind, witness)
+    staging = tmp_path / "staging"
+    backup = bare("backup", "--to", str(staging))
+    assert (staging / MANIFEST).is_file(), backup.stdout + backup.stderr
+    if kind != "broken":  # 坏的支线的库，备份照实报一条、照拷
+        assert backup.returncode == 0, backup.stdout + backup.stderr
+    before = fingerprint(world.data), fingerprint(staging)
+    restored = tmp_path / "restored"
+    check = bare("restore-check", "--from", str(staging), "--to", str(restored), "--json")
+    assert (fingerprint(world.data), fingerprint(staging)) == before
+    report = json.loads(check.stdout)
+    if not (SIDE_FILES[kind] or witness):
+        assert check.returncode == 0, check.stdout + check.stderr
+        assert report["problems"] == []
+        return
+    assert check.returncode == 1, check.stdout + check.stderr
+    [problem] = report["problems"]
+    assert SIDE_SAYS in problem
+    if SIDE_FILES[kind] and kind != "folder":  # 文件夹不在清单的文件里：恢复出来才看得见，停在第二处
+        assert "这份备份里有支线的库" in problem and "没往下恢复" in problem
+        assert not (restored / "data").exists()
+    else:
+        assert f"prod 库用过支线（{'数据目录里有支线的库' if kind == 'folder' else '账本里有第二证人的待确认'}）" in problem
+        assert "没往下再删一遍" in problem and "别用" in problem
+        assert (restored / "data" / "ledger" / "prod.db").is_file()  # 恢复、打开了，再删一遍以前停的
+
+
+@pytest.mark.parametrize("library", ["prod", "test"])
+def test_the_second_stop_forgets_the_main_graph_before_writing_the_report_with_only_src(
+        world: World, tmp_path: Path, bare: Callable[..., subprocess.CompletedProcess[str]], library: str) -> None:
+    """恢复核对停在“再删一遍以前”的（账本里有第二证人的待确认，哪个库的都算，审阅块 6 上一份低 2、打分那一份低 5）：先让恢复
+    出来的账本忘了主图，再写报告，盘上的跟打出来的一样，不再接着跑巡检；话里说清恢复出来的这一份还带着该删的、别用。"""
+    from javmem.graph.sync import enable
+    from javmem.ledger import open_ledger
+
+    side_world(world, "none", False)
+    conn = open_ledger(world.settings.library(library))
+    try:
+        enable(conn, "made-up-marker")
+        conn.execute("INSERT INTO review_queue (kind, claims, quotes, created_at) VALUES ('witness_mismatch', '{}', '[]',"
+                     " '2031-04-03T09:00:00+08:00')")
+        conn.commit()
+    finally:
+        conn.close()
+    staging = tmp_path / "staging"
+    assert bare("backup", "--to", str(staging)).returncode == 0
+    restored = tmp_path / "restored"
+    check = bare("restore-check", "--from", str(staging), "--to", str(restored), "--json")
+    assert check.returncode == 1, check.stdout + check.stderr
+    printed = json.loads(check.stdout)
+    on_disk = json.loads((restored / "restore-check.json").read_text(encoding="utf-8"))
+    assert printed["detached"] == on_disk["detached"] == [library]
+    assert printed["problems"] == on_disk["problems"] and "别用" in printed["problems"][0]
+    assert printed["problems"][0].startswith(f"{library} 库用过支线（账本里有第二证人的待确认）")
+    assert printed["patrol_now"] == {}
+    ledger = sqlite3.connect(f"{(restored / 'data' / 'ledger' / f'{library}.db').resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        assert ledger.execute("SELECT enabled, marker_id FROM graph_state WHERE id = 1").fetchone() == (0, None)
+    finally:
+        ledger.close()
+
+
+def test_a_side_db_missing_from_the_backup_is_called_missing_and_nothing_is_written_with_only_src(
+        world: World, tmp_path: Path, bare: Callable[..., subprocess.CompletedProcess[str]]) -> None:
+    """取回来不全的备份（清单里有支线的库，文件没了）：核清单那一步说“缺”，暂存里不许建出一个空的来（审阅打分那一份低 3）。"""
+    side_world(world, "marker", False)
+    staging = tmp_path / "staging"
+    assert bare("backup", "--to", str(staging)).returncode == 0
+    gone = staging / "data" / "side" / "prod" / "side.db"
+    gone.unlink()
+    before = fingerprint(staging)
+    check = bare("restore-check", "--from", str(staging), "--to", str(tmp_path / "restored"), "--json")
+    assert check.returncode == 1, check.stdout + check.stderr
+    assert json.loads(check.stdout)["files"]["missing"] == ["data/side/prod/side.db"]
+    assert not gone.exists() and fingerprint(staging) == before

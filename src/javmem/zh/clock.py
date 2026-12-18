@@ -12,10 +12,11 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 
 from javmem.zh.numbers import cn_number
 
-HHMM = re.compile(r"(?<![\d:.+\-])([01]?\d|2[0-3])\s?:\s?([0-5]\d)(?![\d.]|:\d)")
+HHMM = re.compile(r"(?<![\d.+\-])(?<!\d:)([01]?\d|2[0-3])\s?:\s?([0-5]\d)(?![\d.]|:\d)")  # “开会时间：14:20”的前一个冒号不算（D347）
 RANGE_TAIL = re.compile(r"\s?[-–~～至到]\s?([01]?\d|2[0-3])\s?:\s?([0-5]\d)(?![\d.]|:\d)")
 _PM_AFTER = re.compile(r"\s?(?:pm|p\.m\.)(?![a-z])", re.IGNORECASE)
 _AM_AFTER = re.compile(r"\s?(?:am|a\.m\.)(?![a-z])", re.IGNORECASE)
@@ -37,10 +38,19 @@ def _hour(text: str) -> int | None:
     return hour if hour is not None and 0 <= hour <= 23 else None
 
 
+def written(text: str) -> Iterator[re.Match[str]]:
+    """事实里写成 HH:MM 的那几处。前后都紧挨着英文字母的不是时刻（“B2:15kW”是方案 B2、15kW）；ISO 写法的“T10:30Z”、
+    “10:30am”照旧是。"""
+    for match in HHMM.finditer(text):
+        before, after = text[max(0, match.start() - 1) : match.start()], text[match.end() : match.end() + 1]
+        if not (before.isascii() and before.isalpha() and before not in "Tt" and after.isascii() and after.isalpha()):
+            yield match
+
+
 def hhmm(text: str) -> set[tuple[int, int]]:
     """写成 HH:MM 的时刻，只按写的那样认（事实那一边用）。"""
     found = set()
-    for match in HHMM.finditer(text):
+    for match in written(text):
         found.add((int(match.group(1)), int(match.group(2))))
         tail = RANGE_TAIL.match(text, match.end())
         if tail is not None:

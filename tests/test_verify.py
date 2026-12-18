@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import json
-from datetime import date, datetime
+import time
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -321,6 +322,248 @@ def test_sentence_times_month_only_and_said_day() -> None:
     assert (2026, 5) not in sentence_times("You may proceed", said).months
     plain = sentence_times("刚下单了", said)
     assert plain.days == {date(2026, 11, 8)} and (date(2026, 11, 8), 10, 30) in plain.minutes
+
+
+# ---------- G6 “三天后、5 天以前”：从说话那天数（D340；SAID 是 2026-11-08） ----------
+
+SAID = datetime(2026, 11, 8, 10, 30, tzinfo=SHANGHAI)
+
+
+@pytest.mark.parametrize(
+    ("words", "day"),
+    [
+        ("三天后", "2026-11-11"), ("3天后", "2026-11-11"), ("3 天后", "2026-11-11"), ("３天以后", "2026-11-11"), ("三天之后", "2026-11-11"),
+        ("十天后", "2026-11-18"), ("二十五天后", "2026-12-03"), ("一百零五天后", "2027-02-21"), ("两天后", "2026-11-10"),
+        ("三天前", "2026-11-05"), ("3 天以前", "2026-11-05"), ("十二天之前", "2026-10-27"),
+    ],
+)
+def test_g6_days_from_the_day_it_was_said(words: str, day: str) -> None:
+    quote = f"{words}越南那批订单发货"
+    right = check([f"我：{quote}。"], fact(f"越南那批订单 {day} 发货", ("T1", quote), occurred_at=day, time_precision="day"))
+    assert right.passed and (right.occurred_at, right.time_precision, right.notes) == (day, "day", [])
+    for wrong in (1, -1):  # 算错一天的照旧隔离
+        other = (date.fromisoformat(day) + timedelta(days=wrong)).isoformat()
+        assert codes(check([f"我：{quote}。"], fact(f"越南那批订单 {other} 发货", ("T1", quote)))) == ["G6:time_unsupported"], other
+
+
+def test_g6_days_later_written_another_way_in_the_fact() -> None:
+    lines, quote = ["我：尾款改到三天后付。"], "尾款改到三天后付"  # 11 月 11 号，星期三
+    for words in ("11月11日", "11/11", "11 号", "下周三", "三天后"):
+        assert check(lines, fact(f"尾款 {words} 付", ("T1", quote))).passed, words
+    assert codes(check(lines, fact("尾款后天付", ("T1", quote)))) == ["G6:time_unsupported"]  # 三天后写成了后天
+    assert codes(check(lines, fact("尾款 10 号付", ("T1", quote)))) == ["G2:number_mismatch"]
+    meeting = check(["我：三天后下午3点开会。"], fact("2026-11-11 15:00 开会", ("T1", "三天后下午3点开会"),
+                                              occurred_at="2026-11-11T15:00+08:00", time_precision="minute"))
+    assert meeting.passed and meeting.occurred_at == "2026-11-11T15:00+08:00"
+
+
+def test_g6_days_later_takes_the_place_of_the_day_it_was_said() -> None:
+    """和“后天付”一样：写了日子的，这件事不算在说话那天，occurred_at 写成说话那天的降到月。事实文字里写说话那天照旧行。"""
+    for words in ("三天后", "后天"):
+        result = check([f"我：尾款改到{words}付。"], fact("主人 2026-11-08 说尾款过几天付", ("T1", f"尾款改到{words}付"), occurred_at="2026-11-08"))
+        assert result.passed and (result.occurred_at, result.time_precision) == ("2026-11", "month"), words
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # 数不准
+        "两三天后付", "三五天后付", "二三十天后付", "十几天后付", "几十天后付", "20多天后付", "好几天后付", "3 到 5 天后付", "三到五天后付",
+        "三天到五天后付", "三、五天后付", "1.5天后付", "半天后付", "第三天后付", "第 3 天后付", "至少三天后付", "每三天后付一次", "满30天后付",
+        "T+3天后付", "0天后付", "三天前后付",
+        # 从别的事那天数
+        "到货三天后付", "到货后三天后付", "到货后，三天后付", "货到30天后付", "签完字五天后付", "收了货三天后付", "收到之日起 15 天后付", "起息日 3 天后付",
+        "到期 3 天前通知", "开会两天前发", "两个月零三天后付", "1 个月 3 天后付", "签约的三天后付",
+        # 前面紧挨着的不是句首、标点、“大约、将、会、再、说、需要、改到”这类：分不清从哪天数
+        "出差 3 天后", "吃药 3 天后", "开机 3 天后", "上次见面 3 天后", "订单生成 3 天后", "他出差回来 3 天后", "开会三天后发纪要", "违约三天后", "通过三天后", "尾款三天后付",
+        # 连成了别的词
+        "7天后悔期", "5天后续费", "花三天前往", "三天前面那张",
+        # 不是几天
+        "两周后付", "三个月后付", "两年后付", "三日后付",
+    ],
+)
+def test_g6_days_that_cannot_be_counted_from_the_day_it_was_said(text: str) -> None:
+    assert sentence_times(text, SAID).days == {SAID.date()}, text  # 照没写日子算：只有说话那天
+    assert sentence_times(text, SAID, said_day=False).empty, text
+
+
+@pytest.mark.parametrize("text", ["三天后付", "尾款：三天后付", "（三天后付）", "先备车，三天后出发", "大约三天后到", "约三天后到", "将于三天后到", "他会三天后来", "再过三天后见",
+                                  "他说三天后付", "需要三天后付", "就三天后吧", "预计三天后发货", "推迟到三天后", "定在三天后", "等三天后再说"])
+def test_g6_days_counted_from_the_day_it_was_said(text: str) -> None:
+    assert sentence_times(text, SAID, said_day=False).days == {date(2026, 11, 11)}
+
+
+def test_g6_days_later_after_another_date_is_not_counted() -> None:
+    """前面写了别的日子的，分不清从哪天数；后面才写的、说的就是今天的、几个“几天后”排在一起的，从说话那天数。"""
+    for text, days in (
+        ("15号到货，三天后付款", {15}), ("明天到货，三天后付款", {9}), ("下周三到货，三天后付款", {11}), ("签约当天付定金，三天后发货", {8}),
+        ("三天后付款，15号到货", {11, 15}), ("今天到货，三天后付款", {8, 11}), ("3天后付首款，7天后付尾款", {11, 15}),
+    ):
+        assert {day.day for day in sentence_times(text, SAID).days} == days, text
+    lines, quote = ["我：15号到货，三天后付款。"], "15号到货，三天后付款"
+    assert codes(check(lines, fact("货款 2026-11-11 付", ("T1", quote)))) == ["G6:time_unsupported"]
+
+
+def test_g5_a_hedge_on_days_later_is_still_seen() -> None:
+    """日子对上了，丢了的“可能”照旧拦：“可能三天后发货”写成“11/11 发货”，和“可能明天发货”写成“11/9 发货”一样。"""
+    for words, day in (("三天后", "11/11"), ("明天", "11/9")):
+        lines, quote = [f"我：可能{words}发货。"], f"可能{words}发货"
+        assert codes(check(lines, fact(f"{day} 发货", ("T1", quote)))) == ["G5:modality_upgrade"], words
+        assert check(lines, fact(f"可能 {day} 发货", ("T1", quote))).passed, words
+    # 小句里的“三天后”看不见前面的日子，不拿来认“说的不是一件事”
+    lines, quote = ["我：15号到货，可能三天后付款。"], "15号到货，可能三天后付款"
+    assert codes(check(lines, fact("15号到货，三天后付款", ("T1", quote)))) == ["G5:modality_upgrade"]
+
+
+# ---------- G6 认原文里写着的日子（D347）：五种以前认不出的写法，每种配上像日子其实不是的 ----------
+
+
+def held(source: str, claim: str, **fields: object) -> list[str]:
+    """desk-bot 说了 source 这一句，事实写成 claim：没过的原因。"""
+    return codes(check([f"desk-bot：{source}"], fact(claim, ("T1", source.rstrip("。")), **fields)))
+
+
+@pytest.mark.parametrize(
+    ("source", "right", "wrong"),
+    [
+        ("到货日期：11/20，先备车", "2026-11-20 到货，先备车", "2026-11-21 到货，先备车"),
+        ("上次盘点：10-25 剩 120 箱", "2026-10-25 盘点剩 120 箱", "2026-10-24 盘点剩 120 箱"),
+        ("盘点（10/25：1,260 箱）", "2026-10-25 盘点 1,260 箱", "2026-10-26 盘点 1,260 箱"),
+        ("付款：11/20 支付定金", "2026-11-20 支付定金", "2026-11-19 支付定金"),
+        ("王行长：11/20 到货", "王行长说 2026-11-20 到货", "王行长说 2026-12-20 到货"),
+        ("说明会：14:20 开始", "说明会 14:20 开始", "说明会 14:50 开始"),
+    ],
+)
+def test_g6_a_date_right_after_a_colon(source: str, right: str, wrong: str) -> None:
+    assert held(source, right) == []
+    assert held(source, wrong) == ["G6:time_unsupported"]
+
+
+@pytest.mark.parametrize("source", ["单号：11-20", "编号：11/20", "规格：11-20", "版本：11-20", "电话：11-20", "比例：11/20", "进度：11/20", "得分：11-20",
+                                    "报价：11-20", "报价：11-20 元", "用量：11/20 杯", "尺寸：11/20 寸", "涨幅：11-20%"])
+def test_g6_numbers_after_a_colon_are_not_dates(source: str) -> None:
+    assert sentence_times(source, SAID).days == {SAID.date()}
+    assert held(f"样品的{source}。", "样品 2026-11-20 到货") == ["G6:time_unsupported"]
+
+
+@pytest.mark.parametrize("words", ["11月16-20日", "11月16日至20日", "11 月 16–20 号", "十一月十六日到二十日", "11/16–20", "11/16-11/20", "11-16~11-20", "11-16~20",
+                                   "11-16 - 11-20", "16–20 Nov", "Nov 16–20", "（日期：11/16–20）", "2026年11月16-20日"])
+def test_g6_both_ends_of_a_range(words: str) -> None:
+    source = f"展会 {words} 在西门"
+    for day in ("2026-11-16", "2026-11-20"):
+        result = check([f"desk-bot：{source}。"], fact(f"展会 {day} 在西门", ("T1", source), occurred_at=day, time_precision="day"))
+        assert result.passed and (result.occurred_at, result.time_precision) == (day, "day"), day
+    for day in ("2026-11-18", "2026-11-15", "2026-11-21", "2026-12-16"):  # 中间的、两头外面的，原文没写
+        assert held(source, f"展会 {day} 在西门") == ["G6:time_unsupported"], day
+
+
+def test_g6_ranges_over_a_year_and_two_days_written_together() -> None:
+    for text in ("12月30日到1月2日放假", "12月30-1月2日放假"):  # 后一天是明年的
+        assert sentence_times(text, SAID, said_day=False).days == {date(2026, 12, 30), date(2027, 1, 2)}, text
+    assert sentence_times("11-20/21 成交", SAID, said_day=False).days == {date(2026, 11, 20), date(2026, 11, 21)}
+    assert sentence_times("去年 8月3-5日", SAID, said_day=False).days == {date(2025, 8, 3), date(2025, 8, 5)}
+    for text in ("第十周（10.23–10.27）摘要", "10.23-10.27_第十周工作总结", "10.23–10.27 那份周报"):  # 写成小数的：说话那天也照旧算
+        assert sentence_times(text, SAID).days == {date(2026, 10, 23), date(2026, 10, 27), SAID.date()}, text
+
+
+@pytest.mark.parametrize("source", ["报价 4.23–4.27 元", "汇率 7.1–7.3", "周报：汇率 7.1–7.3", "比例 11/16-20", "规格：11/16-20", "编号 11-16/17", "方案 11-16/20 那一版", "木板 3-1/2 寸", "用了 1/2-3 箱",
+                                    "涨了 3/7-9%", "v3.1-3.4"])
+def test_g6_number_ranges_are_not_dates(source: str) -> None:
+    assert sentence_times(source, SAID).days == {SAID.date()}
+
+
+@pytest.mark.parametrize(
+    ("source", "right", "wrong"),
+    [
+        ("2031-32 学年的校历发了", "2031-32 学年的校历发了", "2032-33 学年的校历发了"),  # 学年
+        ("2008-09 学年的校历发了", "2008-09 学年的校历发了", "2007-08 学年的校历发了"),  # 不是 2008 年 9 月
+        ("工单 7720-0316-52b4 关了", "工单 7720-0316-52b4 关了", "工单 7720-0316-53b4 关了"),  # 编号
+        ("2304-07 合同盖章了", "2304-07 合同盖章了", "2304-08 合同盖章了"),  # 房号
+        ("客服电话 0371-66 转 3", "客服电话 0371-66 转 3", "客服电话 0371-67 转 3"),  # 电话
+        ("装的是 2031-45 那一版", "装的是 2031-45 那一版", "装的是 2031-46 那一版"),  # 版本号
+    ],
+)
+def test_g6_numbers_that_cannot_be_dates_are_compared_as_numbers(source: str, right: str, wrong: str) -> None:
+    assert held(source, right) == []
+    assert held(source, wrong) == ["G2:number_mismatch"]
+
+
+def test_g6_impossible_dates_are_still_stopped() -> None:
+    assert held("下周交货", "2026-02-30 交货") == ["G6:time_unsupported"]  # 没有这一天
+    assert held("下周交货", "2026-13 交货") == ["G2:number_mismatch"]  # 没有这个月：当数比，原文里也没有
+
+
+def test_g6_date_words_cut_out_of_other_words() -> None:
+    assert held("日本那批订单下周发货", "desk-bot 说明日本那批订单下周发货") == []
+    assert held("天气转凉了，先备暖炉", "目前天气转凉了，先备暖炉") == []
+    assert held("方案 B2 用 15kW 的电机", "方案 B2:15kW 的电机") == []
+    assert held("那批订单月底发货", "desk-bot 说明日发货") == ["G6:time_unsupported"]  # 真说了明日，原文没有
+    assert held("那批订单下周发货", "那批订单前天发货") == ["G6:time_unsupported"]
+
+
+@pytest.mark.parametrize("words", ["签于 2024", "（2024）", "（约 2024）", "2024~2026", "从 2024 到现在", "自 2024 以来", "还有 3 年 ~2024 那份", "signed in 2024",
+                                   "since early 2024 for us", "2024 和 2026 的两年期"])
+def test_g6_a_year_written_as_bare_digits(words: str) -> None:
+    result = check([f"desk-bot：仓库租约 {words}。"], fact("仓库租约是 2024 年的", ("T1", f"仓库租约 {words}"), occurred_at="2024", time_precision="year"))
+    assert result.passed and (result.occurred_at, result.time_precision, result.notes) == ("2024", "year", [])  # 证据这一句自己就写着
+    assert held(f"仓库租约 {words}", "仓库租约是 2023 年的") == ["G6:time_unsupported"]
+
+
+@pytest.mark.parametrize("words", ["2024 元", "$2024", "共 2024", "2024 箱", "2,024", "编号 2024", "编号：2024", "v2024.1", "2024.1 版", "2024-25 学年", "电话 2024-5566", "A2024", "2024GB", "涨到 2024", "收在 2024",
+                                   "2024 号房", "第 2024 期", "订单 2024", "房间 2024", "端口 2024", "共有 2024", "有 2024 粉丝", "单号 2024~2031", "从 2024 箱减起"])
+def test_g6_four_digits_that_are_not_a_year(words: str) -> None:
+    assert held(f"仓库租约 {words}", "仓库租约是 2024 年的") == ["G6:time_unsupported"]
+
+
+@pytest.mark.parametrize(
+    ("said", "words", "days"),
+    [
+        ((2026, 12, 20), "1 月 5 号", {date(2027, 1, 5)}),  # 跨年：12 月说的 1 月是明年的
+        ((2027, 1, 8), "12 月 30 号", {date(2026, 12, 30)}),  # 1 月说的 12 月是去年的
+        ((2026, 9, 9), "2 月 16 号", {date(2026, 2, 16), date(2027, 2, 16)}),  # 隔了三个月以上：今年的也算
+        ((2026, 3, 2), "10 月 8 号", {date(2025, 10, 8), date(2026, 10, 8)}),
+        ((2026, 9, 9), "8/13", {date(2026, 8, 13)}),
+        ((2026, 9, 9), "2025 年的 2 月 16 号", {date(2025, 2, 16), date(2026, 2, 16), date(2027, 2, 16)}),  # 同一句写过的那一年也算
+        ((2026, 9, 9), "去年 2 月 16 号", {date(2025, 2, 16)}),
+    ],
+)
+def test_g6_which_year_a_day_without_one_means(said: tuple[int, int, int], words: str, days: set[date]) -> None:
+    moment = datetime(*said, 10, 30, tzinfo=SHANGHAI)
+    assert sentence_times(f"{words}那一笔", moment).days == days
+    months = {(day.year, day.month) for day in days}
+    assert sentence_times(f"{words.split('月')[0]}月那一笔" if "月" in words else f"{words}那一笔", moment).months == months
+
+
+def test_g6_the_wrong_year_is_still_stopped() -> None:
+    def on(day: str, source: str, claim: str) -> list[str]:
+        raw = build_packet(stamp=f"{day}_2330", body=f"## 原话 · {day} 10:30–10:40\n- [10:30] desk-bot：{source}。\n", created_at=f"{day}T23:30:00+08:00",
+                           covers_from=f"{day}T00:00:00+08:00", covers_to=f"{day}T23:30:00+08:00")
+        window = build_windows([normalize(parse_packet(raw.encode("utf-8"), filename=file_name(raw)))])[0]
+        assert window.blocks[0].said_at.date().isoformat() == day
+        rendered = render_window(window, PATTERNS)
+        extraction = map_output({"entities": [], "facts": [fact(claim, ("T1", source))]}, window, rendered.redacted_refs)
+        return codes(verify_window(window, rendered, extraction).facts[0])
+
+    assert on("2026-12-20", "1 月 5 号交货", "2027-01-05 交货") == []
+    assert on("2026-12-20", "1 月 5 号交货", "2026-01-05 交货") == ["G6:time_unsupported"]
+    assert on("2027-01-08", "12 月 30 号到货", "2026-12-30 到货") == []
+    assert on("2027-01-08", "12 月 30 号到货", "2027-12-30 到货") == ["G6:time_unsupported"]
+    assert on("2026-09-09", "2 月成交过一笔", "2026-02 成交过一笔") == []
+    assert on("2026-09-09", "2 月成交过一笔", "2025-02 成交过一笔") == ["G6:time_unsupported"]
+    assert on("2026-10-17", "去年 5–7 月降过价", "2025 年 5–7 月降过价") == []
+
+
+def test_g5_a_hedge_on_a_range_is_still_seen() -> None:
+    source = "展会可能 11月2-6日 开"  # “2-6”不能认成 2 月 6 号：那样两边就像是说的两件事，丢了的“可能”看不见
+    assert held(source, "展会 2026-11-02 至 2026-11-06 开") == ["G5:modality_upgrade"]
+    assert held(source, "展会可能 2026-11-02 至 2026-11-06 开") == []
+
+
+def test_long_runs_of_days_later_are_fast() -> None:
+    started = time.monotonic()
+    sentence_times("3天后" * 20000, SAID)
+    sentence_times("一" * 20000 + "天后", SAID)
+    assert time.monotonic() - started < 2.0
 
 
 def test_parse_occurred() -> None:

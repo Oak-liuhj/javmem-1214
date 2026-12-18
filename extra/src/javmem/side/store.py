@@ -14,7 +14,6 @@ episode 的编号）、每个窗口里哪一行是哪句原文（写进窗口的
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
@@ -22,11 +21,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-if os.name == "nt":
-    import msvcrt
-else:  # pragma: no cover - 只在 Windows 上跑
-    import fcntl
-
+from javmem.filelock import held
 from javmem.side.episodes import Episode
 
 SCHEMA_VERSION = 1
@@ -131,23 +126,8 @@ def side_dir(data_dir: Path, library: str) -> Path:
 def side_lock(directory: Path) -> Iterator[None]:
     """同一个库的支线同时只有一个命令在跑。锁跟着进程走，进程死了系统会放开。"""
     directory.mkdir(parents=True, exist_ok=True)
-    with open(directory / ".side.lock", "a+b") as handle:
-        try:
-            if os.name == "nt":
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:  # pragma: no cover
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise SideBusy("这个库的支线已经有一个命令在跑") from None
-        try:
-            yield
-        finally:
-            if os.name == "nt":
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:  # pragma: no cover
-                fcntl.flock(handle, fcntl.LOCK_UN)
+    with held(directory / ".side.lock", SideBusy("这个库的支线已经有一个命令在跑")):
+        yield
 
 
 @dataclass(frozen=True)

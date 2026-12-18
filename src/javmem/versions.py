@@ -105,10 +105,10 @@ def packages() -> dict[str, str]:
 
 
 def open_readonly(path: Path) -> sqlite3.Connection:
-    """只读打开（巡检读结果库也用它）。旁边没有 -wal 的用 immutable（不在旁边留 -shm）。"""
+    """只读打开（巡检读结果库也用它）。旁边没有 -wal 的用 immutable（不在旁边留 -shm）。文件不在的报错，不建一个空的。"""
     uri = path.resolve().as_uri()
     wal = path.with_name(path.name + "-wal")
-    conn = sqlite3.connect(f"{uri}?mode=ro" if wal.exists() else f"{uri}?immutable=1", uri=True, timeout=5)
+    conn = sqlite3.connect(f"{uri}?mode=ro" if wal.exists() else f"{uri}?mode=ro&immutable=1", uri=True, timeout=5)
     conn.row_factory = sqlite3.Row
     return conn
 

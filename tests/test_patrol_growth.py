@@ -16,13 +16,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fake_embedding_server import FakeEmbeddingServer
 from helpers import CHAT_PACKET, MAIL_PACKET, World, build_packet
 from test_speed import full_scans
 
 from javmem import cli, patrol
 from javmem.cli import main
 from javmem.config import ConfigError, PatrolLimits, Settings
-from javmem.embedding import Embedder, EmbeddingError, EmbeddingReply, FakeEmbeddings, FakeEmbeddingServer
+from javmem.embedding import Embedder, EmbeddingError, EmbeddingReply, FakeEmbeddings
 from javmem.ledger import connect, latest_version, load_migrations, migrate, schema_version, transaction
 from javmem.patrol import PatrolItem, WriteTimer, record_write_run, run_patrol
 

@@ -34,7 +34,6 @@ import json
 import sqlite3
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -675,8 +674,7 @@ def _repoint_claimless(conn: sqlite3.Connection, writer: LedgerWriter, merged: M
     for row in rows:
         subject = merged.get(row["subject_entity_id"], row["subject_entity_id"])
         scope = _scope_of_row(row["scope_partitions"], row["scope_sensitive"])
-        said = date.fromisoformat(str(row["as_of"])[:10]) if row["as_of"] else None
-        key = merge_key(scope, subject, row["attribute"], row["value"], row["content"], said=said)
+        key = merge_key(scope, subject, row["attribute"], row["value"], row["content"], said=writer._said_day(row))
         other = conn.execute("SELECT fact_id, group_key FROM facts WHERE merge_key = ? AND fact_id != ?", (key, row["fact_id"])).fetchone()
         if other is not None:
             conn.execute("UPDATE facts SET frozen = 1 WHERE fact_id = ?", (other["fact_id"],))

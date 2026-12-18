@@ -519,7 +519,7 @@ def test_swap_refuses_a_build_that_skipped_a_library(stocked: World, tmp_path: P
 
 def test_a_ledger_created_in_the_swap_gap_is_moved_aside(stocked: World, tmp_path: Path,
                                                          monkeypatch: pytest.MonkeyPatch) -> None:
-    """M1：刚把账本挪出去，正好有人跑了一个会建账本的命令（列待确认）：挪进来以前把那个新建的挪到 --park 底下，照样换好。"""
+    """M1：刚把账本挪出去，正好有人跑了一个会建账本的命令（init）：挪进来以前把那个新建的挪到 --park 底下，照样换好。"""
     import time
 
     import javmem.release as rel
@@ -535,7 +535,7 @@ def test_a_ledger_created_in_the_swap_gap_is_moved_aside(stocked: World, tmp_pat
         real_move(source, target, wait, sleep)
         if source == data / "ledger" and not fired:  # 只在真账本刚挪出去的那一下（挪开新建的那一下不算）
             fired.append(True)
-            assert main(["review", "--library", "prod"]) == 0  # open_ledger 建了一本空的 data/ledger/prod.db
+            assert main(["init"]) == 0  # open_ledger 建了一本空的 data/ledger/prod.db（列待确认 D342 起只读，不建）
 
     monkeypatch.setattr(rel, "_move", move)
     assert main(["release", "swap", "--with", str(built), "--park", str(park), "--snapshot", str(snapshot),

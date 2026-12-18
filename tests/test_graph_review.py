@@ -13,7 +13,7 @@ from test_write import day_packet, deliver, write
 from javmem.cli import main
 from javmem.embedding import EmbeddingReply, FakeEmbeddings, _estimate_tokens, fake_vector, pack_vector
 from javmem.graph import dirty, neo
-from javmem.graph.memory import MemoryGraph
+from memory_graph import MemoryGraph
 from javmem.graph.project import Projector, scope_info
 from javmem.graph.sync import RelationVectors, compare, expected_lines, export_lines, sync
 from javmem.pipeline.vectors import VectorCache

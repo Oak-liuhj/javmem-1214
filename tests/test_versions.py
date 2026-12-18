@@ -39,6 +39,16 @@ def test_lists_rules_prompts_and_ledger_version() -> None:
     assert found["probes"] == {"skipped": "--no-probe"} and found["neo4j"] == {"skipped": "没加 --graph"}
 
 
+def test_opening_a_missing_file_read_only_does_not_create_it(tmp_path: Path) -> None:
+    """只读打开（open_readonly，巡检、认支线的空壳也用它）：文件不在的报错，不许在那里建出一个 0 字节的。"""
+    import sqlite3
+
+    missing = tmp_path / "no.db"
+    with pytest.raises(sqlite3.OperationalError):
+        versions.open_readonly(missing).execute("SELECT 1 FROM sqlite_master")
+    assert not missing.exists()
+
+
 def test_models_say_what_is_wanted_and_flag_relays() -> None:
     env = {"JAVMEM_LLM_MODEL": "model-x", "JAVMEM_LLM_API_KEY": "sk-not-a-real-key-123456", "JAVMEM_LLM_SERVICE_TIER": "flex"}
     found = versions.models(env)

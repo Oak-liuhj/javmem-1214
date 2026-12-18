@@ -9,10 +9,12 @@ from __future__ import annotations
 import hashlib
 import re
 import sqlite3
-from collections.abc import Collection
+from collections import Counter
+from collections.abc import Callable, Collection
 
 from javmem.packet.model import Packet
-from javmem.raw.sentences import iter_sentences
+from javmem.raw.said import said
+from javmem.raw.sentences import Sentence, iter_sentences
 from javmem.timeutil import epoch, iso
 from javmem.zh.search import searchable
 
@@ -44,39 +46,35 @@ def copy_key(text: str) -> str | None:
     return hashlib.sha256(f"javmem-copy\n{form}".encode("utf-8")).hexdigest()
 
 
-def fill_copy_key(conn: sqlite3.Connection) -> int:
-    """按比引用用的写法补上每一句的 copy_key，返回改了几句。账本迁移（0012）在它的事务里调。"""
+def _refill(conn: sqlite3.Connection, column: str, compute: Callable[[str], str | None]) -> int:
+    """照 compute 重算每一句（raw_sentences）的 column，一批 _FILL_BATCH 句、照 id 往后走，只改变了的；返回改了几句。"""
     total = 0
     last = 0
     while True:
         rows = conn.execute(
-            "SELECT id, text, copy_key FROM raw_sentences WHERE id > ? ORDER BY id LIMIT ?", (last, _FILL_BATCH)
+            f"SELECT id, text, {column} FROM raw_sentences WHERE id > ? ORDER BY id LIMIT ?", (last, _FILL_BATCH)
         ).fetchall()
         if not rows:
             break
-        changed = [(key, row[0]) for row in rows if (key := copy_key(row[1])) != row[2]]
-        conn.executemany("UPDATE raw_sentences SET copy_key = ? WHERE id = ?", changed)
+        changed = [(value, row[0]) for row in rows if (value := compute(row[1])) != row[2]]
+        conn.executemany(f"UPDATE raw_sentences SET {column} = ? WHERE id = ?", changed)
         total += len(changed)
         last = rows[-1][0]
     return total
+
+
+def fill_copy_key(conn: sqlite3.Connection) -> int:
+    """按比引用用的写法补上每一句的 copy_key，返回改了几句。账本迁移（0012）在它的事务里调。"""
+    return _refill(conn, "copy_key", copy_key)
 
 
 def fill_norm(conn: sqlite3.Connection) -> int:
     """按现在的统一写法重算每一句的 norm，返回改了几句。全文索引靠触发器跟着改（旧的删掉、新的加上）。
     账本迁移（0010）在它的事务里调；以后统一写法改了，新的迁移也调它。"""
-    total = 0
-    last = 0
-    while True:
-        rows = conn.execute(
-            "SELECT id, text, norm FROM raw_sentences WHERE id > ? ORDER BY id LIMIT ?", (last, _FILL_BATCH)
-        ).fetchall()
-        if not rows:
-            break
-        changed = [(norm, row[0]) for row in rows if (norm := searchable(row[1])) != row[2]]
-        conn.executemany("UPDATE raw_sentences SET norm = ? WHERE id = ?", changed)
-        total += len(changed)
-        last = rows[-1][0]
-    return total
+    return _refill(conn, "norm", searchable)
+
+
+ANYONE = "\n"  # 记录里“不分是谁说的”：人名里没有换行，撞不上真的说话人
 
 
 def _fingerprint(speaker: str, text: str) -> str:
@@ -134,18 +132,89 @@ def withdraw_sentence(conn: sqlite3.Connection, sentence_id: str, now: str) -> b
     return True
 
 
+def withdrawn_lines(conn: sqlite3.Connection, packet_id: str) -> dict[str, str | None]:
+    """这个包里单条撤回了的句子 → 因为什么：主人点名的是空的；跟着别的包撤回标上的、因为 Bot 又说了一遍挡下的，是那个包（事实）。"""
+    records: dict[tuple[str, str], str | None] = {}
+    for mail, digest, cause in conn.execute("SELECT message_id, sentence_hash, cause FROM withdrawn_sentences WHERE packet_id = ?", (packet_id,)):
+        records[mail, digest] = cause
+    out: dict[str, str | None] = {}
+    for sentence_id, mail, speaker, text in conn.execute(
+        "SELECT sentence_id, coalesce(message_id, ''), speaker, text FROM raw_sentences WHERE packet_id = ? AND withdrawn_at IS NOT NULL ORDER BY seq",
+        (packet_id,)):
+        digest = _fingerprint(speaker, text)
+        found = [records[key] for key in ((mail, digest), ("", digest)) if key in records]
+        out[sentence_id] = None if not found or None in found else found[0]
+    return out
+
+
+def _renamed(conn: sqlite3.Connection, packet_id: str, sentences: Collection[Sentence],
+             records: Collection[sqlite3.Row]) -> dict[tuple[str, str], str]:
+    """点名撤回过的话，这个包的新一版里换了说话人、写法稍微动了的（标点、空白、加个 [语音]，javmem.raw.said）：(哪封信, 新的指纹) → 什么时候
+    撤回的。同一个包、同一封信里，原来撤回了的那句话，照原样的少了几处，别的地方一样的话就是它；原来就有别人说过一样的、没撤回的，不动。记录
+    补上新的写法，以后再换版本、整本重建都认得出；新一版里整句没了、也没有别人还说着的，补一条不分是谁说的（ANYONE），哪一版又带回来也认得
+    出。跟着别的包标上的（cause 不是空的：引用行，Bot 又说了一遍挡下的）不跟着走，收件时照新的说话人再认。"""
+    named = {(row["message_id"], row["sentence_hash"]): row["withdrawn_at"] for row in records if row["cause"] is None}
+    if not named:
+        return {}
+
+    def stamp(mail: str, speaker: str, text: str) -> str | None:
+        digest = _fingerprint(speaker, text)
+        return named.get((mail, digest)) or named.get(("", digest))
+
+    gone: Counter[tuple[str, str]] = Counter()  # (哪封信, 归一以后的话) → 撤回了几处，新一版里找着一处减一处
+    stamps: dict[tuple[str, str], str] = {}
+    kept: set[tuple[str, str, str]] = set()  # 没撤回的 (哪封信, 归一以后的话, 谁说的)
+    for mail, text, speaker, withdrawn_at in conn.execute(
+        "SELECT coalesce(message_id, ''), text, speaker, withdrawn_at FROM raw_sentences WHERE packet_id = ? AND quoted = 0", (packet_id,)
+    ):
+        where = (mail, said(text).key)
+        if withdrawn_at is None:
+            kept.add((*where, speaker))
+        elif (found := stamp(mail, speaker, text)) is not None:
+            gone[where] += 1
+            stamps[where] = found
+    renamed: dict[tuple[str, str], set[tuple[str, str]]] = {}  # (哪封信, 归一以后的话) → 新的 (谁说的, 原话)
+    still: set[tuple[str, str]] = set()  # 别人说的、没撤回的那一句还在
+    for sentence in sentences:
+        if sentence.quoted:
+            continue
+        where = (sentence.message_id or "", said(sentence.text).key)
+        if where not in stamps:
+            if (found := stamp(where[0], ANYONE, where[1])) is None:
+                continue
+            gone[where], stamps[where] = 1, found
+        if stamp(where[0], sentence.speaker, sentence.text) is not None:
+            gone[where] -= 1
+        elif (*where, sentence.speaker) in kept:
+            still.add(where)
+        else:
+            renamed.setdefault(where, set()).add((sentence.speaker, sentence.text))
+    added = {
+        (where[0], _fingerprint(speaker, text)): stamps[where]
+        for where, count in gone.items() if count > 0
+        for speaker, text in sorted(renamed.get(where) or (set() if where in still else {(ANYONE, where[1])}))
+    }
+    conn.executemany(
+        "INSERT INTO withdrawn_sentences (packet_id, message_id, sentence_hash, withdrawn_at, cause) VALUES (?, ?, ?, ?, NULL)"
+        " ON CONFLICT (packet_id, message_id, sentence_hash) DO UPDATE SET cause = NULL",
+        [(packet_id, mail, digest, when) for (mail, digest), when in added.items()],
+    )
+    return added
+
+
 def replace_packet_sentences(conn: sqlite3.Connection, packet: Packet) -> int:
     """把这个包的原文索引换成这一版的，返回有几行。要在调用方的事务里跑。
 
-    单条撤回的内容不会因为替换又回来：按 withdrawn_sentences 的记录，新版本里的这些句子也标上（邮件只标同一封信的）。
+    单条撤回的内容不会因为替换又回来：按 withdrawn_sentences 的记录，新版本里的这些句子也标上（邮件只标同一封信的）。点名撤回的，
+    说话人变了、标点空白动了也照样算（_renamed）。
     """
     header = packet.header
-    withdrawn = {
-        (row["message_id"], row["sentence_hash"]): row["withdrawn_at"]
-        for row in conn.execute(
-            "SELECT message_id, sentence_hash, withdrawn_at FROM withdrawn_sentences WHERE packet_id = ?", (header.packet_id,)
-        )
-    }
+    records = conn.execute(
+        "SELECT message_id, sentence_hash, withdrawn_at, cause FROM withdrawn_sentences WHERE packet_id = ?", (header.packet_id,)
+    ).fetchall()
+    sentences = list(iter_sentences(packet))
+    withdrawn = {(row["message_id"], row["sentence_hash"]): row["withdrawn_at"] for row in records}
+    withdrawn.update(_renamed(conn, header.packet_id, sentences, records))
 
     def withdrawn_at(message_id: str | None, digest: str) -> str | None:
         found = withdrawn.get((message_id or "", digest))
@@ -178,7 +247,7 @@ def replace_packet_sentences(conn: sqlite3.Connection, packet: Packet) -> int:
             searchable(sentence.text),
             copy_key(sentence.text),
         )
-        for seq, sentence in enumerate(iter_sentences(packet), 1)
+        for seq, sentence in enumerate(sentences, 1)
     ]
     conn.executemany(_INSERT, rows)
     return len(rows)

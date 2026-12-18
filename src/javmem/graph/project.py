@@ -310,6 +310,7 @@ class Projector:
             replaces: dict[str, list[str]] = {}
             for row in self.conn.execute(
                 f"SELECT superseded_by, fact_id FROM facts WHERE superseded_by IN ({keep_marks}) AND withdrawn_at IS NULL"
+                " AND superseded_by <> fact_id"  # 记着自己的：主人否掉的，原来那条换到别的范围去了（LedgerWriter._refused）
                 " AND status IN ('verified', 'inferred')",
                 kept,
             ):

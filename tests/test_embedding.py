@@ -6,6 +6,7 @@ import math
 from pathlib import Path
 
 import pytest
+from fake_embedding_server import FakeEmbeddingServer
 
 from javmem.config import ConfigError
 from javmem.embedding import (
@@ -20,7 +21,6 @@ from javmem.embedding import (
     EmbeddingError,
     EmbeddingSettings,
     FakeEmbeddings,
-    FakeEmbeddingServer,
     OpenAIEmbeddings,
     embed_all,
     fake_vector,

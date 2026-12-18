@@ -38,7 +38,6 @@ pre_b_choose；向量服务的调用也记（pre_b_embed）。
 
 from __future__ import annotations
 
-import hashlib
 import http.client
 import json
 import math
@@ -52,8 +51,8 @@ import urllib.request
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from dataclasses import dataclass, field
+from datetime import timezone
 from importlib import resources
 
 from javmem.config import ConfigError
@@ -83,11 +82,14 @@ from javmem.pipeline.preb_pick import (
     overlaps,
     plural_at,
 )
+from javmem.pipeline.notes import add_notes
+from javmem.pipeline.notes import clean as _clean
+from javmem.pipeline.notes import now as _now
+from javmem.pipeline.notes import sha as _sha
 from javmem.pipeline.render import RenderedWindow, render_window
 from javmem.pipeline.store import ResultStore
 from javmem.pipeline.window import Window
 from javmem.redaction import RedactionPattern
-from javmem.timeutil import iso
 from javmem.usage import TokenLedger
 from javmem.zh.lexicon import Lexicon
 
@@ -113,7 +115,6 @@ DEFAULT_MODEL = "qwen3.8-27b"
 
 _EMAIL = re.compile(r"[^\s@]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")  # 带 @、@ 后面像域名的
 _HANDLE = re.compile(r"(?=[a-z0-9._]*[a-z])[a-z0-9]+(?:[._][a-z0-9]+)+")  # 全是小写字母、数字，中间连着点或下划线
-_ESCAPE = str.maketrans({"〔": "［", "〕": "］", "\n": " ", "\r": " "})
 _LIST_SPLIT = re.compile(r"\s*(?:[/／、，,;；]|\s&\s|\sand\s)\s*")  # 几样东西列在一起（“和”“与”不算：名字里也有）
 _CLASSES = tuple(KIND_OF_CLASS)  # 收名字时 Qwen 写的类：人、公司、股票、单子、项目、地点
 
@@ -169,19 +170,6 @@ def looks_like_account(mention: str) -> bool:
     大写的股票代号（EBK.B）、普通英文缩写（e.g.、U.S.）、带空格的、聊天里的 @某人（没有域名）都不算。"""
     text = mention.strip()
     return bool(_EMAIL.search(text)) or bool(_HANDLE.fullmatch(text))
-
-
-def _clean(text: object) -> str:
-    """写进名单和标注的名字：〔〕换成［］、换行换成空格，伪造不了别的标注和行。"""
-    return str(text).translate(_ESCAPE).strip()
-
-
-def _sha(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def _now() -> str:
-    return iso(datetime.now(timezone.utc).astimezone())
 
 
 def window_context(window: Window) -> str:
@@ -407,12 +395,6 @@ class Roster:
         """名单上这一类的几项（按名单的先后）。"""
         return [item for item in self.items() if class_of(item.kind) == cls]
 
-    def same_class(self, kind: str, item: Item) -> bool:
-        """一个类型和名单上这一项是不是一类（别名表的 from_types 也算）。没写类型的算；名单上这一项是 Bot 的算。"""
-        kind = (kind or "").strip()
-        return (not kind or class_of(item.kind) == BOT or class_of(kind) == class_of(item.kind)
-                or kind in item.also_kinds)
-
     def deal_finder(self) -> DealFinder:
         """认单子说法用的：名单上股票、公司的叫法（名单变了就重建）。"""
         stocks = tuple(name for item in self.items() if class_of(item.kind) == STOCK for name in (item.name, *item.aliases))
@@ -508,23 +490,8 @@ class Rosters:
 
 def apply_notes(rendered: RenderedWindow, notes: Mapping[str, Sequence[Sequence[str]]]) -> RenderedWindow:
     """把标注写进窗口：那一行编号后面（开头已经有〔引用〕、预处理 A 的〔日子〕这类的，接在它们后面）加〔指：说法 = 名字；…〕。
-    别的行一字不变；shown（L4 比引文用的原文）不变。"""
-    if not notes:
-        return rendered
-    rows = rendered.text.split("\n")
-    out = []
-    for row in rows:
-        ref, space, rest = row.partition(" ")
-        pairs = notes.get(ref) if space else None
-        if pairs and ref in rendered.shown:
-            note = f"〔{NOTE_LABEL}：" + "；".join(f"{_clean(mention)} = {_clean(name)}" for mention, name in pairs) + "〕"
-            at = 0  # 原文里的〔〕都换成了［］，开头连着的〔…〕只能是标注：接在它们后面
-            while rest.startswith("〔", at) and "〕" in rest[at:]:
-                at = rest.index("〕", at) + 1
-            row = f"{ref} {rest[:at]}{note}{rest[at:]}"
-        out.append(row)
-    text = "\n".join(out)
-    return replace(rendered, text=text, sha256=_sha(text))
+    别的行一字不变；shown（L4 比引文用的原文）不变（javmem.pipeline.notes.add_notes）。"""
+    return add_notes(rendered, notes, NOTE_LABEL)
 
 
 def packet_groups(windows: Sequence[Window], order: Mapping[str, float] | None = None) -> list[list[Window]]:

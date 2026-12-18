@@ -1,7 +1,8 @@
 """L5 合并和替代：同一事实合并证据，规则判新旧。这里是不碰账本的那一半，写账本的在 javmem.pipeline.write。
 
 **同一事实：** 可见范围一样（D30：范围不同的不合并，内容相同也各算一条）、主体一样、属性和值一样
-（比对写法：NFKC、不分大小写、去掉空白和标点），就是同一条事实，证据合在一起。没有属性或值的，按事实文字比。
+（比对写法：NFKC、不分大小写、去掉空白和标点），就是同一条事实，证据合在一起。没有值的，按属性和事实文字比；没有属性的，按
+事实文字比。
 键是 merge_key，事实编号 F 加它的前 16 位：同样的说法不管哪个窗口、什么先后写进来，都是同一条。
 
 **判新旧：** 可见范围、主体、属性一样，值不一样，算同一件事的新旧说法（group_key）。按每一句算：一条事实最后
@@ -46,7 +47,7 @@ import math
 import re
 import unicodedata
 from bisect import bisect_right
-from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -88,7 +89,12 @@ from javmem.zh import numbers as zh_numbers
 #   - 先问他（D322）：主人说过、点过、冻结着的，和外部内容对不上一律先问。Bot、同事又说一遍原来的，不算他答过，照旧问；他点的、答的算在那一刻，
 #     那以前谁又说了一遍输的那一边（晚到的也是），压不过他；那以后 Bot、同事又说，也不能自己换回去，先问（否过的不再问）（succession、
 #     relation_timeline、as_decided、write._vouched）
-L5_VERSION = "l5-v13"
+# v14（隐式不变量找到的，D342）：
+#   - 没有值的事实按属性和事实文字认；同一句话两处抽成不同的属性，以前并成一条，属性跟着说法变，判新旧的组还是头一处的（INV-K-1）。
+#     有属性、没有值的那几条编号会变
+#   - 关系的时间段不倒着：说好哪天开始、没到那天就换了的，哪天结束的空着（以前写说话那天，INV-7-1）；说好到哪天、又说从更晚的一天
+#     开始的，分两段（以前合成一段，INV-7-2）（relation_timeline、summarize_segment）
+L5_VERSION = "l5-v14"
 
 # 多值的属性：一个主体同时可以有好几条，新的不替代旧的。看属性结尾的中心词（比对写法）：
 # “投资偏好”“活动安排”是多值的，“计划出货日期”“任务负责人”“报价单价”不是
@@ -346,11 +352,12 @@ def value_text(value: str | None, said: date | None = None, attribute: str | Non
 def merge_key(
     scope: Scope, subject_id: str | None, attribute: str | None, value: str | None, content: str, *, said: date | None = None
 ) -> str:
-    """同一事实的键。said 是说法最早的那一句说话的那天：没写年份的日期取它的那一年。"""
-    if key_text(attribute) and key_text(value):
-        value_key = value_text(value, said, attribute)
-        return _sha("javmem-fact", scope_key(scope), subject_id or "", key_text(attribute), value_key)
-    return _sha("javmem-fact-text", scope_key(scope), subject_id or "", key_text(content))
+    """同一事实的键。said 是说法最早的那一句说话的那天：没写年份的日期取它的那一年。属性一定在键里：判新旧的组（group_key）照
+    属性算，同一条事实的几处说法属性得一样。"""
+    kind = key_text(attribute)
+    if kind and key_text(value):
+        return _sha("javmem-fact", scope_key(scope), subject_id or "", kind, value_text(value, said, attribute))
+    return _sha("javmem-fact-text", scope_key(scope), subject_id or "", key_text(content), *([kind] if kind else []))
 
 
 def group_key(scope: Scope, subject_id: str | None, attribute: str | None) -> str | None:
@@ -608,14 +615,17 @@ def succession(facts: Sequence[GroupFact]) -> Succession:
 #     （最近的那一段，冻结的不算），也是又说了一遍那一段，归那一段（J4.6，真调测试题 K25）。“开始以前”要现在这一段写了
 #     开始日子，或者早于同一条关系已经结束了的某一段，才看得出：看不出的照说话的先后，后说的结束就结束这一段（和 D153
 #     第 1 条“有一句没写的照说话的先后”一样；打分的 D115 合法也是这样，先这样定）。
+#   - 写着的日子前后接不上的是两段（D342）：现在这一段说好到哪天（还没到的到期日），后说的从更晚的一天开始，这一段就到说好的那天，
+#     后说的另起一段；后说的说好到哪天、早于现在这一段的开始，是前面的一段，另起。说的时候到没到那天都一样。主人在纠正的不分，改的
+#     是那一段的日子；冻结着的不结束它，后说的等主人定；外部内容写的日子改不了主人说过的、冻结着的那一段。
 #   - 冻结着、没结束的（主人冻结的那一行上原来的说法，没有说法的冻结关系放进来的那一处）一直现行，和不被顶掉一样：
 #     别人后来说它结束了，不结束它，说结束的那一处自己一段、进待确认（frozen_conflict）；它也不归到别人已经结束了的那一段
 #     里去。别人又说起它（没写结束），照常接上。
 #   - 同一时间一个的组，新开的一段碰上别人正管着：同一句话里说的（两处说法有同一句证据、都说它还在，不看 L3 写的先后，后面还没
 #     走到的那一处也算），两个都留着、都进待确认（R12：A 或 B；“从甲转到乙”说甲结束了的不是，那一处先走）；两边都写了开始
 #     日子、新的开始得更早的，只补历史，现在的不动（D153 第 1 条）；正管着的冻结着，新的进待确认（D12），没冻结的照常被新的
-#     顶掉；别的照常顶掉：正管着的那段结束，结束日子取新的那段的开始日子，没写的取说这句话那天、记成“约”（R37、5.10）。暂停
-#     着的也照样被顶掉（R36）。
+#     顶掉；别的照常顶掉：正管着的那段结束，结束日子取新的那段的开始日子，没写的取说这句话那天、记成“约”（R37、5.10），比它自己的
+#     开始还早的（说好以后才开始、没到那天就换了，D342）空着。暂停着的也照样被顶掉（R36）。
 #   - 主人亲口说的那一段（没冻结，有一处说法的证据里有主人自己说的话），后来全是外部内容（邮件、转发、附件）的那一处说了别家、
 #     说它结束了：不顶掉、不结束，说的那一处自己一段、进待确认（和冻结的一样是 frozen_conflict），主人定了才换（D204 的事实那一
 #     套，H3.23 A9）；外部又说了第三家的，只等最后说的那一家。主人、Bot、同事自己也这么说了，照常顶掉、结束；主人说的那一段，他自己
@@ -628,7 +638,7 @@ def succession(facts: Sequence[GroupFact]) -> Succession:
 # - 一段的各列（summarize_segment）：开始日子取有日子的里面最早的，同一天的取最准的；写了结束的那一处给结束日子，没有的
 #   取最后说的那一处写的结束日子（还没到的到期日）；状态有结束的是已结束，不然取最后说的那一处的（生效、暂停）；暂停那天
 #   取最后一段连着的暂停里最早那一处的（D153 第 3 条）；有一处核对过就是核对过；说话人、说法出自谁取最早说的那一处。主人说过的
-#   一段，外部内容写的日子不盖过主人、Bot 写的（A9）。
+#   一段，外部内容写的日子不盖过主人、Bot 写的（A9）。开始、到期日对不上的只留一头：外部内容写的让着别人写的，别的听后说的（D342）。
 # - 编号：R 加 merge_key 的前 16 位，键是“同一条关系 + 这一段最早那一句证据”。一条关系的两段也可能从同一句开始（L3 在
 #   一个窗口里把它给了两次，一处写了结束、一处没写）：先到的那段用这个键，后面的键里再加它最早那处说法的编号
 #   （javmem.pipeline.write，编号不撞）。
@@ -793,6 +803,7 @@ class TimelineSegment:
     guarded: bool = False  # 段里有冻结着、没结束的那一行原来的说法：不被别人说的结束结束掉
     held: bool = False  # 软变化的候选先挡住的那一处，自己一段（J4.4 第 4 段）
     corrected_by: RelationClaimView | None = None  # 这一段是被主人纠正掉的（J4.6）：结束它、顶掉它的那一处纠正
+    agreed: bool = False  # 到说好的那天为止的一段（D342）：后面另有一段，没人说它真结束了；又说到哪天、哪天真结束的，改的是它
     own_start: date | None = None  # 开始日子，外部内容写的不算（A9，began）
     own_start_text: str | None = None
     own_start_precision: str = "unknown"
@@ -808,6 +819,8 @@ class TimelineSegment:
     outside: bool = True  # 全是外部内容说的（主人也没担保过）
     paused: bool = False  # 现在暂停着（最后说的那一处）
     said_so: bool = False  # 现在停没停是主人说的：最后连着说是这样的那几处里有他说的；他说过以后 Bot、同事又改了说法的不是
+    due: RelationClaimView | None = None  # 说好到哪天为止的（还没到的到期日）：最后说的那一处
+    own_due: RelationClaimView | None = None  # 同上，外部内容写的不算
 
     @property
     def owned(self) -> bool:
@@ -828,6 +841,8 @@ class TimelineSegment:
         self.outside &= claim.external
         if claim.owner and not claim.closes and (self.standing is None or claim.said_day < self.standing):
             self.standing = claim.said_day
+        if claim.valid_to is not None and not claim.closes and claim.end is not None:
+            self.due, self.own_due = claim, self.own_due if claim.external else claim
         self.members.append(claim)
 
     def take_start(self, claim: RelationClaimView) -> None:
@@ -852,6 +867,13 @@ class TimelineSegment:
         if self.standing is not None and self.start is not None and self.start > self.standing:
             return own
         return self.start, self.start_text, self.start_precision
+
+    def until(self, claim: RelationClaimView) -> RelationClaimView | None:
+        """说好到哪天为止的那一处（还没到的到期日，最后说的算）。外部内容写的，和开始日子（began）一样办：主人说过的一段里，拿来和主人、
+        Bot、同事说的一处（claim）比的时候不算，别人也写过的时候也不算。"""
+        if self.spoken and self.own_due is not None or not claim.external and not self.outside and (self.spoken or claim.owner):
+            return self.own_due
+        return self.due
 
 
 @dataclass(frozen=True)
@@ -957,8 +979,9 @@ def _cut(segment: TimelineSegment, claim: RelationClaimView, index: int) -> None
     原话没写哪天就空着，这一段记着是被这一处纠正掉的。"""
     segment.closed = True
     began = segment.began(claim)[0]
-    # 写的那天比这一段的开始还早（主人纠正的，A9 的几种先后）：不写出结束早于开始的一段（第一轮审阅第 1 条）
-    before_start = claim.start is not None and began is not None and claim.start < began
+    # 换的那天比这一段的开始还早（主人纠正的，A9 的几种先后；说好以后才开始、没到那天就换了的，D342）：不写出结束早于开始的
+    # 一段，哪天结束的空着（第一轮审阅第 1 条）
+    before_start = began is not None and (claim.start or claim.said_day) < began
     if claim.start is not None and not before_start:
         segment.cut = (str(claim.valid_from), claim.valid_from_precision, None)
     elif claim.correction is not None or before_start:
@@ -1029,7 +1052,16 @@ def relation_timeline(
     segments: list[TimelineSegment] = []
     open_of: dict[str, int] = {}
     holders: list[int] = []
+    ahead: set[int] = set()  # 关上了、可说不准的几段：说好到哪天的，给以后才开始的让位的。再有变化要跟着改（D342，displace）
     gone: dict[str, int] = {}  # 主人说结束了（转走了、离开了、纠正掉了）、以后除了外部内容没人再说它还在的几条：关系 → 他说结束的那一段（D322）
+
+    def mark_ahead(number: int, claim: RelationClaimView) -> None:
+        """number 这一段刚关上（说这一处的时候）：只是说好到哪天的、写的结束还在以后的记着。"""
+        stop = finished(segments[number])
+        if segments[number].agreed or stop is not None and stop > claim.said_day:
+            ahead.add(number)
+        else:
+            ahead.discard(number)
 
     def finished(segment: TimelineSegment) -> date | None:
         """一段结束的那天：它自己写的，或者被顶掉的那天。"""
@@ -1047,9 +1079,19 @@ def relation_timeline(
         return {str(member.valid_to) for member in segment.members
                 if member.closes and member.valid_to is not None and member.end == stop}
 
+    def running(identity: str, day: date) -> int | None:
+        """分成两段以后（D342），这一天还没到头的前一段：说好到哪天的，那天还没到。没有是 None。"""
+        return next((number for number, one in enumerate(segments) if one.identity == identity and one.agreed and not one.frozen
+                     and one.end is not None and one.end > day and ((start := one.began()[0]) is None or start <= day)), None)
+
+    def his_until(identity: str, day: date, begun: bool = False) -> bool:
+        """主人亲口说的前一段，这一天还没到头（还没开始的也算；begun：只算开始了的）：后一段只是 Bot、来信说的，来信也换不掉、结束不了它。"""
+        return any(one.identity == identity and one.agreed and one.owned and one.end is not None and one.end > day
+                   and (not begun or (start := one.began()[0]) is None or start <= day) for one in segments)
+
     def shielded(number: int, claim: RelationClaimView) -> bool:
         """这一处全是外部内容说的，碰上的那一段是主人亲口说的：不顶掉、不结束它，等主人定（H3.23 A9）。"""
-        return claim.external and segments[number].owned
+        return claim.external and (segments[number].owned or his_until(segments[number].identity, claim.said_day))
 
     def answers(claim: RelationClaimView) -> bool:
         """和主人说的、冻结着的一样的话又说了一遍，等他定的那几处是不是不用问了：他自己说的、外部自己改了口的才算；Bot、同事照旧账念一遍
@@ -1160,6 +1202,7 @@ def relation_timeline(
     def replace_with(number: int, claim: RelationClaimView, index: int) -> None:
         """正管着的这一段（number）被从 claim 起的那一段（index）顶掉。"""
         _cut(segments[number], claim, index)
+        mark_ahead(number, claim)
         open_of.pop(segments[number].identity, None)
         if number in holders:
             holders.remove(number)
@@ -1221,14 +1264,17 @@ def relation_timeline(
         return spoken and not claim.external and one.outside
 
     def closed_home(identity: str, claim: RelationClaimView) -> int | None:
-        """又说了一遍的是哪一段：closed_homes 的头一段。主人说它还在的，也不归进只由外部内容说它结束了的那一段（A9）。"""
-        return next((number for number in closed_homes(identity, claim) if not unheard(segments[number], claim)
+        """又说了一遍的是哪一段：closed_homes 的头一段。主人说它还在的，也不归进只由外部内容说它结束了的那一段（A9）；只是到说好的那天为止的
+        照归，到哪天听他的（D342）。"""
+        return next((number for number in closed_homes(identity, claim) if (segments[number].agreed or not unheard(segments[number], claim))
                      and not (claim.owner and not claim.closes and ended_outside(segments[number]))), None)
 
     def ended_outside(one: TimelineSegment) -> bool:
         """这一段结束了，是不是全是外部内容说的：说它结束了的几处、顶掉它的那一段全是外部内容。"""
         if one.superseded_by is not None:
             return segments[one.superseded_by].outside
+        if one.agreed:  # 到说好的那天为止的（D342）：来信说它哪天结束的，日子没用上
+            return False
         closers = [member.external for member in one.members if member.closes]
         return bool(closers) and all(closers)
 
@@ -1248,6 +1294,22 @@ def relation_timeline(
         segment.guarded |= claim.claim_id in guarded_claims
         segment.both |= claim.claim_id in both
 
+    def made_of(identity: str, members: Iterable[RelationClaimView], closed: bool = False) -> TimelineSegment:
+        """这几处说法合成的一段，照说的先后重新加一遍。"""
+        segment = TimelineSegment(identity, closed=closed)
+        for member in sorted(members, key=claim_order):
+            join(segment, member)
+            segment.take_start(member)
+        return segment
+
+    def part(number: int, others: Callable[[RelationClaimView], bool]) -> list[RelationClaimView]:
+        """拆成两段时，原来那一段（number）里说的其实是另一段的几处（others）拿出来，剩下的重新加一遍。冻结着的不拆，说法留在原处。"""
+        mine = segments[number]
+        moved = [] if mine.frozen else [member for member in mine.members if others(member)]
+        if moved:
+            segments[number] = made_of(mine.identity, [member for member in mine.members if not others(member)])
+        return moved
+
     def earlier_stint(identity: str, end: date | None, current: int | None) -> int | None:
         """主人纠正写的结束日子早于现在这一段的开始：这条关系更早、已经结束、开始不晚于这一天的最近那一段（纠正说的是它）。"""
         if end is None:
@@ -1256,6 +1318,87 @@ def relation_timeline(
                      and segments[number].identity == identity and segments[number].closed and not segments[number].held
                      and not denied(segments[number])
                      and ((start := segments[number].began()[0]) is None or start <= end)), None)
+
+    def stint_before(claim: RelationClaimView, identity: str) -> int | None:
+        """只说了到哪天、没说从哪天起的一处，说的是前面已经有的哪一段（D342）：只看到说好的那天为止的（换过别家、有人说结束了的，是又回来
+        了，另起）；开始不晚于那天的里面，开始得最晚的那一段（没写开始的算最早；一样的取后说的）。冻结着的、主人纠正掉的不改；这一处自己
+        冻结着的也不并过去。"""
+        if claim.start is not None or claim.end is None or claim.claim_id in frozen_claims:
+            return None
+        found = [(one.began(claim)[0] or date.min, number) for number, one in enumerate(segments)
+                 if one.agreed and one.identity == identity and one.corrected_by is None and not one.frozen]
+        return max((item for item in found if item[0] <= claim.end), default=(None, None))[1]
+
+    def revise(number: int, claim: RelationClaimView) -> None:
+        """又说了一遍这一段到哪天，后说的算。外部内容写的日子改不了主人说过的（D322），只记上这一处。"""
+        segment = segments[number]
+        join(segment, claim)
+        segment.take_start(claim)
+        if claim.external and segment.owned:
+            return
+        segment.end, segment.agreed = claim.end, not claim.closes
+        segment.cut = (claim.valid_to, claim.valid_to_precision, claim.valid_to_basis) if claim.valid_to is not None else None
+        mark_ahead(number, claim)
+
+    def restate(number: int, claim: RelationClaimView) -> None:
+        """又说了一遍已经结束了的那一段，归它。它只是到说好的那天为止、这一处又写了别的哪天的，改它到哪天（D342）；写的那天碰着后面那一段
+        开始了的不改，冻结着的不改。还没到说好的那天就说它结束了、没写哪天的，也改：哪天结束的不知道，空着。"""
+        one = segments[number]
+        later = [other.began(claim)[0] or min((member.said_day for member in other.members if not member.closes), default=None)  # 没写的：最早说它在那天
+                 for index, other in enumerate(segments) if index != number and other.identity == one.identity and not other.held and not denied(other)]
+        if one.agreed and (not one.frozen or claim.claim_id in frozen_claims) and (
+                claim.closes and one.end > claim.said_day if claim.end is None  # type: ignore[operator]
+                else not any(start is not None and one.end < start <= claim.end for start in later)):  # type: ignore[operator]
+            revise(number, claim)
+            return
+        join(one, claim)
+        one.take_start(claim)  # 那一段的开始跟着更早的说法走，后面认“是不是更早的一段”照它（H3.23 A8）
+
+    def displace(index: int, claim: RelationClaimView) -> None:
+        """从这一处说的那天起在这一家了（index 那一段）：别家说好到哪天、那天还没到的那一段，只到换的那天，被它替代（D342）；不然前一段照旧
+        写到说好的那天，两家同一天都在。早先给这一家让过位的也一样（先说 25 号起在乙，甲就写到 25 号；又说现在在乙、到 15 号，甲只到现在）。
+        冻结着的、等主人定的不动；外部内容说的换不掉主人说过的；主人定过两边都留的并排。"""
+        mine = segments[index]
+        if not one_at_a_time or cut_only is not None and claim.claim_id not in cut_only or mine.pending is not None or claim.claim_id in both:
+            return
+        day, left = claim.start or claim.said_day, finished(mine)
+        for number in sorted(ahead):
+            one = segments[number]
+            if (one.identity == mine.identity or one.frozen or one.pending is not None
+                    or not (one.agreed or one.superseded_by is not None and segments[one.superseded_by].identity == mine.identity)
+                    or shielded(number, claim)):
+                continue
+            stop = finished(one)
+            since = one.began(claim)[0] or min(member.said_day for member in one.members)  # 没写开始的：最早哪天有人说它在
+            if stop is not None and stop > day and (left is None or since < left):
+                one.end, one.agreed = None, False
+                _cut(one, claim, index)
+                mark_ahead(number, claim)
+                if claim.correction is not None:
+                    over(number, claim)
+
+    def rejoin(number: int, claim: RelationClaimView) -> TimelineSegment:
+        """后一段哪天开始只有来信说过，主人又说他这时就在了：那个日子不算（began）。和说好到哪天的前一段接得上的，还是一段，合回去（D342 的
+        审阅），不然两段都没写哪天开始，同一天答两遍。接不上的（合起来也早到头了、中间到过别家）是又说在了，照旧两段；来信那几处归前一段，留在
+        这一段，查询会当它从来信那天就在了。"""
+        displace(number, claim)
+        mine = segments[number]
+        front = max((index for index, one in enumerate(segments) if one.agreed and one.identity == mine.identity and not one.frozen),
+                    key=lambda index: segments[index].end, default=None)  # type: ignore[arg-type,return-value]
+        if front is None or mine.frozen or mine.pending is not None:
+            return mine
+        whole = made_of(mine.identity, segments[front].members + mine.members)
+        due = whole.own_due or whole.due
+        if due is not None and due.end <= claim.said_day or one_at_a_time and any(  # type: ignore[operator]
+                one.identity != mine.identity and (stop := finished(one)) is not None and stop > segments[front].end for one in segments):
+            for member in part(number, lambda member: member.start is not None):
+                join(segments[front], member)
+            return segments[number]
+        segments[number], segments[front] = whole, TimelineSegment(mine.identity, closed=True, held=True)  # 空了的那一段，最后不算
+        for one in segments:
+            if one.superseded_by == front:
+                one.superseded_by = number
+        return whole
 
     def same_fix(one: RelationClaimView, other: RelationClaimView) -> bool:
         """两处是主人同一次纠正说的：有同一句证据，或者是同一句纠正词（同一条消息里分两句说的，第二轮审阅第 7 条）。"""
@@ -1416,7 +1559,17 @@ def relation_timeline(
             if current is None and identity in gone and answers(claim) and not older_than(claim, segments[gone[identity]]):
                 settle(gone[identity], claim, still=True)  # 他自己、外部又说它结束了，和他说的一样：外部内容说它还在的那几处不用问了
             home = None if forced_end else closed_home(identity, claim)
+            if home is not None and current is not None and segments[home].agreed and segments[home].end > claim.said_day and shielded(home, claim):  # type: ignore[operator]
+                set_aside(current, claim, ENDED)  # 主人说好的那天还没到，来信说这一段（写明了哪天开始的）结束了：和没写明的一样，先问他
+                continue
             past = old_story(identity, claim, current)
+            front = None
+            if home is None and claim.correction is None and claim.claim_id not in frozen_claims:
+                front = running(identity, claim.said_day if forced_end else end or claim.said_day)  # 判出来的日子可能比说好的还晚：看说的那天
+            if front is not None and not shielded(front, claim):
+                # 说它结束了、判了它结束的那天，还在说好的前一段里（“到 15 号”“25 号起”，12 号说转走了）：结束的是前一段，后一段照旧（D342）
+                revise(front, claim)
+                continue
             if claim.correction is not None and past and home is None:
                 stint = earlier_stint(identity, end, current)
                 if stint is not None:
@@ -1476,6 +1629,10 @@ def relation_timeline(
                 home = next((number for number in reversed(range(len(segments))) if segments[number].identity == identity
                              and segments[number].closed and not segments[number].held and not segments[number].frozen
                              and not denied(segments[number]) and claim.valid_to in written_ends(segments[number])), None)
+            before = stint_before(claim, identity) if home is None and not forced_end else None
+            if before is not None:  # 说好到哪天的那一段，其实哪天就结束了（D342）
+                revise(before, claim)
+                continue
             if home is None:  # 现在这一段开始以前就结束了的旧事（或者这条关系第一次被说起就是已经结束了的）
                 segment = TimelineSegment(identity, closed=True, end=end)
                 join(segment, claim)
@@ -1483,24 +1640,88 @@ def relation_timeline(
                 segments.append(segment)
                 over(len(segments) - 1, claim)
                 continue
-            join(segments[home], claim)
-            segments[home].take_start(claim)  # 那一段的开始跟着更早的说法走，后面认“是不是更早的一段”照它（H3.23 A8）
+            restate(home, claim)
             over(home, claim)
             continue
         # 先看是不是又说了一遍前面已经结束了的那一段（和打分的合法一样）；冻结着、没结束的不归到已经结束了的那一段里去
         home = None if guarded else closed_home(identity, claim)
         if home is not None:
-            join(segments[home], claim)
-            segments[home].take_start(claim)
+            restate(home, claim)
+            displace(home, claim)
             continue
+        if (current is not None and claim.correction is None and segments[current].pending is None
+                and not (claim.external and (segments[current].owned or segments[current].guarded))):
+            # 同一条关系说的是另一段（D342）。主人在纠正的不分，改的是这一段的日子；外部内容写的日子改不了主人说过的、冻结着的那一段
+            # （D322），也不在这里分。还在等主人定的不分：分出来的那一段就不用问了，也会多问一遍；他定了用它，再照他说的分
+            segment = segments[current]
+            due, began = segment.until(claim), segment.began(claim)[0]
+            his = claim.external and any(one.identity != identity and one.owned and (one.agreed or one.superseded_by == current)
+                                         and (stop := finished(one)) is not None and stop > (start or claim.said_day) for one in segments)
+            if end is not None and began is not None and end < began and not his:  # 来信写的那几天，主人说的是在别家：日子不算
+                # 说好到哪天为止，那天早于现在这一段的开始（先说“25 号起”，又说“到 15 号为止”）：是前面的一段，现在这一段不动。前面已经
+                # 有一段的（“到 15 号”“25 号起”，又说“到 18 号”），改的是它到哪天，不另起
+                before, early = stint_before(claim, identity), []
+                if before is None:
+                    # 早先说过、说的其实是前一段的，跟着过去：没写哪天开始，到期日也没写、或者早于后一段的；来信写的开始早到前一段里去了的
+                    # （Bot 说“28 号起”，来信说“19 号起”，主人说“到 21 号”）
+                    early = part(current, lambda member: member.start <= end if member.start is not None else member.end is None or member.end < began)
+                    before = len(segments)
+                    segments.append(made_of(identity, early, closed=True))
+                revise(before, claim)
+                for member in [*early, claim]:  # 跟着过来的，说的那天就在这一家了
+                    displace(before, member)
+                continue
+            if (start is None and claim.state == "active" and not claim.external and segment.outside and began is not None
+                    and began > claim.said_day and (end is None or end <= began)):
+                # 后一段只有来信说过、还没到：主人、Bot 说的“在东岸”“到几号”说的是前一段，那一段还没到头
+                before = running(identity, claim.said_day)
+                if before is not None:
+                    if end is not None:
+                        revise(before, claim)
+                    else:
+                        join(segments[before], claim)
+                    continue
+            theirs = due is not None and guarded and segment.guarded and due.claim_id not in guarded_claims  # 两处都冻结着，到期日是别人写的
+            if start is not None and due is not None and due.end < start and not theirs:  # type: ignore[operator]
+                # 写的开始晚于这一段说好的到期日（“到 15 号”以后又说“25 号开始”）：是下一段，这一段就到那天为止
+                if segment.guarded and not guarded:  # 冻结着的不结束它：这一处自己一段，等主人定
+                    stint = TimelineSegment(identity, closed=True, pending="frozen_conflict", conflict_with=current)
+                    join(stint, claim)
+                    stint.take_start(claim)
+                    segments.append(stint)
+                    continue
+                late = part(current, lambda member: member.start is not None and member.start > due.end)  # 已经说过后一段的，跟着过去
+                segment = segments[current]
+                segment.closed, segment.end, segment.agreed = True, due.end, True
+                segment.cut = (due.valid_to, due.valid_to_precision, due.valid_to_basis)
+                mark_ahead(current, claim)
+                index, stint = len(segments), made_of(identity, [*late, claim])
+                segments.append(stint)
+                open_of[identity] = index  # 接着管的还是这一条关系，换成后一段
+                holders = [index if number == current else number for number in holders]
+                for number, one in enumerate(segments):
+                    if one.rejected is not None and one.against == current:
+                        one.against = index  # 主人否过的：来信再说一遍，拿后一段认，不再问
+                    if not waiting(one) or one.conflict_with != current or one.differs is not None:
+                        continue
+                    if answers(claim) and not one.both:  # 他自己又说了一遍还在这一家：来信说的别家不用问了
+                        refute(number, index, claim.said_from)
+                    else:  # Bot 又念了一遍，不算他答过：照旧问，拿后一段问
+                        one.conflict_with, one.against = index, index
+                settle(current, claim)  # 问前一段停没停、结束了没的，不用问了
+                stand(index, claim)
+                continue
         if current is not None:
             about = differs(current, claim)
             if about is not None:  # 外部内容说先停了、又在做了、开始得更早：主人说过、点过的照旧，先问（D322）
                 set_aside(current, claim, about)
                 continue
             segment = segments[current]
+            began = segment.began()[0]
             join(segment, claim)
             segment.take_start(claim)
+            if began is not None and segment.began()[0] is None:
+                segment = rejoin(current, claim)
             if current in unseen and not added:  # 主人定过两边都留的，主人（Bot、同事）自己也这么说了：并排，不用再等
                 segment.pending = segment.conflict_with = None
             if segment.owned and answers(claim):
@@ -1539,7 +1760,12 @@ def relation_timeline(
         # D153 第 1 条：后说的讲的是更早的事，只补历史，现在的不动。冻结的（主人定的）不当历史；等主人定的、主人这一句压过去的外部内容
         # 不算“现在的”
         rulers = [number for number in others if not waiting(segments[number]) and not outlasts(number, claim)]
+        if claim.external and any(his_until(segments[number].identity, start or claim.said_day, begun=True) for number in others):
+            rulers = []  # 那几天主人说的是在别家：不当成更早的旧事补进去，先问他
         if beats and claim.claim_id not in frozen_claims and (kept or not same_moment) and before_all(claim, rulers):
+            # 别家说好到哪天的那一段（D342），开始得比这一处晚的，先碰着的是它
+            rulers += [number for number, one in enumerate(segments) if one.agreed and one.identity != identity and one.pending is None
+                       and (start_of := one.began(claim)[0]) is not None and start_of > start]
             first = min(rulers, key=lambda number: segments[number].began(claim)[0])  # type: ignore[arg-type,return-value]
             began = segments[first].began(claim)
             bygone = TimelineSegment(identity, closed=True, cut=(str(began[1]), began[2], None), superseded_by=first,
@@ -1547,6 +1773,8 @@ def relation_timeline(
             join(bygone, claim)
             bygone.take_start(claim)
             segments.append(bygone)
+            mark_ahead(len(segments) - 1, claim)
+            displace(len(segments) - 1, claim)
             continue
         left = back_again(identity, claim)
         if left is not None:  # 主人说它结束了，外部内容又当它还在：先问（D322）
@@ -1610,8 +1838,10 @@ def relation_timeline(
                 else:
                     replace_with(number, claim, index)
             holders = [number for number in others if waiting(segments[number])] + [index]
+        displace(index, claim)
         stand(index, claim)
-    order = sorted(range(len(segments)), key=lambda number: min(claim_order(claim) for claim in segments[number].members))
+    order = sorted((number for number, one in enumerate(segments) if one.members),
+                   key=lambda number: min(claim_order(claim) for claim in segments[number].members))
     position = {old: new for new, old in enumerate(order)}
     result = [segments[number] for number in order]
     for segment in result:
@@ -1671,7 +1901,7 @@ def _counted(claims: Sequence[RelationClaimView], said: bool) -> list[RelationCl
 
 def summarize_segment(segment: Sequence[RelationClaimView], cut: str | None = None) -> RelationSummary:
     """一段的各列（见上面）。没有说法的冻结关系放进来的那一处不算（它自己的各列不动）。软变化判出来加给旧的那一处只算
-    状态、日子（暂停、结束），说话人、最后说到、核对过没有只看真的说法（第三轮审阅小的第 1 条）。cut：被顶掉的，顶掉那天（写了日子的）。"""
+    状态、日子（暂停、结束），说话人、最后说到、核对过没有只看真的说法（第三轮审阅小的第 1 条）。cut：被顶掉的，顶掉那天。"""
     stateful = [claim for claim in segment if not claim.shell] or list(segment)
     real = [claim for claim in stateful if not claim.pseudo] or stateful
     ordered = sorted(stateful, key=claim_order)
@@ -1691,6 +1921,14 @@ def summarize_segment(segment: Sequence[RelationClaimView], cut: str | None = No
         dated = [claim for claim in dated if not claim.external or claim.start <= last_day[1]]  # type: ignore[operator]
     best = min(dated, key=lambda claim: (claim.start, -_PRECISION_RANK.get(claim.valid_from_precision, 0),
                                          *claim_order(claim))) if dated else None
+    due = ending.end if closing is None and ending is not None else None
+    if due is not None and best is not None and due < best.start:  # type: ignore[operator]
+        # 说好的到期日比开始还早：同一条关系的两段走的时候就分开了（relation_timeline），还凑在一起的，有一头是外部内容写的、或者主人
+        # 纠正的。只留一头：外部内容写的让着别人写的，别的听后说的（D342）
+        if (not best.external, claim_order(best)) > (not ending.external, claim_order(ending)):  # type: ignore[union-attr]
+            ending = None
+        else:
+            best = None
     run = state_run(ordered)
     state = "ended" if closing is not None else "paused" if run[-1].state == "paused" else "active"  # 标了已结束的那一处自己就 closes
     paused = run[0] if state == "paused" else None  # 最后一段连着的暂停里最早那一处（D153 第 3 条：暂停从那天算）

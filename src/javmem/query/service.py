@@ -724,10 +724,8 @@ def _heartbeat(service: QueryService, stop: threading.Event) -> None:
 
 def make_key(path: Path, *, force: bool = False) -> None:
     """装的时候用：生成一把钥匙写进 path（一行，随机 64 个字符），Windows 上把这个文件收紧到当前用户、管理员、SYSTEM（去掉继承的
-    权限）。已经有了的不盖；force 先删掉原来的再建（别的账户建的那个文件，换主人、去掉它原来的权限；审阅 12-14 第 10 条），建完核
-    一遍只有那三个。钥匙不打出来。出错抛 ConfigError。"""
-    import subprocess
-
+    权限，原来带着的别的条目也一概不留，见 _tighten_key_file）。已经有了的不盖；force 先删掉原来的再建（别的账户建的那个文件，换主人、
+    去掉它原来的权限；审阅 12-14 第 10 条），建完核一遍只有那三个。钥匙不打出来。出错抛 ConfigError。"""
     if path.exists() and not force:
         raise ConfigError(f"{path} 已经有了：要换一把加 --force（换了以后下一回握手就用新的，不用重起常驻程序）")
     if path.exists():
@@ -740,14 +738,48 @@ def make_key(path: Path, *, force: bool = False) -> None:
     if sys.platform == "win32":
         # 先收紧一个空文件，再往里写：钥匙从来不在别人读得到的文件里待过
         own = peers.current_sid()
-        done = subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", f"*{own}:F", "*S-1-5-32-544:F", "*S-1-5-18:F"],
-                              capture_output=True, check=False) if own else None
-        if done is None or done.returncode != 0 or key_file_readers(path) != {own, "S-1-5-32-544", "S-1-5-18"}:
+        try:
+            tightened = bool(own) and _tighten_key_file(path, own)
+        except Exception:  # noqa: BLE001 想不到的错也当收紧不了：照样删了、报错，不留半截文件
+            tightened = False
+        if not tightened or key_file_readers(path) != {own, "S-1-5-32-544", "S-1-5-18"}:
             path.unlink(missing_ok=True)
-            raise ConfigError("钥匙文件收紧不了权限（icacls 没成，或者核下来不只那三个），删了没留")
+            raise ConfigError("钥匙文件收紧不了权限（换权限表没成，或者核下来不只那三个），删了没留")
     with path.open("r+", encoding="utf-8", newline="\n") as handle:
         handle.write(secrets.token_urlsafe(48) + "\n")
         handle.truncate()
+
+
+def _tighten_key_file(path: Path, own: str) -> bool:
+    """Windows：把 path 的整张权限表一下子换成正好三条（own、管理员、SYSTEM 各全权），表标成不继承；原来有什么一概不留。成了回 True。
+    原来照 icacls /inheritance:r /grant:r 一条条换：那只去掉标着继承的、只换点了名的那三个，GitHub 上 Windows 那台新建的文件带着一条
+    没标继承的 S-1-3-4（OWNER RIGHTS），换不掉，核出来四个（12-15）。S-1-3-4 不认：它给的是文件现在的主人，主人能换成别的账户。"""
+    import ctypes
+    from ctypes import wintypes
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.ULONG)]
+    advapi32.GetSecurityDescriptorDacl.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL), ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL)]
+    advapi32.SetNamedSecurityInfoW.argtypes = [
+        wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p]
+    advapi32.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    descriptor = ctypes.c_void_p()
+    if not advapi32.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            f"D:P(A;;FA;;;{own})(A;;FA;;;BA)(A;;FA;;;SY)", 1, ctypes.byref(descriptor), None):  # 1：SDDL_REVISION_1
+        return False
+    try:
+        present, defaulted, dacl = wintypes.BOOL(), wintypes.BOOL(), ctypes.c_void_p()
+        if not advapi32.GetSecurityDescriptorDacl(descriptor, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted)) \
+                or not present or not dacl:
+            return False
+        # SE_FILE_OBJECT = 1；DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION：只换权限表，标成不继承上一层
+        return advapi32.SetNamedSecurityInfoW(str(path), 1, 0x00000004 | 0x80000000, None, None, dacl, None) == 0
+    finally:
+        kernel32.LocalFree(descriptor)
 
 
 def key_file_readers(path: Path) -> set[str] | None:

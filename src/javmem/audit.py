@@ -50,8 +50,19 @@ def _audit(conn: sqlite3.Connection, ids: Iterable[str]) -> list[dict[str, Any]]
             "SELECT audit_id, check_kind, item_kind, item_id, trusted, basis, packet_id, revision, probability, created_at, tier,"
             f" judge FROM audit_log WHERE item_id IN ({marks}) ORDER BY audit_id", part)]
     for row in rows:
-        row["basis"] = json.loads(row["basis"]) if row["basis"] else []
+        row["basis"] = _basis(row["basis"])
     return sorted(rows, key=lambda row: row["audit_id"])
+
+
+def _basis(text: str | None) -> list[str]:
+    """依据那几句的编号。软变化、对话里答的那两种只写了一句，不是列表（J4.4、D83）。"""
+    if not text:
+        return []
+    try:
+        found = json.loads(text)
+    except ValueError:
+        return [text]
+    return [str(one) for one in found] if isinstance(found, list) else [text]
 
 
 def _quarantined(conn: sqlite3.Connection, kind: str, claim_id: str) -> list[dict[str, Any]]:
@@ -119,6 +130,8 @@ def item_trail(conn: sqlite3.Connection, item: str, *, with_text: bool = False) 
             out["now"] = {**dict(row), "in_graph": _in_graph(conn, "relation", item)}
             claims = [("relation", str(r[0])) for r in conn.execute(
                 "SELECT claim_id FROM relation_claims WHERE relation_id = ? ORDER BY claim_id", (item,))]
+    if "kind" not in out and conn.execute("SELECT 1 FROM audit_log WHERE item_id = ? AND item_kind = 'fact' LIMIT 1", (item,)).fetchone() is not None:
+        out["kind"] = "fact"  # 点名撤回过、现在不在账里的（D354）：留痕还在
     if "kind" not in out:  # 说法编号：先当事实的说法、关系的说法找；都没有的（挡下的）照留痕、隔离表找
         split = _split_claim(item)
         if split is None:
@@ -138,7 +151,7 @@ def item_trail(conn: sqlite3.Connection, item: str, *, with_text: bool = False) 
             claims = [("fact", bare)]
             if fact is not None:
                 out["claim"] = dict(fact)
-    ids = [claim if kind == "fact" else _relation_audit_id(claim) for kind, claim in claims]
+    ids = [item, *(claim if kind == "fact" else _relation_audit_id(claim) for kind, claim in claims)]
     out["claims"] = [claim for _, claim in claims]
     out["audit"] = _audit(conn, ids)
     out["quarantine"] = [row for kind, claim in claims for row in _quarantined(conn, kind, claim)]
@@ -155,7 +168,7 @@ def packet_trail(conn: sqlite3.Connection, packet: str) -> dict[str, Any]:
         "SELECT audit_id, check_kind, item_kind, item_id, trusted, basis, revision, probability, created_at, tier, judge"
         " FROM audit_log WHERE packet_id = ? ORDER BY audit_id", (packet,))]
     for row in audit:
-        row["basis"] = json.loads(row["basis"]) if row["basis"] else []
+        row["basis"] = _basis(row["basis"])
     quarantine = conn.execute(
         "SELECT item_kind, reason, rule_id, count(*) FROM quarantine WHERE packet_id = ? GROUP BY 1, 2, 3 ORDER BY 1, 2, 3",
         (packet,),
@@ -195,7 +208,9 @@ def summary(conn: sqlite3.Connection) -> dict[str, Any]:
 
 
 _TIER_TEXT = {"rule": "规则", "judge": "判断模型（本机）", "model": "大模型（第二档）", "owner": "主人"}
-_KIND_TEXT = {"relation_judge": "判断 C（关系）", "fact_judge": "事实的判断", "precheck": "进图前检查"}
+_KIND_TEXT = {"relation_judge": "判断 C（关系）", "fact_judge": "事实的判断", "precheck": "进图前检查",
+              "withdrawn_repeat": "撤回过的话 Bot 又说了一遍", "soft_change": "软变化"}
+_LAPSE_TEXT = {"lapsed": "不算了：要改的那句没了（撤回了，或者包换了版本）", "restored": "又算数了：要改的那句回来了"}
 
 
 def describe(row: dict[str, Any]) -> str:
@@ -203,6 +218,15 @@ def describe(row: dict[str, Any]) -> str:
     p = row.get("probability")
     p_text = f"，P={p:.3f}" if isinstance(p, float) else ""
     basis = row.get("basis") or []
+    if row["check_kind"] == "soft_change" and row["trusted"] in _LAPSE_TEXT:
+        return f"{row['created_at']} 定过的软变化 {row['judge']} {_LAPSE_TEXT[row['trusted']]}"
+    if row["check_kind"] == "withdrawn_repeat":
+        if row["item_kind"] != "sentence":  # 点名撤回过的事实、关系（D354）
+            what = f"点名撤回过的{'事实 ' + str(row['item_id']) if row['item_kind'] == 'fact' else '一条关系'}"
+            return f"{row['created_at']} {what}：{'Bot 又说了，挡住了' if row['trusted'] == 'blocked' else '又有人说了，重新算数'}（{'、'.join(basis)}）"
+        where = [one if one[:1].isdigit() else "点名撤回过的一条关系" if one.startswith("R") else f"点名撤回过的事实 {one}" for one in basis]
+        why = f"撤回过这句话的是 {'、'.join(where)}" if where else "点名撤回过这句话"
+        return f"{row['created_at']} {_KIND_TEXT['withdrawn_repeat']}：{'挡住了' if row['trusted'] == 'blocked' else '放回来了'}（{why}）"
     return (f"{row['created_at']} {_KIND_TEXT.get(row['check_kind'], row['check_kind'])}：{_TIER_TEXT.get(row['tier'], row['tier'])}"
             f"（{row['judge']}）判成 {row['trusted']}{p_text}；依据 {'、'.join(basis) if basis else '-'}")
 

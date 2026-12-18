@@ -10,10 +10,8 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import re
 import sqlite3
-import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -23,16 +21,12 @@ from pathlib import Path
 from javmem.llm import ModelReply, Usage
 from javmem.pipeline.extract import _now
 from javmem.pipeline.render import escape_raw
-from javmem.pipeline.store import FORMAT_ATTEMPTS, final_failure
+from javmem.pipeline.store import FORMAT_ATTEMPTS, SqliteStore, final_failure
 from javmem.redaction import RedactionPattern, redact, scan_types
 from javmem.soft import rules
 from javmem.soft.cases import Case
 from javmem.timeutil import parse_aware
 
-if os.name == "nt":
-    import msvcrt
-else:
-    import fcntl
 
 
 PROMPT_VERSION = "soft-v3"  # v2：看不出是哪一条的暂停都判 B（主人 11-17 定的）；v3：经手的人亲口宣布的算数，sure 照规矩判得出来就写 true（只对着调试 10 题调的）
@@ -283,48 +277,11 @@ class StoredVerdict:
     created_at: str
 
 
-class SoftStore:
+class SoftStore(SqliteStore):
     """数据目录里的 soft.db。几个线程可以一起写，一把锁管着一个连接。exclusive：要调模型的这样打开，同一时间只能有一个。"""
 
     def __init__(self, directory: Path, *, exclusive: bool = False) -> None:
-        directory.mkdir(parents=True, exist_ok=True)
-        self._handle = None
-        if exclusive:
-            handle = open(directory / LOCK_FILE, "a+b")  # noqa: SIM115
-            try:
-                if os.name == "nt":
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                handle.close()
-                raise StoreBusy("这个 soft.db 已经有一个判定在跑") from None
-            self._handle = handle
-        self.path = directory / STORE_FILE
-        self._conn = sqlite3.connect(self.path, autocommit=True, timeout=30, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode = WAL")
-        self._conn.executescript(_SCHEMA_SQL)
-        self._lock = threading.Lock()
-
-    def close(self) -> None:
-        with self._lock:
-            self._conn.close()
-        if self._handle is not None:
-            if os.name == "nt":
-                self._handle.seek(0)
-                msvcrt.locking(self._handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(self._handle, fcntl.LOCK_UN)
-            self._handle.close()
-            self._handle = None
-
-    def __enter__(self) -> SoftStore:
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        self.close()
+        super().__init__(directory, STORE_FILE, LOCK_FILE, _SCHEMA_SQL, StoreBusy("这个 soft.db 已经有一个判定在跑"), exclusive)
 
     def save_verdict(
         self, *, key: str, request: SoftRequest, model: str, reply: ModelReply, parsed: Mapping[str, object], usage: Usage

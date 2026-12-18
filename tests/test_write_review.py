@@ -7,6 +7,7 @@ import sqlite3
 from pathlib import Path
 
 import pytest
+from fake_embedding_server import FakeEmbeddingServer
 from helpers import World, build_mail_packet, build_packet, mail_header_block
 from test_write import checked_items, day_packet, deliver, dump, facts, l3_fact, ship_extract, write
 
@@ -21,7 +22,6 @@ from javmem.embedding import (
     EmbeddingSettings,
     EmbedStats,
     FakeEmbeddings,
-    FakeEmbeddingServer,
     OpenAIEmbeddings,
     embed_all,
 )

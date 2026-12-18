@@ -15,7 +15,7 @@ jobs:
   # ubuntu：一台串着跑整套，起一个真 Neo4j（那几个文件共用一个库，不能并行）
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90  # 12-16 跑了 47 分钟
     env:
       PYTHONUTF8: "1"
     steps:
@@ -75,7 +75,8 @@ jobs:
     # 11-18 J5.4 合进来以后跑到 27 分 42 秒（上限 30 分钟），再调到 45 分钟；
     # 11-20 机器慢的一回跑到 41 分 45 秒（同样的测试快的时候 28 分钟），公开以前调到 60 分钟；
     # 12-14 一台跑满 60 分钟才到一半多（c4bc781），没再调大，改成分三份，估每份 20 到 35 分钟
-    timeout-minutes: 60
+    # 12-16 整套多了三千来条（规矩的属性测试、不变量），三份里最慢的跑了 52 分钟，调到 90
+    timeout-minutes: 90
     env:
       PYTHONUTF8: "1"
     steps:

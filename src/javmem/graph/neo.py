@@ -7,7 +7,7 @@
 - 边：JM_INVOLVES 事 → 实体（role：subject、object、mention），JM_ALIAS_OF 别名 → 实体，JM_RELATION 实体 → 实体（七种关系
   都是这一种边，type 写关系名）。
 
-和 javmem.graph.memory.MemoryGraph 是同一套方法（测试用那个，真图用这个）；sync 只认这套方法。
+和 tests/memory_graph.py 的 MemoryGraph 是同一套方法（测试用那个，真图用这个）；sync 只认这套方法。
 """
 
 from __future__ import annotations

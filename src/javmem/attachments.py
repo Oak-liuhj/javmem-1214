@@ -871,11 +871,6 @@ def reader_child(kind: str, limit: int, seconds: float) -> None:
     result.flush()
 
 
-def pdf_child(limit: int, seconds: float) -> None:
-    """读 PDF 的子进程（reader_child 的 PDF 那一种）。"""
-    reader_child(KIND_PDF, limit, seconds)
-
-
 def child_command(limit: int, seconds: float, kind: str = KIND_PDF) -> list[str]:
     """起读 PDF（Excel、Word）的子进程的命令。-I：不看 PYTHONPATH 这些环境变量、不从当前目录找模块；sys.path 用父进程的
     （D79 第 11 条），javmem 从和这里一样的地方取、放在最前面。表示当前目录的空串不要。seconds 是子进程自己的时限。"""

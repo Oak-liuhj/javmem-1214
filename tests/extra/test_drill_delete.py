@@ -501,7 +501,7 @@ def test_the_drill_with_the_graph(mini: Path, tmp_path: Path, drill_env: None, m
 def original_graph(mini: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, object]:
     """小世界一的一份接上“原来那个图”（内存图顶替 Neo4j）、整张同步过：演练的 --from。返回 (数据目录, 那个图)。"""
     from javmem.graph import neo
-    from javmem.graph.memory import MemoryGraph
+    from memory_graph import MemoryGraph
 
     source = tmp_path / "attached"
     shutil.copytree(mini, source, ignore=shutil.ignore_patterns(*LOCK_NAMES))
@@ -621,7 +621,7 @@ def test_a_given_graph_keeps_its_password(tmp_path: Path, monkeypatch: pytest.Mo
     """复审第 4 条：given 的图不去改默认密码（不空、又还是默认密码的图，核出来不演了，密码却被改了）；managed 新起的才改。"""
     from javmem.drill.delete import _require_empty_graph
     from javmem.graph import neo
-    from javmem.graph.memory import MemoryGraph
+    from memory_graph import MemoryGraph
 
     calls: list[str] = []
     monkeypatch.setattr(neo, "set_initial_password", lambda target, timeout=None: calls.append("changed") or True)

@@ -369,3 +369,33 @@ def test_share_and_write_again_keeps_the_share(world: World) -> None:
     assert world.rows("SELECT 1 FROM facts WHERE fact_id = ?", report.item_id)
     assert world.rows("SELECT state FROM shares")[0][0] == "active"
     assert BOOKS_TEXT  # 财务那一条没动
+
+
+@pytest.mark.parametrize("how", ["undo", "by-fact"])
+def test_taking_a_share_back_does_not_withdraw_the_words(world: World, how: str) -> None:
+    """收回共享用的是整包撤回小包；按事实撤回共享出去的那条，也是收回。原来那条还好好的：小包里的话不算撤回过，Bot 在原来的区里照那句说，不挡
+    （D343）；一字不改地再共享一回，照样出去。"""
+    from datetime import datetime
+
+    from helpers import SHANGHAI, build_packet
+
+    from javmem.raw.said import digest, said
+    from javmem.withdraw import export_records, withdraw
+
+    origin = fact_of(world, "工作单位", "business")
+    report = share(world, origin)
+    if how == "undo":
+        sharing.undo_share(world.settings, "prod", 1)
+    else:
+        withdraw(world.settings, "prod", facts=[report.item_id])
+    world = world.at(datetime(2026, 12, 12, 23, 40, tzinfo=SHANGHAI))
+    world.drop("inbox/desk-bot", build_packet(
+        stamp="2026-12-12_2330", created_at="2026-12-12T23:30:00+08:00", covers_from="2026-12-12T00:00:00+08:00",
+        covers_to="2026-12-12T23:30:00+08:00", body=f"## 原话 · 10:00\n- [10:00] desk-bot：{DESK_TEXT}。\n"))
+    world.intake()
+    assert [row[0] for row in world.rows("SELECT withdrawn_at FROM raw_sentences WHERE packet_id = '2026-12-12_2330_desk-bot'")] == [None]
+    assert world.rows("SELECT 1 FROM facts WHERE fact_id = ? AND withdrawn_at IS NULL", origin)
+    assert not [one for one in export_records(world.settings, "prod")["texts"] if digest(said(DESK_TEXT).key) in one["key_hash"]]
+    again = share(world, origin)
+    assert again.item_id == report.item_id
+    assert world.rows("SELECT 1 FROM facts WHERE fact_id = ? AND withdrawn_at IS NULL AND status != 'pending'", again.item_id)

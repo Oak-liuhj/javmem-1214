@@ -19,7 +19,6 @@
 from __future__ import annotations
 
 import math
-import os
 import re
 import tempfile
 import threading
@@ -30,6 +29,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from javmem.embedding import TRANSPORT, Embedder, EmbeddingError, embed_all, unpack_vector
+from javmem.filelock import lock, unlock
 from javmem.pipeline.preb_keys import EVENT, spans
 
 TOP_K = 5  # 最多挑几项给 Qwen 选
@@ -270,15 +270,7 @@ def one_request_at_a_time(path: Path | None = None, *, wait: float = 0.05, limit
     try:
         while True:
             try:
-                if os.name == "nt":
-                    import msvcrt
-
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock(handle)
                 break
             except OSError:
                 if time.monotonic() - started > limit:
@@ -287,15 +279,7 @@ def one_request_at_a_time(path: Path | None = None, *, wait: float = 0.05, limit
         yield
     finally:
         try:
-            if os.name == "nt":
-                import msvcrt
-
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                import fcntl
-
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+            unlock(handle)
         except OSError:
             pass  # 没拿到锁就出来的，没什么可放
         handle.close()

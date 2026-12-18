@@ -209,6 +209,40 @@ def _soft(commands: argparse._SubParsersAction) -> None:
     command.set_defaults(func=run)
 
 
+# ---------- 块 6：支线、打分 ----------
+
+
+def _side(commands: argparse._SubParsersAction) -> None:
+    from javmem.side.cli import add_arguments
+
+    command = commands.add_parser("side", help="Graphiti 支线（第 6 步）：本机 Qwen 抽、结果只进体检库，导出打分、扫一遍")
+    add_arguments(command)
+
+    def run(args: argparse.Namespace, settings: Settings) -> int:
+        """Graphiti 支线（第 6 步）：init、run、sweep、status、export，见 javmem.side.cli。"""
+        from javmem.side.cli import run as run_side
+
+        return run_side(args, settings, out=_print)
+
+    command.set_defaults(func=run)
+
+
+def _score(commands: argparse._SubParsersAction) -> None:
+    from javmem.scoring.run import add_arguments
+
+    command = commands.add_parser("score", help="打分：拿金标准给一边的抽取结果打分（J3.8，不调模型，输出放仓库外）")
+    add_arguments(command)
+
+    def run(args: argparse.Namespace, settings: Settings) -> int:
+        """打分（J3.8）：不碰数据目录，只读点名的账本、结果库和金标准，写进 --out。"""
+        del settings
+        from javmem.scoring.run import run as run_score
+
+        return run_score(args, out=_print)
+
+    command.set_defaults(func=run)
+
+
 # 命令名 → 挂它的函数（拿到 javmem 的命令表、自己 add_parser）
 REGISTER: dict[str, Callable[[argparse._SubParsersAction], None]] = {
     "regress": _regress,
@@ -219,6 +253,8 @@ REGISTER: dict[str, Callable[[argparse._SubParsersAction], None]] = {
     "quiz": _quiz,
     "mail-import": _mail_import,
     "soft": _soft,
+    "side": _side,
+    "score": _score,
 }
 
 

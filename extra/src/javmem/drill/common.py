@@ -29,15 +29,12 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
+from javmem.filelock import held
 from javmem.intake import IntakeBusy, intake_lock
 from javmem.pipeline.store import LOCK_FILE as STORE_LOCK_FILE
 from javmem.pipeline.store import StoreBusy
 from javmem.pipeline.write import WriteBusy, WriteLock
 
-if os.name == "nt":
-    import msvcrt
-else:
-    import fcntl
 
 EXIT_PASS, EXIT_FAIL, EXIT_CANNOT = 0, 1, 2
 
@@ -82,23 +79,8 @@ def local_url(url: str) -> bool:
 @contextmanager
 def _store_lock(directory: Path) -> Iterator[None]:
     """结果库的锁，和 ResultStore(exclusive=True) 拿的是同一把（l3.lock 的第一个字节），不打开 l3.db。"""
-    with open(directory / STORE_LOCK_FILE, "a+b") as handle:
-        try:
-            if os.name == "nt":
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise StoreBusy("这个结果库已经有一个抽取在跑") from None
-        try:
-            yield
-        finally:
-            if os.name == "nt":
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(handle, fcntl.LOCK_UN)
+    with held(directory / STORE_LOCK_FILE, StoreBusy("这个结果库已经有一个抽取在跑")):
+        yield
 
 
 @contextmanager

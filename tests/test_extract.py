@@ -54,8 +54,6 @@ from javmem.pipeline.render import render_window
 from javmem.pipeline.store import ResultStore
 from javmem.pipeline.window import Window, build_windows
 from javmem.redaction import default_patterns
-from javmem.scoring import common as scoring_common
-from javmem.scoring.results import side_from_result
 from javmem.usage import TokenLedger
 
 PATTERNS = default_patterns()
@@ -253,6 +251,8 @@ def ref_of(window: Window, phrase: str) -> str:
 
 def test_relation_types_match_the_scorer() -> None:
     """L3 的关系类型、状态就是打分认的那几种（定义卡 D13，D210 加了隶属于）：不一样的关系，打分一条都不收。"""
+    from javmem.scoring import common as scoring_common  # 打分在额外那一份里（减肥块 6）：用到才 import
+
     assert RELATION_TYPES == scoring_common.RELATION_TYPES
     assert set(RELATION_STATES) <= set(scoring_common.RELATION_STATES)
     for schema, kinds in ((SCHEMA, D13_RELATION_TYPES), (SCHEMA_V5, RELATION_TYPES)):
@@ -485,6 +485,8 @@ def test_map_output_reads_old_results_without_relations() -> None:
 
 def test_relations_reach_the_store_and_the_scorer(store: ResultStore, tmp_path: Path) -> None:
     """模型回的关系存进结果库，打分从结果库读得到（J3.9：以前 map_output 只留 entities、facts，关系被丢掉）。"""
+    from javmem.scoring.results import side_from_result  # 打分在额外那一份里（减肥块 6）：用到才 import
+
     windows = windows_of(CHAT_PACKET)
     window = windows[0]
     later = ref_of(window, "越南那批从下周一开始交给老周")

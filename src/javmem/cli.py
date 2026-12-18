@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import json
 import os
 import sqlite3
@@ -13,7 +14,8 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING
+from types import ModuleType
+from typing import TYPE_CHECKING, Any
 
 import javmem
 from javmem import __version__
@@ -36,6 +38,7 @@ from javmem.ledger import (
     LEDGER_TABLES,
     LedgerError,
     connect_readonly,
+    latest_version,
     open_ledger,
     schema_version,
     table_names,
@@ -84,6 +87,7 @@ from javmem.review import (
     counts,
     decide,
     freeze,
+    lapsed_line,
     open_items,
     owner_words,
     remind,
@@ -127,7 +131,7 @@ from javmem.redaction import RedactionPattern, load_patterns, redact
 from javmem.sources import load_registry
 from javmem.timeutil import iso
 from javmem.usage import TokenLedger
-from javmem.withdraw import WithdrawError, export_records, purge, requeue_packets, unwithdraw, withdraw
+from javmem.withdraw import WithdrawError, export_records, purge, require_side, requeue_packets, unwithdraw, withdraw
 
 if TYPE_CHECKING:  # 放进账本里的现有关系那一半在额外那一份里（D314 ③），用到时才 import
     from javmem.pipeline.prer import PreR
@@ -152,6 +156,8 @@ EXTRA_COMMANDS: dict[str, str] = {
     "quiz": "拿自己的题让模型答一遍、判一遍分，校准工具包",
     "mail-import": "把 .eml、.mbox 转成邮件包",  # 块 2：邮件那一半（正式库没有邮件包）
     "soft": "软变化判定（J4.5）：find 找候选、judge 调 Claude 判、score 对答案",  # 块 3：问 Claude 的那一半（正式库没调过）
+    "side": "Graphiti 支线（第 6 步）：本机 Qwen 抽、结果只进体检库，导出打分、扫一遍",  # 块 6：正式库没用过支线
+    "score": "打分：拿金标准给一边的抽取结果打分（J3.8，不调模型，输出放仓库外）",  # 块 6：离线工具
 }
 
 _RESULT_TEXT = {
@@ -184,52 +190,33 @@ def _cmd_version(args: argparse.Namespace, settings: Settings) -> int:
     return EXIT_OK
 
 
-def _cmd_versions(args: argparse.Namespace, settings: Settings) -> int:
-    from javmem.versions import run as run_versions
-
-    return run_versions(args, out=_print)
-
-
-def _cmd_backup(args: argparse.Namespace, settings: Settings) -> int:
-    from javmem.backup import run_backup
-
-    return run_backup(args, settings, out=_print)
-
-
-def _cmd_rebuild(args: argparse.Namespace, settings: Settings) -> int:
-    from javmem.rebuild import run_rebuild
-
-    return run_rebuild(args, settings, out=_print)
+# 只转一手的命令：名字 → (模块, 加参数的, 跑的)。参数照那个模块自己的加；跑的时候照 (args, settings, out=_print) 叫，
+# versions 不要 settings（减肥块 5：原来一条一个 _cmd_ 函数、注册时各 import 一回）。
+_FORWARDED: dict[str, tuple[str, str, str]] = {
+    "versions": ("javmem.versions", "add_arguments", "run"),
+    "backup": ("javmem.backup", "add_backup_arguments", "run_backup"),
+    "restore-check": ("javmem.backup", "add_restore_arguments", "run_restore_check"),
+    "rebuild": ("javmem.rebuild", "add_arguments", "run_rebuild"),
+    "release": ("javmem.release", "add_arguments", "run"),
+    "cycle": ("javmem.cycle", "add_arguments", "run_cycle"),
+    "schedule": ("javmem.schedule.cli", "add_arguments", "run"),
+    "sources": ("javmem.newbot", "add_arguments", "run"),
+}
 
 
-def _cmd_release(args: argparse.Namespace, settings: Settings) -> int:
-    from javmem.release import run as run_release
-
-    return run_release(args, settings, out=_print)
-
-
-def _cmd_cycle(args: argparse.Namespace, settings: Settings) -> int:
-    from javmem.cycle import run_cycle
-
-    return run_cycle(args, settings, out=_print)
+def _cmd_forwarded(args: argparse.Namespace, settings: Settings) -> int:
+    module, _, name = _FORWARDED[args.forwarded]
+    run = getattr(importlib.import_module(module), name)
+    return run(args, out=_print) if args.forwarded == "versions" else run(args, settings, out=_print)
 
 
-def _cmd_schedule(args: argparse.Namespace, settings: Settings) -> int:
-    from javmem.schedule.cli import run as run_schedule
-
-    return run_schedule(args, settings, out=_print)
-
-
-def _cmd_sources(args: argparse.Namespace, settings: Settings) -> int:
-    from javmem.newbot import run as run_sources
-
-    return run_sources(args, settings, out=_print)
-
-
-def _cmd_restore_check(args: argparse.Namespace, settings: Settings) -> int:
-    from javmem.backup import run_restore_check
-
-    return run_restore_check(args, settings, out=_print)
+def _forward(commands: argparse._SubParsersAction, name: str, help_text: str) -> None:  # type: ignore[type-arg]
+    """登记一条只转一手的命令（_FORWARDED）：参数照那个模块加，跑的时候交给 _cmd_forwarded。是哪一条记在 forwarded 里，不看
+    args.command：schedule run 自己也有一个 command（-- 后面那条），会把它盖掉（v0.11.0 的计划任务一跑就错，v0.11.1 修）。"""
+    module, add, _ = _FORWARDED[name]
+    parser = commands.add_parser(name, help=help_text)
+    getattr(importlib.import_module(module), add)(parser)
+    parser.set_defaults(func=_cmd_forwarded, forwarded=name)
 
 
 def _make_source_dirs(settings: Settings) -> int:
@@ -327,6 +314,8 @@ def _cmd_patrol(args: argparse.Namespace, settings: Settings) -> int:
             _print(f"{prefix}{item.kind}：{item.message}{repeated}{ref}")
         for item in report.skipped:  # 不算要看的
             _print(f"{item.kind}：{item.message}")
+        for note in report.notes:  # 不用管，说一声
+            _print(note)
         _print(f"巡检：{len(items)} 件要看" if items else "巡检：没有要看的")
         if any(item.ref for item in items):
             _print("看过了不用再报的：javmem patrol --ack 〔〕里的编号，或者 --ack-kind 种类")
@@ -529,7 +518,11 @@ def _print_review_item(item: ReviewItem) -> None:
         _print(f"    {detail.get('type')}「{detail.get('name')}」{detail.get('entity_id')}，像这几个：{candidates}；待确认的事实 {detail.get('pending_facts')} 条")
     elif item.kind == "evidence_withdrawn":
         fact_line("冻结的", detail.get("fact") or detail.get("relation"))
-        _print(f"    证据所在的包撤回了：{'、'.join(detail.get('packets') or [])}")  # type: ignore[arg-type]
+        _print(f"    证据所在的包撤回了：{'、'.join(detail.get('withdrawn') or detail.get('packets') or [])}")  # type: ignore[arg-type]
+        if detail.get("said"):
+            said = "、".join(f"{one['sentence']}（第 {one['revision']} 版）" for one in detail["said"])  # type: ignore[index,union-attr]
+            _print(f"    你冻结的那一句出自 {said}，那一包没撤回，后来重发的那一版里没有这一句了；"
+                   "--keep frozen 放回来，--drop 连这一句一起删掉，--keep hidden 接着藏着")
     elif item.kind in SHARE_REASONS and "share" in detail:  # 点名共享（H3.4）
         zone = "、".join(detail.get("origin_zone") or [])  # type: ignore[arg-type]
         _print(f"    共享 #{detail.get('share')}（{detail.get('state')}）共享出去的那句话：{detail.get('text')}")
@@ -593,6 +586,25 @@ def _cmd_audit(args: argparse.Namespace, settings: Settings) -> int:
     return EXIT_OK
 
 
+def _ledger_to_look(settings: Settings, library: str) -> sqlite3.Connection:
+    """只看的命令（列待确认、列合并提议）读的账本：只读打开，一个字节不写，没有账本也不建。版本对不上的不往下看，和 audit、
+    windows 一样报出来（D342）：以前拿写的那种打开法看一眼，老账本当场就升了，老代码从此打不开。"""
+    path = settings.library(library).db_path
+    if not path.is_file():
+        raise ConfigError(f"{library} 库还没有账本")
+    conn = connect_readonly(path)
+    try:
+        version = schema_version(conn)
+        if version > latest_version():
+            raise LedgerError("账本的版本比代码新，先升级代码")
+        if version < latest_version():
+            raise LedgerError("账本不是最新的版本：先跑一次 javmem init（或者收件）把账本升上去（升了以后老代码就打不开了；这条只看，不替你升）")
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
 def _cmd_review(args: argparse.Namespace, settings: Settings) -> int:
     """待确认队列（D6）：看、处理一条、每天一条数量提醒（30 天没人处理就两边都留）。"""
     if args.remind and (args.export is not None or args.import_file is not None or args.decide is not None):
@@ -630,9 +642,10 @@ def _cmd_review(args: argparse.Namespace, settings: Settings) -> int:
         _print(f"#{number} 定了：{choice}")
         _say_graph(args, _graph_after_admin(settings, args.library))  # 主图（J5.6）
         return EXIT_OK
-    conn = open_ledger(settings.library(args.library))
+    conn = _ledger_to_look(settings, args.library)
     try:
         items = open_items(conn, settings)
+        lapsed = lapsed_line(conn)
     finally:
         conn.close()
     if args.json:
@@ -645,6 +658,8 @@ def _cmd_review(args: argparse.Namespace, settings: Settings) -> int:
     if items:
         _print("处理一条：javmem review --library 库 --decide 编号 --keep frozen|new|both|hidden，或者 --drop；"
                "软变化的答 --verdict A 到 E（可以加 --at 哪天、--condition 等什么）")
+    if lapsed:
+        _print(lapsed)
     return EXIT_OK
 
 
@@ -701,7 +716,7 @@ def _review_carry(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def _entities_ledger(settings: Settings, library: str) -> sqlite3.Connection:
-    """合并工具读的账本：库要已经有账本，不然 open_ledger 会建一本空的。"""
+    """合并工具要改账本的那几样、确认卡片（要预演一遍合并）用的账本：旧的升到最新；库要已经有账本，不然 open_ledger 会建一本空的。"""
     if not settings.library(library).db_path.is_file():
         raise ConfigError(f"{library} 库还没有账本")
     return open_ledger(settings.library(library))
@@ -721,7 +736,7 @@ def _cmd_entities(args: argparse.Namespace, settings: Settings) -> int:
     if actions:
         return _entities_change(args, settings)
     lexicon = load_lexicon(settings.lexicon_file)
-    conn = _entities_ledger(settings, args.library)
+    conn = _ledger_to_look(settings, args.library)
     try:
         proposals = find_proposals(conn, lexicon, args.source or SOURCES)
         infos = {proposal.proposal_id: describe(conn, proposal) for proposal in proposals}
@@ -1048,6 +1063,21 @@ def _select_windows(windows: list[Window], wanted: Sequence[str] | None) -> list
     return [window for window in windows if window.window_id in chosen]
 
 
+def _judging_this_run(label: str, noun: str, result: Any) -> str:
+    """判断 C（label“判断 C ”、noun“关系”）、进图前检查（“事实的判断”“事实”）这一回问了多少那一句：本机那一档、第二档。"""
+    local = result.local
+    llm = "" if result.llm is None else (
+        f"；第二档新判 {result.llm.count('done')}，失败 {result.llm.count('failed')}，没开始 {result.llm.count('not_started')}"
+    )
+    return (
+        f"{label}这次：要判的{noun} {result.relations} 条；本机那一档新问 {local.asked}，存过的 {local.cached}，"
+        f"连不上的 {local.failed}，回的不是“是 / 否”的 {local.no_answer}，说太长、不收的 {local.rejected}"
+        f"（以前说过太长、这次没再问的 {local.too_long_before}；输入 {local.input_tokens}，"
+        f"输出 {local.output_tokens} token）{llm}；第二档存过的 {result.llm_cached}，"
+        f"以前重调也没用的 {result.llm_failed_before}，打码没打干净不发的 {result.llm_unsent}"
+    )
+
+
 def _cmd_extract(args: argparse.Namespace, settings: Settings) -> int:
     """L3 抽取。存过的不再调；--max-minutes 到了不再开始新的调用，重跑接着来。
 
@@ -1357,21 +1387,8 @@ def _cmd_extract(args: argparse.Namespace, settings: Settings) -> int:
     if judge_result is not None:
         judged = summary["judge"]
         assert isinstance(judged, dict)
-        local_run = judge_result.local
         judge_waiting = int(judged["windows_waiting"])
-        llm_text = ""
-        if judge_result.llm is not None:
-            llm_text = (
-                f"；第二档新判 {judge_result.llm.count('done')}，失败 {judge_result.llm.count('failed')}，"
-                f"没开始 {judge_result.llm.count('not_started')}"
-            )
-        _print(
-            f"判断 C 这次：要判的关系 {judge_result.relations} 条；本机那一档新问 {local_run.asked}，存过的 {local_run.cached}，"
-            f"连不上的 {local_run.failed}，回的不是“是 / 否”的 {local_run.no_answer}，说太长、不收的 {local_run.rejected}"
-            f"（以前说过太长、这次没再问的 {local_run.too_long_before}；输入 {local_run.input_tokens}，"
-            f"输出 {local_run.output_tokens} token）{llm_text}；第二档存过的 {judge_result.llm_cached}，"
-            f"以前重调也没用的 {judge_result.llm_failed_before}，打码没打干净不发的 {judge_result.llm_unsent}"
-        )
+        _print(_judging_this_run("判断 C ", "关系", judge_result))
         _print(
             f"判断 C 一整遍：判过的 {judged['judged']} 条，留下 {judged['kept']}，挡下 {judged['blocked']}"
             f"（{_count_text(judged['blocked_by_code'])}），还没判完的窗口 {judge_waiting}"  # type: ignore[arg-type]
@@ -1382,21 +1399,8 @@ def _cmd_extract(args: argparse.Namespace, settings: Settings) -> int:
     if fact_result is not None:
         facts = summary["precheck"]
         assert isinstance(facts, dict)
-        fact_local = fact_result.local
         fact_waiting = int(facts["windows_waiting"])
-        fact_llm = ""
-        if fact_result.llm is not None:
-            fact_llm = (
-                f"；第二档新判 {fact_result.llm.count('done')}，失败 {fact_result.llm.count('failed')}，"
-                f"没开始 {fact_result.llm.count('not_started')}"
-            )
-        _print(
-            f"事实的判断这次：要判的事实 {fact_result.relations} 条；本机那一档新问 {fact_local.asked}，存过的 {fact_local.cached}，"
-            f"连不上的 {fact_local.failed}，回的不是“是 / 否”的 {fact_local.no_answer}，说太长、不收的 {fact_local.rejected}"
-            f"（以前说过太长、这次没再问的 {fact_local.too_long_before}；输入 {fact_local.input_tokens}，"
-            f"输出 {fact_local.output_tokens} token）{fact_llm}；第二档存过的 {fact_result.llm_cached}，"
-            f"以前重调也没用的 {fact_result.llm_failed_before}，打码没打干净不发的 {fact_result.llm_unsent}"
-        )
+        _print(_judging_this_run("事实的判断", "事实", fact_result))
         _print(
             f"事实的判断一整遍：判过的 {facts['judged']} 条，留下 {facts['kept']}，挡下 {facts['blocked']}"
             f"（{_count_text(facts['blocked_by_code'])}），转人工 {facts['held']}（{_count_text(facts['held_by_code'])}），"  # type: ignore[arg-type]
@@ -1497,6 +1501,27 @@ def _recheck_counts(checked: Sequence[object]) -> dict[str, int]:
     return found
 
 
+def _checked(windows: Sequence[Window], store: ResultStore, model: Any, patterns: Sequence[RedactionPattern], prompt: str,
+             options: Mapping[str, object], recheck_name: str | None, judge_spec: Any, prechecks: Any,
+             fact_spec: Any) -> tuple[list[Any], dict[str, object] | None]:
+    """verify、write 一样的那一串，照存下的结果、判定：L4 的规则（verify_windows）→ 模型复核（--recheck）→ 判断 C
+    → 进图前检查（J5.3，过了规则的事实）。回核过的窗口，和判断 C 的小结（在进图前检查以前数：还没判完的窗口只算判断 C 的；
+    没开是 None）。"""
+    checked = verify_windows(
+        windows, store, model, patterns, prompt=prompt,
+        lexicon=options["lexicon"], owner_names=options["owner_names"],  # type: ignore[arg-type]
+    )
+    if recheck_name is not None:
+        checked = recheck_half().apply_rechecks(checked, store, recheck_name, patterns)
+    judged_c: dict[str, object] | None = None
+    if judge_spec is not None:
+        checked = reljudge.apply_judgments(checked, store, judge_spec, patterns)
+        judged_c = reljudge.summarize_judgments(checked)
+    if prechecks is not None and fact_spec is not None:
+        checked = precheck.precheck_half().apply(checked, store, fact_spec, patterns, strict=prechecks.strict)
+    return checked, judged_c
+
+
 def _cmd_verify(args: argparse.Namespace, settings: Settings) -> int:
     """L4 核对：拿结果库里 L3 的结果，事实按 G1 到 G7、关系按 R1 到 R6 核一遍，只出数。不调模型，不写账本。
 
@@ -1523,18 +1548,8 @@ def _cmd_verify(args: argparse.Namespace, settings: Settings) -> int:
     store_dir = Path(args.store) if args.store else settings.require_data_dir() / "l3"
     _require_store(store_dir)
     with ResultStore(store_dir) as store:
-        checked = verify_windows(
-            windows, store, model, patterns, prompt=prompt,
-            lexicon=options["lexicon"], owner_names=options["owner_names"],  # type: ignore[arg-type]
-        )
-        if recheck_name is not None:
-            checked = recheck_half().apply_rechecks(checked, store, recheck_name, patterns)
-        judged_c: dict[str, object] | None = None
-        if judge_spec is not None:
-            checked = reljudge.apply_judgments(checked, store, judge_spec, patterns)
-            judged_c = reljudge.summarize_judgments(checked)  # 事实的判断以前数：还没判完的窗口只算判断 C 的
-        if prechecks is not None and fact_spec is not None:  # 进图前检查（J5.3）：过了规则的事实照存下的判定
-            checked = precheck.precheck_half().apply(checked, store, fact_spec, patterns, strict=prechecks.strict)
+        checked, judged_c = _checked(windows, store, model, patterns, prompt, options, recheck_name, judge_spec, prechecks,
+                                     fact_spec)
     summary = summarize_checks([item.check for item in checked if item.check is not None])
     summary["windows_without_result"] = sum(1 for item in checked if item.skipped == NO_RESULT)
     summary["windows_not_sent"] = sum(1 for item in checked if item.skipped == NOT_SENT)
@@ -1676,18 +1691,9 @@ def _cmd_write(args: argparse.Namespace, settings: Settings) -> int:
         )
 
     with lock, ResultStore(store_dir) as store, VectorCache(vectors_dir) as cache:
-        checked = verify_windows(
-            windows, store, model, patterns, prompt=prompt,
-            lexicon=options["lexicon"], owner_names=options["owner_names"],  # type: ignore[arg-type]
-        )
-        if recheck_name is not None:
-            checked = recheck_half().apply_rechecks(checked, store, recheck_name, patterns)
-        judged_c: dict[str, object] | None = None
-        if judge_spec is not None:  # 过了规则的关系还没判完的窗口不写，包留着排队
-            checked = reljudge.apply_judgments(checked, store, judge_spec, patterns)
-            judged_c = reljudge.summarize_judgments(checked)
-        if prechecks is not None and fact_spec is not None:  # 进图前检查（J5.3）：过了规则的事实还没判完的窗口也不写
-            checked = precheck.precheck_half().apply(checked, store, fact_spec, patterns, strict=prechecks.strict)
+        # 过了规则的关系、事实还没判完的窗口不写，包留着排队
+        checked, judged_c = _checked(windows, store, model, patterns, prompt, options, recheck_name, judge_spec, prechecks,
+                                     fact_spec)
         conn = open_ledger(library)
         try:
             if args.fake_embeddings:
@@ -1917,6 +1923,7 @@ def _cmd_withdraw(args: argparse.Namespace, settings: Settings) -> int:
             raise ConfigError(f"撤回记录读不了：{type(error).__name__}") from None
         if not isinstance(records, dict):
             raise ConfigError("撤回记录的格式不对")
+    side = require_side(settings, args.library)  # 用过支线、这里又没装那一半：先停，什么都没动
     store, vectors = _admin_dirs(args, settings)
     try:
         report = withdraw(
@@ -1955,6 +1962,8 @@ def _cmd_withdraw(args: argparse.Namespace, settings: Settings) -> int:
         )
         if report.hidden:
             _print(f"证据都撤回了的冻结事实、关系 {len(report.hidden)} 条：先藏起来，进了待确认，等主人定")
+        if report.lapsed:
+            _print(f"跟着撤回的话定过的软变化 {len(report.lapsed)} 条，现在不算了：{'、'.join(f'#{one}' for one in report.lapsed)}（解除撤回又照算）")
         store_text = f"窗口 {report.store_windows} 个、结果 {report.store_results} 个"
         _print(f"L3 结果库：{store_text}；向量缓存删了 {report.vectors_deleted} 条；软变化判定（soft.db）删了 {report.soft_deleted} 条")
         if report.query_log_deleted is not None:  # 有问答日志的数据目录（D243 ③）
@@ -1971,7 +1980,7 @@ def _cmd_withdraw(args: argparse.Namespace, settings: Settings) -> int:
     for problem in report.query_log_problems:  # 问答日志没清成的：--json 的也说（打到 stderr），退出码 1
         _say(args, f"没做成：{problem}")
     _say_graph(args, graph, withdrawn=True)
-    _side_after_withdraw(args, settings)
+    _side_after_withdraw(args, settings, side)
     if report.query_log_problems:
         return EXIT_ATTENTION
     return EXIT_OK if graph.status in graph_hook.FINE else EXIT_ATTENTION
@@ -2020,12 +2029,14 @@ def _say(args: argparse.Namespace, line: str) -> None:
         _print(line)
 
 
-def _side_after_withdraw(args: argparse.Namespace, settings: Settings,
+def _side_after_withdraw(args: argparse.Namespace, settings: Settings, side: ModuleType | None,
                          purged: Mapping[str, Sequence[int]] | None = None) -> None:
     """撤回、彻底删除做完以后，支线的体检库也扫一遍（J6.4，javmem.side.hook）。没用过支线的库什么都不做。
+    side：一开头 require_side 回的那一半；没接上（正式库，这个库也没用过支线，一开头核过）是 None，什么都不做。
     purged：彻底删除的包号 → 这一次删了哪几版（提示“体检库里可能还留着”只对进过体检库的那几版说）。
     要 JSON 输出的，支线的几句打到 stderr。"""
-    from javmem.side.hook import after_withdraw
+    if side is None:
+        return
 
     def say(text: str) -> None:
         if args.json:
@@ -2033,7 +2044,7 @@ def _side_after_withdraw(args: argparse.Namespace, settings: Settings,
         else:
             _print(text)
 
-    after_withdraw(settings, args.library, purged=purged or {}, out=say)
+    side.after_withdraw(settings, args.library, purged=purged or {}, out=say)
 
 
 def _cmd_purge(args: argparse.Namespace, settings: Settings) -> int:
@@ -2042,6 +2053,7 @@ def _cmd_purge(args: argparse.Namespace, settings: Settings) -> int:
         what = f"{args.packet} 第 {args.revision} 版" if args.revision is not None else f"{args.packet} 的全部版本"
         _print(f"会删掉 {what} 的归档文件和原文，回不来。确定的话加 --yes")
         return EXIT_ATTENTION
+    side = require_side(settings, args.library)  # 用过支线、这里又没装那一半：先停，什么都没动
     store, vectors = _admin_dirs(args, settings)
     try:
         report = purge(settings, args.library, args.packet, revision=args.revision, store_dir=store, vectors_dir=vectors)
@@ -2068,7 +2080,7 @@ def _cmd_purge(args: argparse.Namespace, settings: Settings) -> int:
     _say_graph(args, graph, withdrawn=True)
     if graph.status != "not_set_up" and report.revisions:  # 这本账接着主图、这一次真删了：社区版磁盘上可能还留着
         _say(args, graph_hook.purge_note(args.library, synced=graph.status in graph_hook.FINE))
-    _side_after_withdraw(args, settings, purged={args.packet: report.revisions})
+    _side_after_withdraw(args, settings, side, purged={args.packet: report.revisions})
     for problem in report.query_log_problems:  # 问答日志没清成的（D243 修补）：再跑一次 purge 也接着清
         _say(args, f"没做成：{problem}")
     if report.incomplete:
@@ -2098,21 +2110,6 @@ def _cmd_export_facts(args: argparse.Namespace, settings: Settings) -> int:
         conn.close()
     _print(f"事实 {written} 条写到 {args.out}" + (f"，包 {packet_rows} 个写到 {args.packets}" if args.packets else ""))
     return EXIT_OK
-
-
-def _cmd_score(args: argparse.Namespace, settings: Settings) -> int:
-    """打分（J3.8）：不碰数据目录，只读点名的账本、结果库和金标准，写进 --out。"""
-    del settings
-    from javmem.scoring.run import run
-
-    return run(args, out=_print)
-
-
-def _cmd_side(args: argparse.Namespace, settings: Settings) -> int:
-    """Graphiti 支线（第 6 步）：init、run、sweep、status、export，见 javmem.side.cli。"""
-    from javmem.side.cli import run
-
-    return run(args, settings, out=_print)
 
 
 def _cmd_graph(args: argparse.Namespace, settings: Settings) -> int:
@@ -2214,57 +2211,19 @@ def build_parser() -> argparse.ArgumentParser:
     version = commands.add_parser("version", help="看版本")
     version.set_defaults(func=_cmd_version)
 
-    versions_cmd = commands.add_parser(
-        "versions", help="这一套现在用的全部版本（U2）：代码、账本、规则、提示词、模型、探针；--save 存基准（仓库外），--check 和基准比"
-    )
-    from javmem.versions import add_arguments as _versions_arguments
-
-    _versions_arguments(versions_cmd)
-    versions_cmd.set_defaults(func=_cmd_versions)
-
+    _forward(commands, "versions",
+             "这一套现在用的全部版本（U2）：代码、账本、规则、提示词、模型、探针；--save 存基准（仓库外），--check 和基准比")
     put_back("regress")
-
-    from javmem.backup import add_backup_arguments, add_restore_arguments
-
-    backup_cmd = commands.add_parser("backup", help="备份（U2）：拿锁、在线备份 SQLite、拷归档和配置、记清单，--push 再推到异地")
-    add_backup_arguments(backup_cmd)
-    backup_cmd.set_defaults(func=_cmd_backup)
-    restore_cmd = commands.add_parser("restore-check", help="恢复核对（U2）：核清单、恢复到新目录、照撤回清单再删一遍、比巡检")
-    add_restore_arguments(restore_cmd)
-    restore_cmd.set_defaults(func=_cmd_restore_check)
-    rebuild_cmd = commands.add_parser(
-        "rebuild", help="整本重建（H3.1）：拿一份备份快照，用这一份代码把原包重新收、抽、写成一个新的数据目录，决定、撤回带过去")
-    from javmem.rebuild import add_arguments as _rebuild_arguments
-
-    _rebuild_arguments(rebuild_cmd)
-    rebuild_cmd.set_defaults(func=_cmd_rebuild)
-    release_cmd = commands.add_parser(
-        "release", help="换版本、退回去（H3.1）：swap 把建好的账本这一摊对调进来，record 记一笔现在是哪一套，status 看盯到哪天")
-    from javmem.release import add_arguments as _release_arguments
-
-    _release_arguments(release_cmd)
-    release_cmd.set_defaults(func=_cmd_release)
-
-    cycle_cmd = commands.add_parser(
-        "cycle", help="按时跑的一轮（D248）：前面的程序、收件、抽取（每回封顶）、写账、同步主图，剩下的下一回接着")
-    from javmem.cycle import add_arguments as _cycle_arguments
-
-    _cycle_arguments(cycle_cmd)
-    cycle_cmd.set_defaults(func=_cmd_cycle)
-
-    schedule_cmd = commands.add_parser(
-        "schedule", help="按时跑（D248）：把一轮和提醒、巡检、备份、查版本、登录时起主图注册成计划任务，看状态")
-    from javmem.schedule.cli import add_arguments as _schedule_arguments
-
-    _schedule_arguments(schedule_cmd)
-    schedule_cmd.set_defaults(func=_cmd_schedule)
-
-    sources_cmd = commands.add_parser(
-        "sources", help="新 Bot（D256）：add 照规矩拟好区、来源登记、转换规则、身份、Bot 名单，加 --yes 才写；pending 看没登记的流")
-    from javmem.newbot import add_arguments as _sources_arguments
-
-    _sources_arguments(sources_cmd)
-    sources_cmd.set_defaults(func=_cmd_sources)
+    _forward(commands, "backup", "备份（U2）：拿锁、在线备份 SQLite、拷归档和配置、记清单，--push 再推到异地")
+    _forward(commands, "restore-check", "恢复核对（U2）：核清单、恢复到新目录、照撤回清单再删一遍、比巡检")
+    _forward(commands, "rebuild",
+             "整本重建（H3.1）：拿一份备份快照，用这一份代码把原包重新收、抽、写成一个新的数据目录，决定、撤回带过去")
+    _forward(commands, "release",
+             "换版本、退回去（H3.1）：swap 把建好的账本这一摊对调进来，record 记一笔现在是哪一套，status 看盯到哪天")
+    _forward(commands, "cycle", "按时跑的一轮（D248）：前面的程序、收件、抽取（每回封顶）、写账、同步主图，剩下的下一回接着")
+    _forward(commands, "schedule", "按时跑（D248）：把一轮和提醒、巡检、备份、查版本、登录时起主图注册成计划任务，看状态")
+    _forward(commands, "sources",
+             "新 Bot（D256）：add 照规矩拟好区、来源登记、转换规则、身份、Bot 名单，加 --yes 才写；pending 看没登记的流")
 
     put_back("drill", "demo", "gold", "selfcheck", "quiz")
 
@@ -2498,19 +2457,9 @@ def build_parser() -> argparse.ArgumentParser:
     export.add_argument("--hidden", action="store_true", help="藏起来的事实（证据都撤回了）也导出")
     export.set_defaults(func=_cmd_export_facts)
 
-    score_cmd = commands.add_parser("score", help="打分：拿金标准给一边的抽取结果打分（J3.8，不调模型，输出放仓库外）")
-    from javmem.scoring.run import add_arguments as _score_arguments
+    put_back("score", "soft")
 
-    _score_arguments(score_cmd)
-    score_cmd.set_defaults(func=_cmd_score)
-
-    put_back("soft")
-
-    side_cmd = commands.add_parser("side", help="Graphiti 支线（第 6 步）：本机 Qwen 抽、结果只进体检库，导出打分、扫一遍")
-    from javmem.side.cli import add_arguments as _side_arguments
-
-    _side_arguments(side_cmd)
-    side_cmd.set_defaults(func=_cmd_side)
+    put_back("side")
 
     graph_cmd = commands.add_parser("graph", help="主图（第 5 步）：接上图、同步、整张重建、导出、比对")
     from javmem.graph.cli import add_arguments as _graph_arguments

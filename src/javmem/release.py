@@ -45,12 +45,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from javmem.config import LIBRARY_NAMES, ConfigError, Settings
+from javmem.filelock import held
 from javmem.query.graphhook import VECTOR
 
-if os.name == "nt":
-    import msvcrt
-else:  # pragma: no cover
-    import fcntl
 
 RECORD_FILE = "release.json"  # 数据目录 logs/ 下：现在是哪一套
 BROKEN_FILE = "release-swap-broken.json"  # 对调挪到一半、挪不回去时记的一笔：巡检报“!!”，人处理完删掉
@@ -282,26 +279,8 @@ def _soft_lock(data_dir: Path) -> Iterator[None]:
         return
     from javmem.soft.verdicts import LOCK_FILE, StoreBusy
 
-    handle = open(folder / LOCK_FILE, "a+b")  # noqa: SIM115
-    try:
-        try:
-            if os.name == "nt":
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:  # pragma: no cover
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise StoreBusy("软变化判定正在跑") from None
-        try:
-            yield
-        finally:
-            if os.name == "nt":
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:  # pragma: no cover
-                fcntl.flock(handle, fcntl.LOCK_UN)
-    finally:
-        handle.close()
+    with held(folder / LOCK_FILE, StoreBusy("软变化判定正在跑")):
+        yield
 
 
 def _move(source: Path, target: Path, wait: float, sleep: Callable[[float], None] = time.sleep) -> None:
@@ -319,7 +298,7 @@ def _move(source: Path, target: Path, wait: float, sleep: Callable[[float], None
 
 
 def _aside(path: Path, park: Path, wait: float) -> Path:
-    """挪的空档里有命令在这儿新建了东西（列待确认会建一本空账本、手动抽取会建结果库）：挪到 --park/intruded/ 底下，不当真的。"""
+    """挪的空档里有命令在这儿新建了东西（init、share --list 会建一本空账本、手动抽取会建结果库）：挪到 --park/intruded/ 底下，不当真的。"""
     folder = park / "intruded"
     folder.mkdir(parents=True, exist_ok=True)
     target = folder / path.name

@@ -1126,10 +1126,7 @@ def forget_private_revisions(
         keep = set(noted)
         store.delete_windows([pair for pair in doomed if pair not in keep])
         return len(doomed) - len(keep)
-    store.delete_windows(doomed)
-    store.forget_preb(revisions=revisions)  # 预处理 B 从旧版本里学来的名字、没有窗口的标注也删
-    store.forget_prea(revisions=revisions)  # 预处理 A 没有窗口的标注也删
-    store.forget_prer(revisions=revisions)  # 放进去的现有关系：没有窗口的、出自旧版本的也删
+    store.forget(doomed, revisions=revisions)  # 预处理 B、A、放进去的现有关系：出自旧版本的、没有窗口的也删
     return len(doomed)
 
 

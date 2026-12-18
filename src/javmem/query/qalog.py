@@ -38,6 +38,7 @@ from pathlib import Path
 from typing import Any
 
 from javmem.config import QUERY_LOG_SUFFIX, ConfigError, Settings, inside_repo, query_log_relative
+from javmem.filelock import lock, unlock
 
 FORMAT = "javmem-query-log/1"
 ROW_PREFIX = b'{"format": "javmem-query-log/'  # 每一行都这样开头（format 排第一）：开头不是这样的文件不往里写
@@ -59,11 +60,6 @@ LOCK_BYTE = 1 << 30  # Windows 上锁 .lock 文件远处的这一个字节（照
 # 这几个字 json.dumps 原样写，按 str.splitlines() 读的程序会把一行断成几截：照 JSON 的转义写（它们只会出现在字符串里）
 _LINE_BREAKS = {" ": "\\u2028", " ": "\\u2029", "\x85": "\\u0085"}
 
-if os.name == "nt":
-    import msvcrt
-else:
-    import fcntl
-
 
 class LogBusy(OSError):
     """日志的锁一直被别的进程拿着（撤回正在重写这一本）。"""
@@ -77,16 +73,11 @@ class NotAQueryLog(Exception):
 def _locked(path: Path, wait: float = CLEAN_WAIT) -> Iterator[None]:
     """问答日志的锁（旁边的 .lock）：追加一行、撤回时重写都拿它。拿不到每 LOCK_RETRY 秒再试，过了 wait 秒还拿不到抛 LogBusy。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    handle = open(path.with_name(path.name + LOCK_SUFFIX), "a+b")  # 锁要一直拿着，到 finally 才关
-    try:
+    with open(path.with_name(path.name + LOCK_SUFFIX), "a+b") as handle:  # 锁要一直拿着，最后才关
         deadline = time.monotonic() + wait
         while True:
             try:
-                if os.name == "nt":
-                    handle.seek(LOCK_BYTE)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock(handle, LOCK_BYTE)
                 break
             except OSError:
                 if time.monotonic() >= deadline:
@@ -95,13 +86,7 @@ def _locked(path: Path, wait: float = CLEAN_WAIT) -> Iterator[None]:
         try:
             yield
         finally:
-            if os.name == "nt":
-                handle.seek(LOCK_BYTE)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-    finally:
-        handle.close()
+            unlock(handle, LOCK_BYTE)
 
 
 def _replace(temp: Path, path: Path) -> None:
@@ -514,20 +499,9 @@ def record(settings: Settings, tool: str, arguments: Mapping[str, object], resul
 
 def _touches(row: Mapping[str, object], packets: Collection[str], sentences: Collection[str]) -> bool:
     """这一行查回来的东西指没指着撤回的内容：原文句、证据句是撤回了的，或者是撤回了的包里的；出处写着撤回了的包。
-    样子不对的（items 不是列表、编号不是字）当没有。"""
-    items = row.get("items")
-    for item in items if isinstance(items, list) else []:
-        if not isinstance(item, Mapping):
-            continue
-        found = item.get("sentences")
-        ids = [item.get("id")] if item.get("kind") == "raw" else []
-        for sentence_id in ids + (found if isinstance(found, list) else []):
-            if isinstance(sentence_id, str) and (sentence_id in sentences or sentence_id.split("#", 1)[0] in packets):
-                return True
-        shown = item.get("packets")
-        if any(isinstance(packet, str) and packet in packets for packet in (shown if isinstance(shown, list) else [])):
-            return True
-    return False
+    样子不对的（items 不是列表、编号不是字）当没有。碰到的包号、句子编号照 _referenced 认（记下以前核一遍的也是它）。"""
+    found_packets, found_sentences = _referenced(row)
+    return not (found_sentences.isdisjoint(sentences) and found_packets.isdisjoint(packets))
 
 
 def _mentions(raw: bytes, packets: Collection[str], sentences: Collection[str]) -> bool:

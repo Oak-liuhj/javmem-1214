@@ -46,6 +46,7 @@ from javmem.attachments import (
     read_attachment,
 )
 from javmem.config import ConfigError
+from javmem.filelock import held
 from javmem.packet import Rejected, validate_packet
 from javmem.packet.model import TEXT_NONE, Address
 from javmem.packet.render import (
@@ -67,10 +68,6 @@ from javmem.textconv import decode_bytes as _decode_bytes
 from javmem.timeutil import iso, parse_aware
 from javmem.yamlio import load_yaml
 
-if os.name == "nt":
-    import msvcrt
-else:
-    import fcntl
 
 FRAMEWORK = "mail-import"
 KINDS = ("backfill", "daily", "adhoc")
@@ -1058,23 +1055,8 @@ class State:
 def _lock(path: Path) -> Iterator[None]:
     """同一个来源同一时间只有一个导入在跑，不然两边都以为那几封没导过。进程死了系统会放开锁。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "a+b") as handle:
-        try:
-            if os.name == "nt":
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise ImportBusy("这个来源已经有一个导入在跑") from None
-        try:
-            yield
-        finally:
-            if os.name == "nt":
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(handle, fcntl.LOCK_UN)
+    with held(path, ImportBusy("这个来源已经有一个导入在跑")):
+        yield
 
 
 # ---------- 往来串和可见范围 ----------

@@ -41,21 +41,26 @@ l3-v21）才做，选别的不做、也不加。
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime
 from typing import TYPE_CHECKING
 
 from javmem.packet.model import ORIGIN_SAID
 from javmem.pipeline.normalize import ATTACHMENT, FORWARDED, HEADER, NEW, QUOTED_ONLY, SIGNATURE_INFO
+from javmem.pipeline.notes import add_notes
+from javmem.pipeline.notes import clean as _clean
+from javmem.pipeline.notes import now as _now
 from javmem.pipeline.render import RenderedWindow, render_window
 from javmem.pipeline.window import Window, WindowBlock, WindowLine
 from javmem.redaction import RedactionPattern
+from javmem.timeutil import add_days as _add_days
+from javmem.timeutil import add_months as _add_months
 from javmem.timeutil import iso
+from javmem.timeutil import safe_date as _day
 from javmem.zh.numbers import cn_number
 
 if TYPE_CHECKING:
@@ -66,7 +71,6 @@ NOTE_LABEL = "日子"
 NIGHT_END = 5  # 0 点到这个钟点以前说的，拿这一天和前一天各算一遍
 MAX_PER_LINE = 6  # 一行最多标几处
 
-_ESCAPE = str.maketrans({"〔": "［", "〕": "］", "\n": " ", "\r": " "})
 _SP = "[ 　]?"
 _NUM = r"\d{1,2}|[一二三四五六七八九十]{1,3}"
 _PREFIX = "上上个?|下下个?|上个?|下个?|这个?|本"
@@ -191,42 +195,10 @@ class Found:
     skip: str = ""
 
 
-def _clean(text: str) -> str:
-    """写进标注的：〔〕换成［］、换行换成空格，伪造不了别的标注和行。"""
-    return str(text).translate(_ESCAPE).strip()
-
-
-def _sha(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def _now() -> str:
-    return iso(datetime.now(timezone.utc).astimezone())
-
-
 def _number(text: str | None) -> int | None:
     if not text:
         return None
     return int(text) if text.isdigit() else cn_number(text)
-
-
-def _day(year: int, month: int, number: int | None) -> date | None:
-    try:
-        return date(year, month, number) if number is not None else None
-    except (ValueError, OverflowError):
-        return None
-
-
-def _add_days(day: date, days: int) -> date | None:
-    try:
-        return day + timedelta(days=days)
-    except OverflowError:
-        return None
-
-
-def _add_months(year: int, month: int, delta: int) -> tuple[int, int]:
-    index = year * 12 + month - 1 + delta
-    return index // 12, index % 12 + 1
 
 
 def _prefix(raw: str) -> str:
@@ -588,22 +560,8 @@ def window_notes(window: Window, rendered: RenderedWindow) -> tuple[dict[str, li
 
 def apply_notes(rendered: RenderedWindow, notes: Mapping[str, Sequence[Sequence[str]]]) -> RenderedWindow:
     """把标注写进窗口：那一行编号后面、已有的〔〕标注后面加〔日子：说法 = 日子；…〕。别的行一字不变；
-    shown（L4 比引文用的原文）不变。"""
-    if not notes:
-        return rendered
-    out = []
-    for row in rendered.text.split("\n"):
-        ref, space, rest = row.partition(" ")
-        pairs = notes.get(ref) if space else None
-        if pairs and ref in rendered.shown:
-            note = f"〔{NOTE_LABEL}：" + "；".join(f"{_clean(text)} = {_clean(value)}" for text, value in pairs) + "〕"
-            at = 0
-            while rest.startswith("〔", at) and "〕" in rest[at:]:  # 原文里的〔〕都换成了［］，开头的〔只能是我们的标注
-                at = rest.index("〕", at) + 1
-            row = f"{ref} {rest[:at]}{note}{rest[at:]}"
-        out.append(row)
-    text = "\n".join(out)
-    return replace(rendered, text=text, sha256=_sha(text))
+    shown（L4 比引文用的原文）不变（javmem.pipeline.notes.add_notes）。"""
+    return add_notes(rendered, notes, NOTE_LABEL)
 
 
 # ---------- 抽之前标好、存进结果库 ----------

@@ -33,12 +33,9 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 
-if os.name == "nt":
-    import msvcrt
-else:
-    import fcntl
 
 from javmem.config import ConfigError, Settings
+from javmem.filelock import lock, unlock
 from javmem.schedule.proc import NOT_STARTED, run_tree
 from javmem.timeutil import iso
 
@@ -78,11 +75,7 @@ def file_lock(path: Path, wait: float = 0.0) -> Iterator[None]:
     with open(path, "a+b") as handle:
         while True:
             try:
-                if os.name == "nt":
-                    handle.seek(FAR_BYTE)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock(handle, FAR_BYTE)
                 break
             except OSError:
                 if time.monotonic() >= deadline:
@@ -91,11 +84,7 @@ def file_lock(path: Path, wait: float = 0.0) -> Iterator[None]:
         try:
             yield
         finally:
-            if os.name == "nt":
-                handle.seek(FAR_BYTE)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(handle, fcntl.LOCK_UN)
+            unlock(handle, FAR_BYTE)
 
 
 def default_log_dir(settings: Settings) -> Path:

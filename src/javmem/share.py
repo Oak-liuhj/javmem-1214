@@ -50,7 +50,7 @@ from javmem.embedding import (
     OpenAIEmbeddings,
     embed_all,
 )
-from javmem.intake import IntakeBusy, ingest_one, intake_lock, reconcile_library
+from javmem.intake import IntakeBusy, ingest_one, reconcile_library
 from javmem.ledger import open_ledger, transaction
 from javmem.names import name_spans
 from javmem.packet import Rejected, validate_packet
@@ -63,7 +63,7 @@ from javmem.pipeline.write import (
     SHARE_WINDOW_PREFIX,
     LedgerWriter,
     WriteBusy,
-    WriteLock,
+    admin_ledger,
     writer_options,
 )
 from javmem.raw.sentences import iter_sentences
@@ -305,6 +305,8 @@ def _origin(conn: sqlite3.Connection, item_id: str) -> sqlite3.Row:
         raise ShareError(f"{item_id} 藏着（证据都撤回了，等主人定）：先处理那条待确认")
     if row["status"] == "pending":
         raise ShareError(f"{item_id} 是待确认的：先定了再共享")
+    if row["superseded_by"] == item_id:
+        raise ShareError(f"{item_id} 是主人否掉的：不能共享")
     if row["superseded_by"] is not None:
         raise ShareError(f"{item_id} 已经被 {row['superseded_by']} 替代了：要共享就共享新的那条")
     if kind == "relation" and row["state"] == "ended":
@@ -773,68 +775,64 @@ def share_fact(
     options = writer_options(settings)
     report = ShareReport(library_name)
     data_dir = settings.require_data_dir()
-    with intake_lock(data_dir), WriteLock(data_dir):
-        conn = open_ledger(library)
-        try:
-            reconcile_library(settings, library, conn)
-            now = iso(settings.now())
-            writer = LedgerWriter(conn, extracted_by="", embedding_model=embedder.name if embedder else "", register=False,
-                                  **options)  # type: ignore[arg-type]
-            report.resumed = _resume(settings, conn, writer, source, library, now)
-            draft = make_draft(conn, settings, library_name, fact_id, text=text, value=value, names=names,
-                               allow_sensitive=allow_sensitive)
-            if draft.fingerprint != confirm:
-                raise ShareError(
-                    f"指纹对不上（现在是 {draft.fingerprint}，给的是 {confirm}）：拟好以后账本或者身份配置变了，"
-                    "不加 --yes 再跑一遍，照新的那一份再问主人"
-                )
-            moment = settings.now()
-            folder = library.inbox / source.id
-            minute = moment.replace(second=0, microsecond=0)
-            packet_id = next_packet_id(minute, source.id, _used_ids(conn, folder))
-            rendered = _render(source, library, packet_id, moment, draft.text)
-            _check_rendered(settings, registry, source, library, packet_id, rendered)
-            shape: dict[str, object] = {
-                "subject": draft.subject, "attribute": draft.attribute, "value": draft.value, "occurred_at": draft.occurred_at,
-                "time_precision": draft.time_precision, "entities": [list(item) for item in draft.entities],
-                "types": dict(draft.types),
-            }
-            origin_shape: dict[str, object] = {
-                "subject": draft.subject, "attribute": draft.attribute, "value": draft.origin_value,
-                "occurred_at": draft.occurred_at, "time_precision": draft.time_precision, "status": draft.origin_status,
-            }
-            if draft.relation is not None:  # 关系（第 5 步）：关系、客体、状态、日子照原条
-                shape.update({name: draft.relation[name] for name in (
-                    "relation_type", "object", "kinship", "state", "valid_from", "valid_to", "valid_from_precision",
-                    "valid_to_precision")})
-                origin_shape.update({"relation_type": draft.relation["relation_type"], "object": draft.relation["object"],
-                                     "state": draft.relation["state"]})
-            with transaction(conn):
-                cursor = conn.execute(
-                    "INSERT INTO shares (kind, state, packet_id, origin_id, origin_partitions, origin_sensitive, origin_prints,"
-                    " origin_shape, content, shape, names, rewritten, sensitive_ok, fingerprint, shared_at, created_at, updated_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        draft.kind, PENDING, packet_id, draft.origin_id, json.dumps(list(draft.origin_partitions), ensure_ascii=False),
-                        json.dumps(list(draft.origin_sensitive), ensure_ascii=False),
-                        json.dumps([list(item) for item in draft.origin_prints], ensure_ascii=False),
-                        json.dumps(origin_shape, ensure_ascii=False, sort_keys=True), draft.text,
-                        json.dumps(shape, ensure_ascii=False, sort_keys=True),
-                        json.dumps([{"entity_id": use.entity_id, "name": use.name} for use in draft.names], ensure_ascii=False),
-                        int(draft.rewritten), int(draft.sensitive_ok), draft.fingerprint, iso(moment), now, now,
-                    ),
-                )
-                report.share_id = int(cursor.lastrowid or 0)
-                report.packet_id = packet_id
-            report.resumed += [one for one in _resume(settings, conn, writer, source, library, now)
-                               if one != report.share_id]
-            item = conn.execute("SELECT item_id FROM shares WHERE share_id = ?", (report.share_id,)).fetchone()
-            report.item_id = str(item["item_id"]) if item is not None and item["item_id"] else None
-            report.vectors, problem = _fill(settings, conn, embedder, library_name, report.item_id)
-            if problem:
-                report.problems.append(problem)
-        finally:
-            conn.close()
+    with admin_ledger(data_dir, library) as conn:
+        reconcile_library(settings, library, conn)
+        now = iso(settings.now())
+        writer = LedgerWriter(conn, extracted_by="", embedding_model=embedder.name if embedder else "", register=False,
+                              **options)  # type: ignore[arg-type]
+        report.resumed = _resume(settings, conn, writer, source, library, now)
+        draft = make_draft(conn, settings, library_name, fact_id, text=text, value=value, names=names,
+                           allow_sensitive=allow_sensitive)
+        if draft.fingerprint != confirm:
+            raise ShareError(
+                f"指纹对不上（现在是 {draft.fingerprint}，给的是 {confirm}）：拟好以后账本或者身份配置变了，"
+                "不加 --yes 再跑一遍，照新的那一份再问主人"
+            )
+        moment = settings.now()
+        folder = library.inbox / source.id
+        minute = moment.replace(second=0, microsecond=0)
+        packet_id = next_packet_id(minute, source.id, _used_ids(conn, folder))
+        rendered = _render(source, library, packet_id, moment, draft.text)
+        _check_rendered(settings, registry, source, library, packet_id, rendered)
+        shape: dict[str, object] = {
+            "subject": draft.subject, "attribute": draft.attribute, "value": draft.value, "occurred_at": draft.occurred_at,
+            "time_precision": draft.time_precision, "entities": [list(item) for item in draft.entities],
+            "types": dict(draft.types),
+        }
+        origin_shape: dict[str, object] = {
+            "subject": draft.subject, "attribute": draft.attribute, "value": draft.origin_value,
+            "occurred_at": draft.occurred_at, "time_precision": draft.time_precision, "status": draft.origin_status,
+        }
+        if draft.relation is not None:  # 关系（第 5 步）：关系、客体、状态、日子照原条
+            shape.update({name: draft.relation[name] for name in (
+                "relation_type", "object", "kinship", "state", "valid_from", "valid_to", "valid_from_precision",
+                "valid_to_precision")})
+            origin_shape.update({"relation_type": draft.relation["relation_type"], "object": draft.relation["object"],
+                                 "state": draft.relation["state"]})
+        with transaction(conn):
+            cursor = conn.execute(
+                "INSERT INTO shares (kind, state, packet_id, origin_id, origin_partitions, origin_sensitive, origin_prints,"
+                " origin_shape, content, shape, names, rewritten, sensitive_ok, fingerprint, shared_at, created_at, updated_at)"
+                " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    draft.kind, PENDING, packet_id, draft.origin_id, json.dumps(list(draft.origin_partitions), ensure_ascii=False),
+                    json.dumps(list(draft.origin_sensitive), ensure_ascii=False),
+                    json.dumps([list(item) for item in draft.origin_prints], ensure_ascii=False),
+                    json.dumps(origin_shape, ensure_ascii=False, sort_keys=True), draft.text,
+                    json.dumps(shape, ensure_ascii=False, sort_keys=True),
+                    json.dumps([{"entity_id": use.entity_id, "name": use.name} for use in draft.names], ensure_ascii=False),
+                    int(draft.rewritten), int(draft.sensitive_ok), draft.fingerprint, iso(moment), now, now,
+                ),
+            )
+            report.share_id = int(cursor.lastrowid or 0)
+            report.packet_id = packet_id
+        report.resumed += [one for one in _resume(settings, conn, writer, source, library, now)
+                           if one != report.share_id]
+        item = conn.execute("SELECT item_id FROM shares WHERE share_id = ?", (report.share_id,)).fetchone()
+        report.item_id = str(item["item_id"]) if item is not None and item["item_id"] else None
+        report.vectors, problem = _fill(settings, conn, embedder, library_name, report.item_id)
+        if problem:
+            report.problems.append(problem)
     return report
 
 
@@ -844,15 +842,11 @@ def resume(settings: Settings, library_name: str, *, store_dir: Path | None = No
     source = share_source(load_registry(settings.sources_file), library_name)
     options = writer_options(settings)
     data_dir = settings.require_data_dir()
-    with intake_lock(data_dir), WriteLock(data_dir):
-        conn = open_ledger(library)
-        try:
-            reconcile_library(settings, library, conn)
-            writer = LedgerWriter(conn, extracted_by="", embedding_model="", register=False, **options)  # type: ignore[arg-type]
-            done = _resume(settings, conn, writer, source, library, iso(settings.now()))
-            leftover = _left_to_withdraw(conn, library, source)
-        finally:
-            conn.close()
+    with admin_ledger(data_dir, library) as conn:
+        reconcile_library(settings, library, conn)
+        writer = LedgerWriter(conn, extracted_by="", embedding_model="", register=False, **options)  # type: ignore[arg-type]
+        done = _resume(settings, conn, writer, source, library, iso(settings.now()))
+        leftover = _left_to_withdraw(conn, library, source)
     if leftover:
         _withdraw_packets(settings, library_name, leftover, store_dir=store_dir, vectors_dir=vectors_dir)
     return done
@@ -921,21 +915,17 @@ def _mark_undone(settings: Settings, library: Library, source: Source, share_id:
     看小包收没收进来（undo_share 那一步）和这里拿到锁中间，收件正好把没写完的小包收进来了的，在锁里撤回（复审：不然清单
     说收回了、原文层里还查得到，要等下一次跟着原条才撤）。"""
     data_dir = settings.require_data_dir()
-    with intake_lock(data_dir), WriteLock(data_dir):
-        conn = open_ledger(library)
-        try:
-            now = iso(settings.now())
-            writer = LedgerWriter(conn, extracted_by="", embedding_model="", register=False)
-            with transaction(conn):
-                _close_share_reviews(conn, writer, share_id, now, by=by)
-                conn.execute("UPDATE shares SET state = ?, undone_at = coalesce(undone_at, ?), updated_at = ?"
-                             " WHERE share_id = ? AND state != ?", (UNDONE, now, now, share_id, PURGED))
-                # 没收进来的小包文件删掉；收进来了、还看得到的撤回（只在账本里：这种小包没有说法、向量、结果库的窗口）
-                for packet_id in _left_to_withdraw(conn, library, source):
-                    for row in conn.execute("SELECT * FROM shares WHERE packet_id = ?", (packet_id,)).fetchall():
-                        writer._withdraw_share_packet(row, now)
-        finally:
-            conn.close()
+    with admin_ledger(data_dir, library) as conn:
+        now = iso(settings.now())
+        writer = LedgerWriter(conn, extracted_by="", embedding_model="", register=False)
+        with transaction(conn):
+            _close_share_reviews(conn, writer, share_id, now, by=by)
+            conn.execute("UPDATE shares SET state = ?, undone_at = coalesce(undone_at, ?), updated_at = ?"
+                         " WHERE share_id = ? AND state != ?", (UNDONE, now, now, share_id, PURGED))
+            # 没收进来的小包文件删掉；收进来了、还看得到的撤回（只在账本里：这种小包没有说法、向量、结果库的窗口）
+            for packet_id in _left_to_withdraw(conn, library, source):
+                for row in conn.execute("SELECT * FROM shares WHERE packet_id = ?", (packet_id,)).fetchall():
+                    writer._withdraw_share_packet(row, now)
 
 
 def undo_share(settings: Settings, library_name: str, share_id: int, *, store_dir: Path | None = None,
@@ -1025,25 +1015,21 @@ def decide(settings: Settings, library_name: str, review_id: int, decision: str,
         _withdraw_packets(settings, library_name, [str(share["packet_id"])], store_dir=store_dir, vectors_dir=vectors_dir)
     if back and withdrawn:  # 放回来：先解除小包的撤回（它自己拿锁），再照共享清单重写说法
         unwithdraw(settings, library_name, [str(share["packet_id"])], shared=True)
-    with intake_lock(data_dir), WriteLock(data_dir):
-        conn = open_ledger(library)
-        try:
-            reconcile_library(settings, library, conn)
-            now = iso(settings.now())
-            writer = LedgerWriter(conn, extracted_by="", embedding_model="", register=False, **options)  # type: ignore[arg-type]
+    with admin_ledger(data_dir, library) as conn:
+        reconcile_library(settings, library, conn)
+        now = iso(settings.now())
+        writer = LedgerWriter(conn, extracted_by="", embedding_model="", register=False, **options)  # type: ignore[arg-type]
+        if back:
+            row = conn.execute("SELECT * FROM shares WHERE share_id = ?", (share_id,)).fetchone()
+            _deliver_and_ingest(settings, conn, source, library, row)  # 整本重建以后小包不在新账本里的：照清单重投
+            if not _live_packet(conn, str(row["packet_id"])):  # 解除撤回和这里中间，正好一轮写账、提醒把它又撤回了
+                raise ShareError(f"共享 #{share_id} 的小包刚解除撤回又被撤回了（正好有一轮写账、撤回在跑）：再定一次就是")
+        with transaction(conn):
             if back:
                 row = conn.execute("SELECT * FROM shares WHERE share_id = ?", (share_id,)).fetchone()
-                _deliver_and_ingest(settings, conn, source, library, row)  # 整本重建以后小包不在新账本里的：照清单重投
-                if not _live_packet(conn, str(row["packet_id"])):  # 解除撤回和这里中间，正好一轮写账、提醒把它又撤回了
-                    raise ShareError(f"共享 #{share_id} 的小包刚解除撤回又被撤回了（正好有一轮写账、撤回在跑）：再定一次就是")
-            with transaction(conn):
-                if back:
-                    row = conn.execute("SELECT * FROM shares WHERE share_id = ?", (share_id,)).fetchone()
-                    item = _written(conn, row) or _write_claim(conn, writer, row, {}, now)
-                    conn.execute("UPDATE shares SET item_id = ? WHERE share_id = ?", (item, share_id))
-                writer.close_share_review(review_id, decision, now, done=True)
-        finally:
-            conn.close()
+                item = _written(conn, row) or _write_claim(conn, writer, row, {}, now)
+                conn.execute("UPDATE shares SET item_id = ? WHERE share_id = ?", (item, share_id))
+            writer.close_share_review(review_id, decision, now, done=True)
     return share_id
 
 
@@ -1063,46 +1049,42 @@ def after_purge(settings: Settings, library_name: str, packet_id: str, *, store_
     data_dir = settings.require_data_dir()
     source = load_registry(settings.sources_file).share_source()
     doomed: list[str] = []
-    with intake_lock(data_dir), WriteLock(data_dir):
-        conn = open_ledger(library)
-        try:
-            if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'shares'").fetchone() is None:
-                return []
-            now = iso(settings.now())
-            wiped = False
-            writer = LedgerWriter(conn, extracted_by="", embedding_model="", register=False)
-            with transaction(conn):
-                for row in conn.execute(
-                    "SELECT share_id FROM shares WHERE packet_id = ? AND state != ?", (packet_id, PURGED)
-                ).fetchall():
-                    _close_share_reviews(conn, writer, int(row["share_id"]), now, by="auto")
-                    _wipe(conn, int(row["share_id"]), now)
-                    wiped = True
-                for row in conn.execute("SELECT * FROM shares WHERE state != ? ORDER BY share_id", (PURGED,)).fetchall():
-                    if not any(one[0] == packet_id for one in json.loads(row["origin_prints"] or "[]")):
-                        continue
-                    if row["state"] == ACTIVE:
-                        if json.loads(row["followed"] or "{}").get("vouched"):
-                            conn.execute("UPDATE shares SET origin_shape = '{}', updated_at = ? WHERE share_id = ?",
-                                         (now, row["share_id"]))
-                            wiped = True
-                        # 没担保的还共享着：原条还有别的证据，说的也还是共享出去的那些（不然撤回时就藏起来了，H3.23 B3），照旧跟着它
-                        continue
-                    _close_share_reviews(conn, writer, int(row["share_id"]), now, by="auto")
-                    writer._withdraw_share_packet(row, now)  # 还看得到的先撤回（彻底删除只删撤回了的）
-                    if _purgeable(conn, str(row["packet_id"])):
-                        doomed.append(str(row["packet_id"]))  # 彻底删除它时，回到这里把那一行的字抹掉
-                        continue
-                    if source is not None:
-                        stray = library.inbox / source.id / f"{row['packet_id']}.md"
-                        if stray.is_file():
-                            stray.unlink()
-                    _wipe(conn, int(row["share_id"]), now)
-                    wiped = True
-            if wiped:
-                _vacuum(conn)
-        finally:
-            conn.close()
+    with admin_ledger(data_dir, library) as conn:
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'shares'").fetchone() is None:
+            return []
+        now = iso(settings.now())
+        wiped = False
+        writer = LedgerWriter(conn, extracted_by="", embedding_model="", register=False)
+        with transaction(conn):
+            for row in conn.execute(
+                "SELECT share_id FROM shares WHERE packet_id = ? AND state != ?", (packet_id, PURGED)
+            ).fetchall():
+                _close_share_reviews(conn, writer, int(row["share_id"]), now, by="auto")
+                _wipe(conn, int(row["share_id"]), now)
+                wiped = True
+            for row in conn.execute("SELECT * FROM shares WHERE state != ? ORDER BY share_id", (PURGED,)).fetchall():
+                if not any(one[0] == packet_id for one in json.loads(row["origin_prints"] or "[]")):
+                    continue
+                if row["state"] == ACTIVE:
+                    if json.loads(row["followed"] or "{}").get("vouched"):
+                        conn.execute("UPDATE shares SET origin_shape = '{}', updated_at = ? WHERE share_id = ?",
+                                     (now, row["share_id"]))
+                        wiped = True
+                    # 没担保的还共享着：原条还有别的证据，说的也还是共享出去的那些（不然撤回时就藏起来了，H3.23 B3），照旧跟着它
+                    continue
+                _close_share_reviews(conn, writer, int(row["share_id"]), now, by="auto")
+                writer._withdraw_share_packet(row, now)  # 还看得到的先撤回（彻底删除只删撤回了的）
+                if _purgeable(conn, str(row["packet_id"])):
+                    doomed.append(str(row["packet_id"]))  # 彻底删除它时，回到这里把那一行的字抹掉
+                    continue
+                if source is not None:
+                    stray = library.inbox / source.id / f"{row['packet_id']}.md"
+                    if stray.is_file():
+                        stray.unlink()
+                _wipe(conn, int(row["share_id"]), now)
+                wiped = True
+        if wiped:
+            _vacuum(conn)
     from javmem.pipeline.store import StoreBusy
     from javmem.withdraw import WithdrawError
 

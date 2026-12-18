@@ -75,19 +75,18 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import sqlite3
 import threading
 from collections.abc import Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partialmethod
 from pathlib import Path
+from typing import Self
 
+from javmem.filelock import give, take
 from javmem.llm import Usage
 
-if os.name == "nt":
-    import msvcrt
-else:
-    import fcntl
 
 LOCK_FILE = "l3.lock"
 
@@ -523,31 +522,41 @@ class StoredJudgment:
     seconds: float
 
 
-class ResultStore:
+class SqliteStore:
+    """一个 SQLite 文件（WAL），一把线程锁管着一个连接，几个线程可以一起写；exclusive 的另拿一把跟着进程走的文件锁，同一时间
+    只能有一个（结果库 l3.db、软变化判定 soft.db 一样的那一套）。"""
+
+    def __init__(self, directory: Path, store_file: str, lock_file: str, schema: str, busy: BaseException,
+                 exclusive: bool) -> None:
+        directory.mkdir(parents=True, exist_ok=True)
+        self._handle = take(directory / lock_file, busy) if exclusive else None
+        self.path = directory / store_file
+        self._conn = sqlite3.connect(self.path, autocommit=True, timeout=30, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA journal_mode = WAL")
+        self._conn.executescript(schema)
+        self._lock = threading.Lock()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+        if self._handle is not None:
+            give(self._handle)
+            self._handle = None
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+
+class ResultStore(SqliteStore):
     """几个线程可以一起写，一把锁管着一个连接。"""
 
     def __init__(self, directory: Path, *, exclusive: bool = False) -> None:
         """exclusive：要调模型的这样打开，同一个结果库同一时间只能有一个。锁跟着进程走。"""
-        directory.mkdir(parents=True, exist_ok=True)
-        self._handle = None
-        if exclusive:
-            handle = open(directory / LOCK_FILE, "a+b")  # noqa: SIM115
-            try:
-                if os.name == "nt":
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError:
-                handle.close()
-                raise StoreBusy("这个结果库已经有一个抽取在跑") from None
-            self._handle = handle
-        self.path = directory / STORE_FILE
-        self._conn = sqlite3.connect(self.path, autocommit=True, timeout=30, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode = WAL")
-        self._conn.executescript(_SCHEMA)
-        self._lock = threading.Lock()
+        super().__init__(directory, STORE_FILE, LOCK_FILE, _SCHEMA, StoreBusy("这个结果库已经有一个抽取在跑"), exclusive)
         self._upgrade_prer_notes()
 
     def _upgrade_prer_notes(self) -> None:
@@ -556,28 +565,22 @@ class ResultStore:
         columns = {row[1] for row in self._conn.execute("PRAGMA table_info(prer_notes)")}
         if set(_PRER_COLUMNS) <= columns:
             return
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                columns = {row[1] for row in self._conn.execute("PRAGMA table_info(prer_notes)")}  # 拿到写锁以后再看一次
-                if not set(_PRER_COLUMNS) <= columns:
-                    rows = self._conn.execute("SELECT * FROM prer_notes").fetchall()
-                    self._conn.execute("DROP TABLE prer_notes")
-                    self._conn.execute(_PRER_NOTES)
-                    for row in rows:
-                        values = {name: row[name] for name in row.keys() if name in _PRER_COLUMNS}
-                        values.setdefault("entities", "")
-                        if "notes_sha" not in values:
-                            values["notes_sha"] = self._old_notes_sha(row)
-                        self._conn.execute(
-                            f"INSERT OR IGNORE INTO prer_notes ({', '.join(_PRER_COLUMNS)})"
-                            f" VALUES ({', '.join(':' + name for name in _PRER_COLUMNS)})",
-                            values,
-                        )
-            except BaseException:
-                self._conn.execute("ROLLBACK")
-                raise
-            self._conn.execute("COMMIT")
+        with self._lock, self._transaction():
+            columns = {row[1] for row in self._conn.execute("PRAGMA table_info(prer_notes)")}  # 拿到写锁以后再看一次
+            if not set(_PRER_COLUMNS) <= columns:
+                rows = self._conn.execute("SELECT * FROM prer_notes").fetchall()
+                self._conn.execute("DROP TABLE prer_notes")
+                self._conn.execute(_PRER_NOTES)
+                for row in rows:
+                    values = {name: row[name] for name in row.keys() if name in _PRER_COLUMNS}
+                    values.setdefault("entities", "")
+                    if "notes_sha" not in values:
+                        values["notes_sha"] = self._old_notes_sha(row)
+                    self._conn.execute(
+                        f"INSERT OR IGNORE INTO prer_notes ({', '.join(_PRER_COLUMNS)})"
+                        f" VALUES ({', '.join(':' + name for name in _PRER_COLUMNS)})",
+                        values,
+                    )
 
     def _old_notes_sha(self, row: sqlite3.Row) -> str:
         """拿着锁调：旧的一行当时用的 B 标注的指纹（和 prer.notes_digest 一样：没有标注的是空的）。"""
@@ -590,23 +593,16 @@ class ResultStore:
             return ""
         return hashlib.sha256(json.dumps(notes, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
 
-    def close(self) -> None:
-        with self._lock:
-            self._conn.close()
-        if self._handle is not None:
-            if os.name == "nt":
-                self._handle.seek(0)
-                msvcrt.locking(self._handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(self._handle, fcntl.LOCK_UN)
-            self._handle.close()
-            self._handle = None
-
-    def __enter__(self) -> ResultStore:
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        self.close()
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        """拿着锁调：开一个写事务（BEGIN IMMEDIATE），里面出了什么错（连 KeyboardInterrupt 这类）都回滚、照样抛，做完提交。"""
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            yield
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
+        self._conn.execute("COMMIT")
 
     # ---------- 写 ----------
 
@@ -630,15 +626,10 @@ class ResultStore:
             if row["input_text"]:
                 self._conn.execute(sql, dict(row))
                 return
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
+            with self._transaction():
                 self._conn.execute(sql, dict(row))
                 self._drop_rechecks([(str(row["window_id"]), str(row["cache_key"]))])
                 self._drop_judgments([(str(row["window_id"]), str(row["cache_key"]))])  # 判断 C 第二档的理由里可能有原文
-            except BaseException:
-                self._conn.execute("ROLLBACK")
-                raise
-            self._conn.execute("COMMIT")
 
     def save_result(
         self,
@@ -681,14 +672,28 @@ class ResultStore:
                 (json.dumps(extraction, ensure_ascii=False), window_id, cache_key),
             )
 
-    def record_call(self, row: Mapping[str, object]) -> None:
+    def _record_call(self, table: str, row: Mapping[str, object]) -> None:
+        """记一次调模型（calls：L3 抽取；recheck_calls：模型复核；judgment_calls：判断 C），三张表一样的栏。"""
         with self._lock:
             self._conn.execute(
-                "INSERT INTO calls (run_id, window_id, cache_key, attempt, status, detail, input_tokens, output_tokens,"
+                f"INSERT INTO {table} (run_id, window_id, cache_key, attempt, status, detail, input_tokens, output_tokens,"
                 " reasoning_tokens, cached_tokens, seconds, at) VALUES (:run_id, :window_id, :cache_key, :attempt,"
                 " :status, :detail, :input_tokens, :output_tokens, :reasoning_tokens, :cached_tokens, :seconds, :at)",
                 dict(row),
             )
+
+    def _call_rows(self, table: str, keys: set[str] | None = None) -> list[sqlite3.Row]:
+        """一张调用表（calls、recheck_calls、judgment_calls）按先后的每一行；给了 keys 只要这几个键的。"""
+        with self._lock:
+            rows = self._conn.execute(f"SELECT * FROM {table} ORDER BY call_id").fetchall()
+        return [row for row in rows if keys is None or row["cache_key"] in keys]
+
+    record_call = partialmethod(_record_call, "calls")
+    record_recheck_call = partialmethod(_record_call, "recheck_calls")
+    record_judgment_call = partialmethod(_record_call, "judgment_calls")
+    calls = partialmethod(_call_rows, "calls")
+    recheck_calls = partialmethod(_call_rows, "recheck_calls")
+    judgment_calls = partialmethod(_call_rows, "judgment_calls")
 
     # ---------- L4 的模型复核 ----------
 
@@ -711,45 +716,33 @@ class ResultStore:
         facts: Sequence[tuple[str, int]],
     ) -> None:
         """存一个判定，连同用它的窗口（窗口编号、L3 的键、F 编号对着第几条事实），一个事务。"""
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO rechecks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        recheck_key,
-                        window_sha,
-                        facts_sha,
-                        prompt_version,
-                        model,
-                        output,
-                        json.dumps(parsed, ensure_ascii=False),
-                        response_model,
-                        usage.input_tokens,
-                        usage.output_tokens,
-                        usage.reasoning_tokens,
-                        usage.cached_tokens,
-                        seconds,
-                        created_at,
-                    ),
-                )
-                self._link(window_id, cache_key, recheck_key, facts, created_at)
-            except BaseException:
-                self._conn.execute("ROLLBACK")
-                raise
-            self._conn.execute("COMMIT")
+        with self._lock, self._transaction():
+            self._conn.execute(
+                "INSERT OR REPLACE INTO rechecks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    recheck_key,
+                    window_sha,
+                    facts_sha,
+                    prompt_version,
+                    model,
+                    output,
+                    json.dumps(parsed, ensure_ascii=False),
+                    response_model,
+                    usage.input_tokens,
+                    usage.output_tokens,
+                    usage.reasoning_tokens,
+                    usage.cached_tokens,
+                    seconds,
+                    created_at,
+                ),
+            )
+            self._link(window_id, cache_key, recheck_key, facts, created_at)
 
     def link_recheck(self, window_id: str, cache_key: str, recheck_key: str, facts: Sequence[tuple[str, int]], at: str) -> None:
         """又一个窗口用这个判定（存过的、这一批里文字和事实都一样的）。判定已经不在了就不连。"""
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                if self._conn.execute("SELECT 1 FROM rechecks WHERE recheck_key = ?", (recheck_key,)).fetchone():
-                    self._link(window_id, cache_key, recheck_key, facts, at)
-            except BaseException:
-                self._conn.execute("ROLLBACK")
-                raise
-            self._conn.execute("COMMIT")
+        with self._lock, self._transaction():
+            if self._conn.execute("SELECT 1 FROM rechecks WHERE recheck_key = ?", (recheck_key,)).fetchone():
+                self._link(window_id, cache_key, recheck_key, facts, at)
 
     def _link(self, window_id: str, cache_key: str, recheck_key: str, facts: Sequence[tuple[str, int]], at: str) -> None:
         self._conn.execute(
@@ -757,33 +750,26 @@ class ResultStore:
             (window_id, cache_key, recheck_key, json.dumps([{"id": fact_id, "index": index} for fact_id, index in facts]), at),
         )
 
-    def _drop_rechecks(self, pairs: Sequence[tuple[str, str]]) -> int:
-        """调用方开着事务、拿着锁：这些窗口（窗口编号, L3 的键）用的复核链接删掉，只被它们用着的判定也删掉。
-        返回删了几个判定。"""
+    def _drop_linked(self, pairs: Sequence[tuple[str, str]], table: str, key: str, links: Sequence[str]) -> int:
+        """调用方开着事务、拿着锁：这些窗口（窗口编号, L3 的键）在 links 那几张链接表里的链接删掉，table 里只被它们用着的
+        判定（键在 key 那一栏）也删掉。返回删了几个判定。"""
         keys: set[str] = set()
-        for window_id, cache_key in pairs:
-            rows = self._conn.execute(
-                "SELECT recheck_key FROM recheck_windows WHERE window_id = ? AND cache_key = ?", (window_id, cache_key)
-            ).fetchall()
-            keys.update(str(row[0]) for row in rows)
-        self._conn.executemany("DELETE FROM recheck_windows WHERE window_id = ? AND cache_key = ?", list(pairs))
+        for link in links:
+            for window_id, cache_key in pairs:
+                rows = self._conn.execute(
+                    f"SELECT {key} FROM {link} WHERE window_id = ? AND cache_key = ?", (window_id, cache_key)
+                ).fetchall()
+                keys.update(str(row[0]) for row in rows)
+            self._conn.executemany(f"DELETE FROM {link} WHERE window_id = ? AND cache_key = ?", list(pairs))
+        unused = " AND ".join(f"NOT EXISTS (SELECT 1 FROM {link} WHERE {key} = ?1)" for link in links)
         dropped = 0
-        for key in sorted(keys):
-            cursor = self._conn.execute(
-                "DELETE FROM rechecks WHERE recheck_key = ?1 AND NOT EXISTS (SELECT 1 FROM recheck_windows WHERE recheck_key = ?1)",
-                (key,),
-            )
-            dropped += cursor.rowcount
+        for found in sorted(keys):
+            dropped += self._conn.execute(f"DELETE FROM {table} WHERE {key} = ?1 AND {unused}", (found,)).rowcount
         return dropped
 
-    def record_recheck_call(self, row: Mapping[str, object]) -> None:
-        with self._lock:
-            self._conn.execute(
-                "INSERT INTO recheck_calls (run_id, window_id, cache_key, attempt, status, detail, input_tokens,"
-                " output_tokens, reasoning_tokens, cached_tokens, seconds, at) VALUES (:run_id, :window_id, :cache_key,"
-                " :attempt, :status, :detail, :input_tokens, :output_tokens, :reasoning_tokens, :cached_tokens, :seconds, :at)",
-                dict(row),
-            )
+    def _drop_rechecks(self, pairs: Sequence[tuple[str, str]]) -> int:
+        """复核：链接在 recheck_windows。"""
+        return self._drop_linked(pairs, "rechecks", "recheck_key", ("recheck_windows",))
 
     def recheck(self, recheck_key: str) -> StoredRecheck | None:
         with self._lock:
@@ -811,11 +797,6 @@ class ResultStore:
         """这个复核的键是不是重调也没用了（final_failure）：是的返回哪一种，不是的 None。"""
         return final_failure(self._last_statuses("recheck_calls", recheck_key))
 
-    def recheck_calls(self, recheck_keys: set[str] | None = None) -> list[sqlite3.Row]:
-        with self._lock:
-            rows = self._conn.execute("SELECT * FROM recheck_calls ORDER BY call_id").fetchall()
-        return [row for row in rows if recheck_keys is None or row["cache_key"] in recheck_keys]
-
     def recheck_links(self) -> list[sqlite3.Row]:
         """哪个窗口用哪个判定。"""
         with self._lock:
@@ -826,33 +807,21 @@ class ResultStore:
     def save_judgment(self, row: Mapping[str, object], links: Sequence[tuple[str, str, int]], *, kind: str = "relation") -> None:
         """存一个判定，连同用它的关系（窗口编号, L3 的键, 第几条关系），一个事务。row 是 judgments 的一行。kind 是 fact 的
         （进图前检查判的事实）连到 fact_judgment_windows。"""
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO judgments (judge_key, tier, prompt_version, model, probability, answer, reason,"
-                    " output, response_model, input_tokens, output_tokens, reasoning_tokens, cached_tokens, seconds, created_at)"
-                    " VALUES (:judge_key, :tier, :prompt_version, :model, :probability, :answer, :reason, :output,"
-                    " :response_model, :input_tokens, :output_tokens, :reasoning_tokens, :cached_tokens, :seconds, :created_at)",
-                    dict(row),
-                )
-                self._link_judgment(str(row["judge_key"]), links, str(row["created_at"]), kind)
-            except BaseException:
-                self._conn.execute("ROLLBACK")
-                raise
-            self._conn.execute("COMMIT")
+        with self._lock, self._transaction():
+            self._conn.execute(
+                "INSERT OR REPLACE INTO judgments (judge_key, tier, prompt_version, model, probability, answer, reason,"
+                " output, response_model, input_tokens, output_tokens, reasoning_tokens, cached_tokens, seconds, created_at)"
+                " VALUES (:judge_key, :tier, :prompt_version, :model, :probability, :answer, :reason, :output,"
+                " :response_model, :input_tokens, :output_tokens, :reasoning_tokens, :cached_tokens, :seconds, :created_at)",
+                dict(row),
+            )
+            self._link_judgment(str(row["judge_key"]), links, str(row["created_at"]), kind)
 
     def link_judgment(self, judge_key: str, links: Sequence[tuple[str, str, int]], at: str, *, kind: str = "relation") -> None:
         """又有关系（kind 是 fact 的是事实）用这个判定（存过的、这一批里要问的话一样的）。判定已经不在了就不连。"""
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                if self._conn.execute("SELECT 1 FROM judgments WHERE judge_key = ?", (judge_key,)).fetchone():
-                    self._link_judgment(judge_key, links, at, kind)
-            except BaseException:
-                self._conn.execute("ROLLBACK")
-                raise
-            self._conn.execute("COMMIT")
+        with self._lock, self._transaction():
+            if self._conn.execute("SELECT 1 FROM judgments WHERE judge_key = ?", (judge_key,)).fetchone():
+                self._link_judgment(judge_key, links, at, kind)
 
     def _link_judgment(self, judge_key: str, links: Sequence[tuple[str, str, int]], at: str, kind: str = "relation") -> None:
         if kind not in ("relation", "fact"):
@@ -864,34 +833,8 @@ class ResultStore:
         )
 
     def _drop_judgments(self, pairs: Sequence[tuple[str, str]]) -> int:
-        """调用方开着事务、拿着锁：这些窗口（窗口编号, L3 的键）用的判定链接删掉（关系的、事实的），只被它们用着的判定也删掉。
-        返回删了几个。"""
-        keys: set[str] = set()
-        for table in ("judgment_windows", "fact_judgment_windows"):
-            for window_id, cache_key in pairs:
-                rows = self._conn.execute(
-                    f"SELECT judge_key FROM {table} WHERE window_id = ? AND cache_key = ?", (window_id, cache_key)
-                ).fetchall()
-                keys.update(str(row[0]) for row in rows)
-            self._conn.executemany(f"DELETE FROM {table} WHERE window_id = ? AND cache_key = ?", list(pairs))
-        dropped = 0
-        for key in sorted(keys):
-            cursor = self._conn.execute(
-                "DELETE FROM judgments WHERE judge_key = ?1 AND NOT EXISTS (SELECT 1 FROM judgment_windows WHERE judge_key = ?1)"
-                " AND NOT EXISTS (SELECT 1 FROM fact_judgment_windows WHERE judge_key = ?1)",
-                (key,),
-            )
-            dropped += cursor.rowcount
-        return dropped
-
-    def record_judgment_call(self, row: Mapping[str, object]) -> None:
-        with self._lock:
-            self._conn.execute(
-                "INSERT INTO judgment_calls (run_id, window_id, cache_key, attempt, status, detail, input_tokens,"
-                " output_tokens, reasoning_tokens, cached_tokens, seconds, at) VALUES (:run_id, :window_id, :cache_key,"
-                " :attempt, :status, :detail, :input_tokens, :output_tokens, :reasoning_tokens, :cached_tokens, :seconds, :at)",
-                dict(row),
-            )
+        """判断 C：链接在 judgment_windows（关系的）、fact_judgment_windows（事实的）。"""
+        return self._drop_linked(pairs, "judgments", "judge_key", ("judgment_windows", "fact_judgment_windows"))
 
     def judgment(self, judge_key: str) -> StoredJudgment | None:
         with self._lock:
@@ -913,11 +856,6 @@ class ResultStore:
         """这个判的键是不是重调也没用了（final_failure）：是的返回哪一种，不是的 None。判断 C 回不了的会被挡下、写进账本，写完的
         包不再抽，所以这里不能比 L3 松。"""
         return final_failure(self._last_statuses("judgment_calls", judge_key))
-
-    def judgment_calls(self, judge_keys: set[str] | None = None) -> list[sqlite3.Row]:
-        with self._lock:
-            rows = self._conn.execute("SELECT * FROM judgment_calls ORDER BY call_id").fetchall()
-        return [row for row in rows if judge_keys is None or row["cache_key"] in judge_keys]
 
     def judgment_links(self) -> list[sqlite3.Row]:
         """哪个窗口的第几条关系用哪个判定。"""
@@ -962,11 +900,6 @@ class ResultStore:
     def last_failure(self, cache_key: str) -> str | None:
         """这个键是不是重调也没用了（final_failure）：是的返回哪一种，不是的 None。"""
         return final_failure(self._last_statuses("calls", cache_key))
-
-    def calls(self, cache_keys: set[str] | None = None) -> list[sqlite3.Row]:
-        with self._lock:
-            rows = self._conn.execute("SELECT * FROM calls ORDER BY call_id").fetchall()
-        return [row for row in rows if cache_keys is None or row["cache_key"] in cache_keys]
 
     def extraction(self, window_id: str, cache_key: str) -> dict[str, object] | None:
         """这个窗口换成原文句子编号的结果。"""
@@ -1048,25 +981,35 @@ class ResultStore:
         results = 0
         if not doomed:
             return 0
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                self._drop_rechecks(list(doomed))
-                self._drop_judgments(list(doomed))
-                self._drop_prea_windows(list(doomed))
-                self._drop_preb_windows(list(doomed))
-                self._drop_prer_windows(list(doomed))
-                self._conn.executemany("DELETE FROM windows WHERE window_id = ? AND cache_key = ?", list(doomed))
-                for key in sorted({key for _, key in doomed}):
-                    cursor = self._conn.execute(
-                        "DELETE FROM results WHERE cache_key = ?1 AND NOT EXISTS (SELECT 1 FROM windows WHERE cache_key = ?1)",
-                        (key,),
-                    )
-                    results += cursor.rowcount
-            except BaseException:
-                self._conn.execute("ROLLBACK")
-                raise
-            self._conn.execute("COMMIT")
+        with self._lock, self._transaction():
+            self._drop_rechecks(list(doomed))
+            self._drop_judgments(list(doomed))
+            self._drop_prea_windows(list(doomed))
+            self._drop_preb_windows(list(doomed))
+            self._drop_prer_windows(list(doomed))
+            self._conn.executemany("DELETE FROM windows WHERE window_id = ? AND cache_key = ?", list(doomed))
+            for key in sorted({key for _, key in doomed}):
+                cursor = self._conn.execute(
+                    "DELETE FROM results WHERE cache_key = ?1 AND NOT EXISTS (SELECT 1 FROM windows WHERE cache_key = ?1)",
+                    (key,),
+                )
+                results += cursor.rowcount
+        return results
+
+    def forget(
+        self,
+        doomed: Collection[tuple[str, str]],
+        *,
+        packets: Collection[str] = (),
+        sentences: Collection[str] = (),
+        revisions: Collection[tuple[str, int]] = (),
+    ) -> int:
+        """撤回、彻底删除、私密包换版本、重建时清结果库，都走这一处（加一张表只改这里）：删这些窗口（delete_windows），再删
+        预处理 B、A、抽之前放进去的现有关系里出自这些包、句子、版本的（没有窗口的也算）。返回 delete_windows 删了几个 L3 结果。"""
+        results = self.delete_windows(doomed)
+        self.forget_preb(packets=packets, sentences=sentences, revisions=revisions)
+        self.forget_prea(packets=packets, sentences=sentences, revisions=revisions)
+        self.forget_prer(packets=packets, sentences=sentences, revisions=revisions)
         return results
 
     # ---------- 预处理 A（相对的日子，javmem.pipeline.prea） ----------
@@ -1103,29 +1046,23 @@ class ResultStore:
         packets, sentences, revisions = set(packets), set(sentences), {(p, int(r)) for p, r in revisions}
         if not (packets or sentences or revisions):
             return 0
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                gone = []
-                for row in self._conn.execute("SELECT window_id, window_sha, version, packets, sentences FROM prea_notes").fetchall():
-                    if not _touches(row["packets"], row["sentences"], packets, sentences, revisions):
-                        continue
-                    key = (row["window_id"], row["window_sha"], row["version"])
-                    live = self._prea_live_window(row["window_id"], row["window_sha"], set(), packets, sentences, revisions)
-                    if live is None:
-                        gone.append(key)
-                        continue
-                    self._conn.execute(  # 新版本的窗口文字没变、照用这一条：留下，记的包、句子换成它现在的
-                        "UPDATE prea_notes SET packets = ?, sentences = ? WHERE window_id = ? AND window_sha = ? AND version = ?",
-                        (live["packets"], _manifest_sentences(live["manifest"]), *key),
-                    )
-                self._conn.executemany(
-                    "DELETE FROM prea_notes WHERE window_id = ? AND window_sha = ? AND version = ?", gone
+        with self._lock, self._transaction():
+            gone = []
+            for row in self._conn.execute("SELECT window_id, window_sha, version, packets, sentences FROM prea_notes").fetchall():
+                if not _touches(row["packets"], row["sentences"], packets, sentences, revisions):
+                    continue
+                key = (row["window_id"], row["window_sha"], row["version"])
+                live = self._prea_live_window(row["window_id"], row["window_sha"], set(), packets, sentences, revisions)
+                if live is None:
+                    gone.append(key)
+                    continue
+                self._conn.execute(  # 新版本的窗口文字没变、照用这一条：留下，记的包、句子换成它现在的
+                    "UPDATE prea_notes SET packets = ?, sentences = ? WHERE window_id = ? AND window_sha = ? AND version = ?",
+                    (live["packets"], _manifest_sentences(live["manifest"]), *key),
                 )
-            except BaseException:
-                self._conn.execute("ROLLBACK")
-                raise
-            self._conn.execute("COMMIT")
+            self._conn.executemany(
+                "DELETE FROM prea_notes WHERE window_id = ? AND window_sha = ? AND version = ?", gone
+            )
         return len(gone)
 
     def _drop_prea_windows(self, doomed: Sequence[tuple[str, str]]) -> None:
@@ -1202,18 +1139,12 @@ class ResultStore:
         对不上账本的（withdraw.stale_keys），在 delete_windows 之后调。返回删了几行。"""
         if not keys:
             return 0
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                self._conn.executemany(
-                    "DELETE FROM prer_notes WHERE window_id = ? AND window_sha = ? AND version = ? AND context = ?"
-                    " AND notes_sha = ?",
-                    sorted(set(keys)),
-                )
-            except BaseException:
-                self._conn.execute("ROLLBACK")
-                raise
-            self._conn.execute("COMMIT")
+        with self._lock, self._transaction():
+            self._conn.executemany(
+                "DELETE FROM prer_notes WHERE window_id = ? AND window_sha = ? AND version = ? AND context = ?"
+                " AND notes_sha = ?",
+                sorted(set(keys)),
+            )
         return len(set(keys))
 
     def forget_prer(
@@ -1227,26 +1158,20 @@ class ResultStore:
         packets, sentences, revisions = set(packets), set(sentences), {(p, int(r)) for p, r in revisions}
         if not (packets or sentences or revisions):
             return 0
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                gone = [
-                    (row["window_id"], row["window_sha"], row["version"], row["context"], row["notes_sha"])
-                    for row in self._conn.execute(
-                        "SELECT window_id, window_sha, version, context, notes_sha, packets, sentences, sources FROM prer_notes"
-                    ).fetchall()
-                    if _touches(row["packets"], row["sentences"], packets, sentences, revisions)
-                    or _sources_hit(row["sources"], packets, sentences, revisions)
-                ]
-                self._conn.executemany(
-                    "DELETE FROM prer_notes WHERE window_id = ? AND window_sha = ? AND version = ? AND context = ?"
-                    " AND notes_sha = ?",
-                    gone,
-                )
-            except BaseException:
-                self._conn.execute("ROLLBACK")
-                raise
-            self._conn.execute("COMMIT")
+        with self._lock, self._transaction():
+            gone = [
+                (row["window_id"], row["window_sha"], row["version"], row["context"], row["notes_sha"])
+                for row in self._conn.execute(
+                    "SELECT window_id, window_sha, version, context, notes_sha, packets, sentences, sources FROM prer_notes"
+                ).fetchall()
+                if _touches(row["packets"], row["sentences"], packets, sentences, revisions)
+                or _sources_hit(row["sources"], packets, sentences, revisions)
+            ]
+            self._conn.executemany(
+                "DELETE FROM prer_notes WHERE window_id = ? AND window_sha = ? AND version = ? AND context = ?"
+                " AND notes_sha = ?",
+                gone,
+            )
         return len(gone)
 
     def _prer_hit(
@@ -1293,27 +1218,21 @@ class ResultStore:
         """一个窗口的标注、用到的系统认出来的项、拦下的，一个事务写进去。row 是 preb_notes 的一行（packets、sentences、
         notes、detail 已经是 JSON 文字）。"""
         key = (str(row["window_id"]), str(row["window_sha"]), str(row["version"]), str(row["context"]))
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO preb_notes (window_id, window_sha, version, context, noted_sha, packets, sentences,"
-                    " notes, detail, seconds, created_at) VALUES (:window_id, :window_sha, :version, :context, :noted_sha,"
-                    " :packets, :sentences, :notes, :detail, :seconds, :created_at)",
-                    dict(row),
-                )
-                self._conn.execute(
-                    "DELETE FROM preb_note_items WHERE window_id = ? AND window_sha = ? AND version = ? AND context = ?", key
-                )
-                self._conn.executemany(
-                    "INSERT OR IGNORE INTO preb_note_items (window_id, window_sha, version, context, item_id) VALUES (?, ?, ?, ?, ?)",
-                    [(*key, int(item_id)) for item_id in sorted(set(item_ids))],
-                )
-                self._insert_blocked(blocked)
-            except BaseException:
-                self._conn.execute("ROLLBACK")
-                raise
-            self._conn.execute("COMMIT")
+        with self._lock, self._transaction():
+            self._conn.execute(
+                "INSERT OR REPLACE INTO preb_notes (window_id, window_sha, version, context, noted_sha, packets, sentences,"
+                " notes, detail, seconds, created_at) VALUES (:window_id, :window_sha, :version, :context, :noted_sha,"
+                " :packets, :sentences, :notes, :detail, :seconds, :created_at)",
+                dict(row),
+            )
+            self._conn.execute(
+                "DELETE FROM preb_note_items WHERE window_id = ? AND window_sha = ? AND version = ? AND context = ?", key
+            )
+            self._conn.executemany(
+                "INSERT OR IGNORE INTO preb_note_items (window_id, window_sha, version, context, item_id) VALUES (?, ?, ?, ?, ?)",
+                [(*key, int(item_id)) for item_id in sorted(set(item_ids))],
+            )
+            self._insert_blocked(blocked)
 
     def preb_learned(self, window_id: str, window_sha: str, version: str, context: str) -> bool:
         """这个窗口这个版本收过名字没有。"""
@@ -1335,37 +1254,31 @@ class ResultStore:
         """学到的一起写进去，一个事务：新的项（按先后，返回它们的编号）；“也叫”（target 写 'item:编号'、'name:名单上的名字'，
         或者 new_item 写这一次新的第几项）；拦下的；收过名字的记号（learned 是 preb_learned 的一行）。"""
         ids: list[int] = []
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                for item in items:
-                    cursor = self._conn.execute(
-                        f"INSERT INTO preb_items (version, name, kind, {_PREB_SOURCE})"
-                        f" VALUES (:version, :name, :kind, {_PREB_SOURCE_VALUES})",
-                        {key: value for key, value in item.items() if key != "item_id"},
-                    )
-                    ids.append(int(cursor.lastrowid))  # type: ignore[arg-type]
-                for alias in aliases:
-                    row = {key: value for key, value in alias.items() if key != "new_item"}
-                    if alias.get("new_item") is not None:
-                        row["target"] = f"item:{ids[int(alias['new_item'])]}"  # type: ignore[call-overload]
-                    self._conn.execute(
-                        f"INSERT INTO preb_aliases (version, target, alias, {_PREB_SOURCE})"
-                        f" VALUES (:version, :target, :alias, {_PREB_SOURCE_VALUES})",
-                        row,
-                    )
-                self._insert_blocked(blocked)
-                if learned is not None:
-                    self._conn.execute(
-                        "INSERT OR REPLACE INTO preb_learned (window_id, window_sha, version, context, packets, sentences, detail,"
-                        " seconds, created_at) VALUES (:window_id, :window_sha, :version, :context, :packets, :sentences,"
-                        " :detail, :seconds, :created_at)",
-                        dict(learned),
-                    )
-            except BaseException:
-                self._conn.execute("ROLLBACK")
-                raise
-            self._conn.execute("COMMIT")
+        with self._lock, self._transaction():
+            for item in items:
+                cursor = self._conn.execute(
+                    f"INSERT INTO preb_items (version, name, kind, {_PREB_SOURCE})"
+                    f" VALUES (:version, :name, :kind, {_PREB_SOURCE_VALUES})",
+                    {key: value for key, value in item.items() if key != "item_id"},
+                )
+                ids.append(int(cursor.lastrowid))  # type: ignore[arg-type]
+            for alias in aliases:
+                row = {key: value for key, value in alias.items() if key != "new_item"}
+                if alias.get("new_item") is not None:
+                    row["target"] = f"item:{ids[int(alias['new_item'])]}"  # type: ignore[call-overload]
+                self._conn.execute(
+                    f"INSERT INTO preb_aliases (version, target, alias, {_PREB_SOURCE})"
+                    f" VALUES (:version, :target, :alias, {_PREB_SOURCE_VALUES})",
+                    row,
+                )
+            self._insert_blocked(blocked)
+            if learned is not None:
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO preb_learned (window_id, window_sha, version, context, packets, sentences, detail,"
+                    " seconds, created_at) VALUES (:window_id, :window_sha, :version, :context, :packets, :sentences,"
+                    " :detail, :seconds, :created_at)",
+                    dict(learned),
+                )
         return ids
 
     def preb_items(self, version: str) -> list[sqlite3.Row]:
@@ -1418,38 +1331,32 @@ class ResultStore:
         packets, sentences, revisions = set(packets), set(sentences), {(p, int(r)) for p, r in revisions}
         if not (packets or sentences or revisions):
             return 0
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                withdrawn = self._preb_withdrawn_items(packets, sentences, revisions)
-                keys = set(self._preb_note_keys_with(withdrawn))
-                for table in ("preb_notes", "preb_learned"):
-                    for row in self._conn.execute(f"SELECT window_id, window_sha, version, context, packets, sentences FROM {table}"):
-                        inside = {(str(packet_id), int(revision)) for packet_id, revision in json.loads(row["packets"])}
-                        if (any(packet_id in packets for packet_id, _ in inside) or inside & revisions
-                                or set(json.loads(row["sentences"])) & sentences):
-                            keys.add((row["window_id"], row["window_sha"], row["version"], row["context"]))
-                self._drop_preb_keys(keys)
-                targets = {f"item:{item_id}" for item_id in withdrawn}
-                aliases = [
-                    int(row["alias_id"])
-                    for row in self._conn.execute("SELECT alias_id, target, sources FROM preb_aliases")
-                    if row["target"] in targets or _sources_hit(row["sources"], packets, sentences, revisions)
-                ]
-                gone = targets | {f"alias:{alias_id}" for alias_id in aliases}
-                stale = [
-                    row["rowid"]
-                    for row in self._conn.execute("SELECT rowid, depends FROM preb_blocked")
-                    if set(json.loads(row["depends"])) & gone
-                ]
-                self._conn.executemany("DELETE FROM preb_blocked WHERE rowid = ?", [(rowid,) for rowid in stale])
-                self._conn.executemany("DELETE FROM preb_aliases WHERE alias_id = ?", [(alias_id,) for alias_id in aliases])
-                self._conn.executemany("DELETE FROM preb_note_items WHERE item_id = ?", [(item_id,) for item_id in withdrawn])
-                self._conn.executemany("DELETE FROM preb_items WHERE item_id = ?", [(item_id,) for item_id in withdrawn])
-            except BaseException:
-                self._conn.execute("ROLLBACK")
-                raise
-            self._conn.execute("COMMIT")
+        with self._lock, self._transaction():
+            withdrawn = self._preb_withdrawn_items(packets, sentences, revisions)
+            keys = set(self._preb_note_keys_with(withdrawn))
+            for table in ("preb_notes", "preb_learned"):
+                for row in self._conn.execute(f"SELECT window_id, window_sha, version, context, packets, sentences FROM {table}"):
+                    inside = {(str(packet_id), int(revision)) for packet_id, revision in json.loads(row["packets"])}
+                    if (any(packet_id in packets for packet_id, _ in inside) or inside & revisions
+                            or set(json.loads(row["sentences"])) & sentences):
+                        keys.add((row["window_id"], row["window_sha"], row["version"], row["context"]))
+            self._drop_preb_keys(keys)
+            targets = {f"item:{item_id}" for item_id in withdrawn}
+            aliases = [
+                int(row["alias_id"])
+                for row in self._conn.execute("SELECT alias_id, target, sources FROM preb_aliases")
+                if row["target"] in targets or _sources_hit(row["sources"], packets, sentences, revisions)
+            ]
+            gone = targets | {f"alias:{alias_id}" for alias_id in aliases}
+            stale = [
+                row["rowid"]
+                for row in self._conn.execute("SELECT rowid, depends FROM preb_blocked")
+                if set(json.loads(row["depends"])) & gone
+            ]
+            self._conn.executemany("DELETE FROM preb_blocked WHERE rowid = ?", [(rowid,) for rowid in stale])
+            self._conn.executemany("DELETE FROM preb_aliases WHERE alias_id = ?", [(alias_id,) for alias_id in aliases])
+            self._conn.executemany("DELETE FROM preb_note_items WHERE item_id = ?", [(item_id,) for item_id in withdrawn])
+            self._conn.executemany("DELETE FROM preb_items WHERE item_id = ?", [(item_id,) for item_id in withdrawn])
         return len(withdrawn)
 
     def _insert_blocked(self, rows: Sequence[Mapping[str, object]]) -> None:

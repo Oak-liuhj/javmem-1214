@@ -17,7 +17,7 @@ markdown 的 ``*``、反引号、表格的竖线和 ``---`` 分隔线不算差�
 | G3 | 否定：原文里被否定的那件事，事实里没了否定（说反了）；原文没有否定，事实里却有；双重否定当肯定；只有否定的短回答接在问句后面、事实却没有否定 | negation_dropped、negation_added |
 | G4 | 条件：原文里“如果、若、要是、万一、一旦、除非、只要……就、if、unless”带的条件，事实里没了 | condition_dropped |
 | G5 | 语气：“可能、打算、应该、多半、听说、might”写成了说定了的事；只有问句（不是请求）的不算事实；软性变化：暂时的（先放放、暂缓、回头再说）写成说定了的（取消、放弃），或者反过来 | modality_upgrade、question_as_fact、soft_change_hardened、soft_change_softened |
-| G6 | 时间：事实文字里的日期、时刻、“下周三”这类相对说法，对得上原文写的、按说话时间换算的，或者说话那天、那一刻；写了不存在的日期也算没过。原文里的时刻还认 7:29 PM、下午2:00、三点一刻 | time_unsupported |
+| G6 | 时间：事实文字里的日期、时刻、“下周三”这类相对说法，对得上原文写的、按说话时间换算的（“三天后、5 天以前”也换算），或者说话那天、那一刻；写了不存在的日期也算没过。原文里的时刻还认 7:29 PM、下午2:00、三点一刻 | time_unsupported |
 
 J2.14 加的中文写法（中文的数、币种、时刻）在 javmem.zh；规则的细节见 docs/development.md 的“L4 核对”。
 | G7 | 改写：事实文字的内容一半以上在这个窗口里看得到；文字不能是空的。加了 `--recheck` 的，模型判部分支持、不支持的也不过 | paraphrase_unsupported、empty_text；model_partial、model_unsupported |
@@ -38,7 +38,15 @@ G3、G5 看引文所在的小句（按逗号、分号、句号这类切），G4 
   对得上就用哪一级（`G6:precision_lowered`）；哪一级都对不上就去掉时间，事实留着（`G6:time_dropped`）。
   事实文字里写错了日期才整条隔离（time_unsupported）：给人看的是文字。
 - **没写年月的日期：** 同一句里有“今年、明年、下个月”的，按它算（“下个月 3 号”是下个月的 3 号）；没有的，
-  取离说话那天最近的；同一句里写过年份的，那几年也算。
+  取离说话那天最近的；同一句里写过年份的，那几年也算。最近的落在去年、明年，又隔了三个月以上的，今年的也算（D347）：
+  9 月说“2 月成交过”多半是今年 2 月；12 月说的“1 月 5 号”只算明年的。
+- **原文里写着、以前认不出的（D347）：** 紧跟在冒号后面的月日、钟点（到货日期：3/7）；连着写的几天认两头，中间的不认
+  （3月1-4日、3/1–4、03-01~03-04；3.1–3.4 紧挨着“第几周、周报”才认）；光写了四位数的年份给“2031 年”当出处，前后都要像年份
+  （签于 2031。、（2031）、2031–2032），“2031 号房”“共有 2031”不算。月日前后一看是单号、规格、比例、价钱、数量、版本的，不认。反过来，学年“2031-32”、编号、合同号里像日子的数不当日子，照数交给 G2。
+- **“三天后、5 天以前”** 从说话那天数，数字写汉字、阿拉伯都行（D340）。只认前面紧挨着句子的开头、标点，大约、将、会、再、就、说、
+  需要、改到这类字的：别的分不清从哪天数（出差三天后、上次见面三天后、到货三天后付款），照没写日子算；数不准的（两三天后、
+  3 到 5 天后、第三天后、至少三天后）、前面写了别的日子的（15 号到货，三天后付款）也是。
+  几周、几个月、几年以后也不认：多半是说个大概。事实文字里的“三天后”不在这里比，数字归 G2。
 - **确定程度：** L3 的 stated 是 verified（核对过，原话直接说的），inferred、vague 都是 inferred。证据全是只在
   引用里看到过的话（quoted_only，原信不在账本里，D101）的，不管 L3 写的是什么，都是 inferred。
 - **G7 只兜底。** 只拿证据比的话，按提示词带上出处、把“他”换成名字、把英文写成中文的好事实都过不了；
@@ -61,7 +69,7 @@ from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from javmem.pipeline.extract import PROMPT_VERSION, Model, prepare
 from javmem.pipeline.normalize import QUOTED_ONLY, Scope
@@ -69,6 +77,9 @@ from javmem.pipeline.render import RenderedWindow
 from javmem.pipeline.store import ResultStore
 from javmem.pipeline.window import Window, WindowBlock, WindowLine
 from javmem.redaction import RedactionPattern
+from javmem.timeutil import add_days as _shift
+from javmem.timeutil import add_months as _add_months
+from javmem.timeutil import safe_date as _valid
 from javmem.zh import clock as zh_clock
 from javmem.zh import numbers as zh_numbers
 from javmem.zh.lexicon import EMPTY as EMPTY_LEXICON
@@ -77,10 +88,12 @@ from javmem.zh.lexicon import Lexicon
 if TYPE_CHECKING:
     from javmem.pipeline.relcheck import RelationCheck
 
-L4_VERSION = "l4-v8"  # v5：J2.14 中文规则（口语的数、时刻的写法、语气词、软性变化、否定词后面的那个词）
+L4_VERSION = "l4-v9"  # v5：J2.14 中文规则（口语的数、时刻的写法、语气词、软性变化、否定词后面的那个词）
 # v6（D101）：证据全是只在引用里看到过的话（quoted_only）的事实一律 inferred
 # v7（J4.3）：关系也核（javmem.pipeline.relcheck 的 R1 到 R6）；事实的核法和 v6 一样
 # v8（D210、D213）：关系加隶属于（允许表、结束词），任职于的结束词认部门；事实的核法和 v7 一样
+# v9（D340、D347）：G6 认“三天后、5 天以前”，从说话那天数；认冒号后面的、连着写的几天、光写数字的年份，没写年份的多认今年的，
+# 学年、编号这些不再当日子（关系的日子跟着认）
 
 RULES: dict[str, str] = {
     "L3": "L3 换编号时标过的问题、结构不对",
@@ -473,30 +486,20 @@ class Times:
         return not (self.days or self.months or self.quarters or self.years)
 
 
-def _valid(year: int, month: int, day: int) -> date | None:
-    try:
-        return date(year, month, day)
-    except (ValueError, OverflowError):
-        return None
+_NEXT_DOOR = 92  # 三个月
 
 
-def _shift(day: date, days: int) -> date | None:
-    try:
-        return day + timedelta(days=days)
-    except OverflowError:
-        return None
-
-
-def _add_months(year: int, month: int, delta: int) -> tuple[int, int]:
-    index = year * 12 + month - 1 + delta
-    return index // 12, index % 12 + 1
-
-
-def _nearest_year(month: int, day: int, said: date) -> date | None:
-    """没写年份的月日：取离说话那天最近的那一年。"""
+def _likely_years(month: int, day: int, said: date) -> list[date]:
+    """没写年份的月日（光写了月份的 day 是 1）说的是哪一年：离说话那天最近的那一次。最近的落在去年、明年，又隔了三个月以上的，
+    今年的那一次也算（D347）：9 月说“2 月成交过”，明年 2 月近一点，可说的多半是今年 2 月。隔得近的只认最近的：12 月说的“1 月 5 号”
+    是明年的，1 月说的“12 月 30 号”是去年的。"""
     options = [_valid(year, month, day) for year in (said.year - 1, said.year, said.year + 1)]
     dates = [option for option in options if option is not None]
-    return min(dates, key=lambda option: abs((option - said).days)) if dates else None
+    if not dates:
+        return []
+    near = min(dates, key=lambda option: abs((option - said).days))
+    far = near.year != said.year and abs((near - said).days) > _NEXT_DOOR
+    return [near, *(option for option in dates if far and option.year == said.year)]
 
 
 def _nearest_month(day: int, said: date) -> date | None:
@@ -525,16 +528,54 @@ _DATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("cn_md", re.compile(rf"(?<!\d)({_CN_SMALL}){_S}月{_S}({_CN_SMALL}){_S}[日号]")),
     ("en_md", re.compile(rf"\b{_EN_MONTH}\.?\s(\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s(\d{{4}}))?\b(?![- ]\d)", re.I)),
     ("en_dm", re.compile(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s{_EN_MONTH}\b\.?(?:,?\s(\d{{4}}))?(?![- ]\d)", re.I)),
-    ("md", re.compile(r"(?<![\d./:-])(\d{1,2})[/-](\d{1,2})(?![\d/.]|-\d|:\d)")),
+    ("md", re.compile(r"(?<![\d./-])(?<!\d:)(\d{1,2})[/-](\d{1,2})(?![\d/.]|-\d|:\d\d(?!\d))")),
     ("cn_m", re.compile(rf"(?<!\d)({_CN_SMALL}){_S}月(?:份)?")),
     ("cn_d", re.compile(r"(?<![\d./-])(\d{1,2})\s?[日号](?![A-Za-z0-9元圆币楼])")),
     ("q", re.compile(rf"(?<![\dA-Za-z])[qQ]([1-4])(?!\d)|第?{_S}([一二三四1-4]){_S}季度")),
     # 只写了月份的英文：首字母大写才算，May 和情态动词撞，不认
     ("en_m", re.compile(r"\b(Jan|January|Feb|February|Mar|March|Apr|April|Jun|June|Jul|July|Aug|August|Sep|Sept|September|Oct|October|Nov|November|Dec|December)\b(?!\.?\s?\d)")),
 )
+
+
+# 一段数紧挨着的前面是这些（中间隔不隔冒号都算），是编号、规格、比例，不是日子：单号：3-7、规格：3-7、比例：3/7、进度：3/7
+_NUMBER_LABEL = re.compile(
+    r"(?:(?<!几)号|码|机型|车型|款式|规格|尺寸|大小|比例|比分|比率|概率|得分|分数|进度|完成|页|电话|手机|传真|版本"
+    r"|(?<![a-z])(?:no\.?|ver|version|id|tel|phone|sku|size|model|ratio|score))\s?[:#]?\s?$",
+    re.I,
+)
+# 前面是价钱、数量的，写成“3-7”是从几到几；写成“3/7”的照旧当日子（报价：3/7 更新）
+_PRICE_LABEL = re.compile(r"(?:价|价格|报价|单价|金额|数量|用量|剂量|(?<![a-z])(?:price|qty|amount))\s?:?\s?$", re.I)
+_UNIT_CHARS = "元块角个人位名次回件箱台套条项家笔张份股只支本页杯勺碗瓶袋包盒片粒颗寸尺米斤克吨升倍折成万千百亿"
+# 后面跟着单位、币种的：3/7 寸、1/2 箱。一个字的量词后面还连着字的不算（3/7 支付、3/7 成交、3/7 张三到）
+_NUMBER_UNIT = re.compile(
+    rf"\s?(?:[{_UNIT_CHARS}](?=[\s,。;:!?、)）]|的|$)|[%％]|美元|美金|港币|日元|欧元|英寸|厘米|毫米|公斤|公里|毫升"
+    r"|(?:usd|hkd|cny|rmb|mm|cm|kg|ml|gb|mb|inch|pcs)(?![a-z]))",
+    re.I,
+)
+_TWO_YEARS = re.compile(r"\s?(?:学年|学期|财年|年度|赛季)")  # “2008-09 学年”是两年，不是 2008 年 9 月
+
+
+def _number_around(text: str, start: int, end: int, *, dash: bool) -> bool:
+    """[start, end) 那一段数，照紧挨着的前后看，是编号、规格、比例、价钱、数量，不是日子（D347）。dash：中间是连字号。"""
+    before = text[max(0, start - 12) : start]
+    return bool(_NUMBER_LABEL.search(before) or (dash and _PRICE_LABEL.search(before)) or _NUMBER_UNIT.match(text, end))
+
+
+def _could_be_date(kind: str, match: re.Match[str]) -> bool:
+    """这一处是不是日子（D347）。数字写的年月（日），年份不在 1900 到 2100 的、月份不在 1 到 12 的、后面写着学年的不是：学年
+    “2031-32”、编号里的“0316-52”、合同号“2304-07”。不当日子认，事实里的照数交给 G2 比。写全了年月日、可是没有这一天的
+    （2031-02-30）照旧算写错了日子。紧跟在冒号后面的月日（到货日期：3/7）是，前后一看是编号、规格、数量的不是。"""
+    if kind == "md" and match.string[: match.start()].endswith(":"):
+        return not _number_around(match.string, *match.span(), dash="-" in match.group(0))
+    if kind not in ("ymd", "ym"):
+        return True
+    if not 1900 <= int(match.group(1)) <= 2100:
+        return False
+    return kind == "ymd" or (1 <= int(match.group(2)) <= 12 and not _TWO_YEARS.match(match.string, match.end()))
+
+
 # 事实文字里查的写法。月日（11-20）、几号（20 号）、季度（Q4）可能是分数、编号、楼号，按数交给 G2 比
 _TEXT_DATE_KINDS = frozenset(kind for kind, _ in _DATE_PATTERNS) - {"md", "cn_d", "q"}
-_CLOCK = zh_clock.HHMM
 _CLOCK_RANGE_TAIL = zh_clock.RANGE_TAIL
 
 # 相对的说法，按说话那天换算
@@ -544,11 +585,32 @@ _RELATIVE_DAYS = {
     "昨天": -1, "昨日": -1, "昨晚": -1, "昨夜": -1, "前天": -2, "大前天": -3,
     "tomorrow": 1, "today": 0, "tonight": 0, "yesterday": -1,
 }
+_TODAY = frozenset(word for word, shift in _RELATIVE_DAYS.items() if shift == 0) - {"当天", "当日"}  # 说的就是说话那天
 # 英文的几个按 ASCII 不分大小写认：tonıght 这种土耳其字母不算
 _RELATIVE_DAY = re.compile(
     "|".join(sorted((re.escape(word) for word in _RELATIVE_DAYS if not word.isascii()), key=len, reverse=True))
     + r"|(?a:(?i:\b(?:tomorrow|today|tonight|yesterday)\b))"
 )
+# 事实文字里碰巧夹着这几个词、其实连成了别的词的（D347）：前面一个字、后面一个字各是什么（“说明日本”“注明日期”要两头都对上）
+_GLUED_BEFORE = {"明": frozenset("说表证声标注阐查发光文透英聪鲜分简辨失清严申详开精"), "前": frozenset("之以提目眼当面事空史年"),
+                 "后": frozenset("之以然最先背落往此")}
+_GLUED_AFTER = {"明天": frozenset("数气然空地使堂生才价线赋文"), "明日": frozenset("期志记历常元本语报均"), "明早": frozenset("期")}
+# “三天后、5 天以后、十天之前”：从说话那天数（_days_away）。“三天前后”“7 天后悔期”“5 天后续费”不是
+_DAYS_AWAY = re.compile(
+    r"(?<![\d.零〇一二两三四五六七八九十百千万亿几数])"
+    r"(?P<count>\d{1,3}|[一二两三四五六七八九]|[一二两三四五六七八九]?[十百][零一二三四五六七八九十]{0,4})\s?天\s?"
+    r"(?:(?P<later>以后|之后|后(?![续面悔]))|以前|之前|前(?![往后面]))"
+)
+# 从说话那天数的，只认紧挨着的前面是这些：一句、一小句的开头，大约、将、会、再、就、说、需要，改到、推迟到、定在这类。别的都当从那件事数
+# （出差 3 天后、上次见面 3 天后、到期 3 天前），或者数不准（第三天后、3 到 5 天后、至少三天后），不认：光列“那件事”列不全
+_STOP = r",。;:!?、()“”\"'《》【】\[\]…\n"
+_FROM_SAID_DAY = re.compile(
+    rf"(?:^|[{_STOP}]|大约|大概|差不多|(?<![签违履解毁合])约|预计|估计|计划|打算|准备|可能|应该|尽量|争取|最[快慢早晚迟]|将|再|就|也|都|还|才"
+    rf"|说|表示|需|(?<![主重])要|(?<!于)是|为|在|[将定拟计]于|(?:^|[{_STOP}]|再)过|(?:^|[{_STOP}再先要得])等"
+    rf"|(?:^|[{_STOP}我你他她它们就将也都还才该能])会|(?:改|推|延|拖|挪|移|调|换|提前|推迟|延期|延后|顺延|定|约|排)到)\s?$"
+)
+# 标点前面是这些的，还是从别的事数，或者是几到几：到货后，三天后付；三、五天后
+_STILL_NOT = re.compile(r"(?:(?:(?<!天)(?<!天[以之])后|起)[,、]|[\d零一二两三四五六七八九十百天]\s?、)\s?$")
 _WEEKDAY = re.compile(r"(上个|下个|这个|上|下|本|这)?\s?(?:周|星期|礼拜)\s?([一二三四五六日天])(?![次回遍趟])")
 _WEEK = re.compile(r"(上|下|本|这)\s?个?\s?(?:周|星期|礼拜)(?![一二三四五六日天])|(?a:(?i:\b(last|this|next) week\b))")
 # “下个月底”的“底”跟着它前面的那个月（J2.14）
@@ -592,6 +654,11 @@ def _anchor(text: str, day0: date, position: int | None = None) -> _Anchor:
     return _Anchor(pick(years), pick(months))  # type: ignore[arg-type]
 
 
+def _years_in(text: str) -> set[int]:
+    """这一句里写过的年份：没写年份的月日，这几年也算。"""
+    return {int(year) for year in re.findall(r"(?<!\d)(20\d{2}|19\d{2})(?!\d)", text)}
+
+
 def _explicit_dates(text: str, day0: date, times: Times) -> bool:
     """写明了的日期加进 times。text 是 _nfkc 以后的。返回有没有。"""
     explicit = False
@@ -613,7 +680,7 @@ def _date_matches(
     写了不存在的日期，那一处的 invalid。
     """
     results: list[tuple[str, Times, bool]] = []
-    years = {int(year) for year in re.findall(r"(?<!\d)(20\d{2}|19\d{2})(?!\d)", text)}
+    years = _years_in(text)
     claimed: list[tuple[int, int]] = []
     for kind, pattern in _DATE_PATTERNS:
         for match in pattern.finditer(text):
@@ -621,6 +688,8 @@ def _date_matches(
             if any(start < other_end and other_start < end for other_start, other_end in claimed):
                 continue
             claimed.append((start, end))
+            if not _could_be_date(kind, match):
+                continue  # 这一段占着，别的写法也不从里面认出日子来
             if spans is not None:
                 spans.append((start, end))  # 下面每一处正好放一个结果
             anchor = _anchor(text, day0, start)
@@ -663,9 +732,7 @@ def _date_matches(
                     candidates = {int(year_text)} if year_text else ({anchor.year} if anchor.year else set()) | years
                     options = [option for year in candidates if (option := _valid(year, month, day_number))]
                     if not year_text and anchor.year is None:
-                        near = _nearest_year(month, day_number, day0)
-                        if near is not None:
-                            options.append(near)
+                        options += _likely_years(month, day_number, day0)
                     invalid = not options and kind != "md"
                     found = options
 
@@ -695,9 +762,8 @@ def _date_matches(
                 if anchor.year is not None:
                     times.add_month(anchor.year, month)
                 else:
-                    near = _nearest_year(month, 1, day0)
-                    if near is not None:
-                        times.add_month(near.year, month)
+                    for year in years | {near.year for near in _likely_years(month, 1, day0)}:  # “2031 年 5–7 月”的 7 月也是 2031 年的
+                        times.add_month(year, month)
                 results.append((kind, times, True))
                 continue
             elif kind == "cn_d":
@@ -788,6 +854,128 @@ def _relative_dates(text: str, day0: date, times: Times) -> bool:
     return explicit
 
 
+def _mask(text: str, spans: Iterable[tuple[int, int]]) -> str:
+    """把这几段换成一样长的空格。"""
+    for start, end in spans:
+        text = text[:start] + " " * (end - start) + text[end:]
+    return text
+
+
+# 连着写的几天（D347）：两头都认，中间的不认（原文没写）。只管原文这一边，事实里的范围照数比
+_TO = r"\s?(?:[-–—~]|至|到)\s?"
+_RANGES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    # 3月1-4日、3月1日至4日、2 月 27 日到 3 月 2 日
+    ("cn", re.compile(rf"(?<!\d)(?P<m>{_CN_SMALL})\s?月\s?(?P<d>{_CN_SMALL})\s?[日号]?{_TO}(?:(?P<m2>{_CN_SMALL})\s?月\s?)?(?P<d2>{_CN_SMALL})\s?[日号]")),
+    # 3/1–4、3/1-3/4
+    ("slash", re.compile(rf"(?<![\d./-])(?<!\d:)(?P<m>\d{{1,2}})/(?P<d>\d{{1,2}}){_TO}(?:(?P<m2>\d{{1,2}})/)?(?P<d2>\d{{1,2}})(?![\d/.:%-])")),
+    # 03-01~03-04、3-1~4；中间也是“-”的，两边要有空格
+    ("dash", re.compile(r"(?<![\d./-])(?<!\d:)(?P<m>\d{1,2})-(?P<d>\d{1,2})(?:\s?(?:[–—~]|至|到)\s?|\s-\s)(?:(?P<m2>\d{1,2})-)?(?P<d2>\d{1,2})(?![\d/.:%-])")),
+    # 3-1/2：连着的两天写在一起
+    ("two", re.compile(r"(?<![\d./-])(?<!\d:)(?P<m>\d{1,2})-(?P<d>\d{1,2})/(?P<d2>\d{1,2})(?![\d/.:%-])")),
+    # 3.1–3.4：和价钱、汇率分不开，紧挨着“第几周”“周报”这些的才认
+    ("dots", re.compile(rf"(?<![\d./:-])(?P<m>\d{{1,2}})\.(?P<d>\d{{1,2}}){_TO}(?P<m2>\d{{1,2}})\.(?P<d2>\d{{1,2}})(?![\d.%])")),
+    ("en", re.compile(rf"(?<![\d./:-])(?P<d>\d{{1,2}})\s?[-–—]\s?(?P<d2>\d{{1,2}})\s(?P<m>{_EN_MONTH})\b", re.I)),  # 1–4 Mar
+    ("en", re.compile(rf"\b(?P<m>{_EN_MONTH})\.?\s(?P<d>\d{{1,2}})\s?[-–—]\s?(?P<d2>\d{{1,2}})(?![\d./:-])", re.I)),  # Mar 1–4
+)
+_WEEK_BEFORE = re.compile(r"(?:周|周报|日报|日期|行程|假期)\s?[(:]\s?$")
+_WEEK_AFTER = re.compile(r".{0,16}?(?:第[\d一二三四五六七八九十]{1,3}周|周报|日报|工作总结)")
+
+
+def _range_days(text: str, day0: date, times: Times) -> tuple[bool, str]:
+    """连着写的几天的头一天、最后一天，加进 times。返回 (这一句算不算写了日子, 把认过的那几段换成空格的 text)：剩下的再认别的，不然
+    “2月1日至17日”的“17日”会另认成说话那个月的 17 号。3.1–3.4 这种认了也不算写了日子：说话那天照旧算。text 是 _nfkc 以后的。
+    前后一看是编号、规格、价钱、数量的不认；没写年份的照 _date_matches 的规矩取年。"""
+    found = False
+    claimed: list[tuple[int, int]] = []
+    years = _years_in(text)
+    for kind, pattern in _RANGES:
+        for match in pattern.finditer(text):
+            start_at, end_at = match.span()
+            if kind == "en":
+                month = _EN_MONTHS[match["m"][:3].title()] if match["m"][0].isupper() else 0  # “3-4 may come”的 may 不是五月
+            else:
+                month = _cn_or_int(match["m"]) or 0
+                if kind != "cn" and _number_around(text, start_at, end_at, dash=True):
+                    continue
+            first, last = _cn_or_int(match["d"]) or 0, _cn_or_int(match["d2"]) or 0
+            other = match.groupdict().get("m2")
+            last_month = (_cn_or_int(other) or 0) if other else month
+            if not 1 <= month <= 12 or (kind == "two" and last != first + 1):
+                continue
+            if kind == "dots" and not (_WEEK_BEFORE.search(text[max(0, start_at - 6) : start_at]) or _WEEK_AFTER.match(text, end_at)):
+                continue
+            anchor = _anchor(text, day0, start_at)
+            starts = [day for year in ({anchor.year} if anchor.year else years) if (day := _valid(year, month, first))]
+            if anchor.year is None:
+                starts += _likely_years(month, first, day0)
+            for start in starts:
+                end = _valid(start.year + (last_month < month), last_month, last)  # 12月30日到1月2日：后一天是明年的
+                if end is not None and start < end:
+                    found = found or kind != "dots"
+                    claimed.append((start_at, end_at))
+                    times.add_day(start)
+                    times.add_day(end)
+    return found, _mask(text, claimed)
+
+
+def _first_other_day(text: str, day0: date) -> int:
+    """这一句里头一处写日子的地方（“三天后”这类、说的就是说话那天的“今天”不算），一处都没有的是这一句的长度。"""
+    spans: list[tuple[int, int]] = []
+    _date_matches(text, day0, spans)
+    starts = [start for start, _ in spans]
+    starts += [match.start() for match in _RELATIVE_DAY.finditer(text) if match.group(0).lower() not in _TODAY]
+    for pattern in (_WEEKDAY, _WEEK, _MONTH_REL, _YEAR_REL, _QUARTER_REL):
+        match = pattern.search(text)
+        if match is not None:
+            starts.append(match.start())
+    return min(starts, default=len(text))
+
+
+def _days_away(text: str, day0: date, times: Times) -> bool:
+    """“三天后”“5 天以前”从说话那天数出来的日子，加进 times。返回有没有。text 是 _nfkc 以后的。
+
+    分不清从哪天数的不认，照没写算：紧挨着的前面是一件事（到货三天后付款），前面写了别的日子（15 号到货，三天后付款）。
+    """
+    matches = [
+        match
+        for match in _DAYS_AWAY.finditer(text)
+        if _FROM_SAID_DAY.search(before := text[max(0, match.start() - 12) : match.start()]) and not _STILL_NOT.search(before)
+    ]
+    if not matches:
+        return False
+    other = _first_other_day(text, day0)
+    found = False
+    for match in matches:
+        count = _cn_or_int(match["count"])
+        day = _shift(day0, count if match["later"] else -count) if count and match.start() < other else None
+        if day is not None:
+            found = True
+            times.add_day(day)
+    return found
+
+
+# 光写了四位数的年份（“租约签于 2031。”“(2031)”，D347）：前后都要像年份才认，“2031 号房”“第 2031 期”“共有 2031”都不是
+# - 前面是于、在、自、从、至、到、括号（里头可以有个“约”）、“~”、in 和 since 这些，或者是一句的开头；后面是标点、一句的末尾，
+#   “到现在”“以前”“及更早”这些；“涨到 2031”“收在 2031”是价钱；
+# - early 2031、“还有 3 年 ~2031”：光看前面就是年份；两头都是年份的：2031–2032、2031 和 2033 的两年期
+_YEAR = r"(?:19|20)\d{2}(?!\d)"
+_YEAR_STOP = r"(?=\s?(?:$|[,。;!?、)]|[到至](?:现在|今|目前)|[以之][前后]|以来|及更[早晚]))"
+_BARE_YEAR = re.compile(
+    rf"(?:^|[自从至(]\s?|(?<![收报])[于在]\s?|(?<![涨跌升降增加减达收买卖花])到\s?|\((?:大|大概)?约\s?|(?:^|[\s,。])~|\b(?:in|since|by|until|from)\s)(?P<one>{_YEAR}){_YEAR_STOP}"
+    rf"|(?:\b(?:early|mid|late)[\s-]|\d\s?年\s?~)(?P<sure>{_YEAR})"
+    rf"|(?<![\dA-Za-z.,/$¥€£#_-])(?P<first>{_YEAR})\s?(?:[-–—~至到]\s?(?P<last>{_YEAR}){_YEAR_STOP}"
+    rf"|[和与、]\s?(?P<other>{_YEAR})(?=\s?的?[一二两三四五六七八九十]{{0,3}}年期))",
+    re.I,
+)
+
+
+def _bare_years(text: str) -> set[int]:
+    """原文里光写了四位数的年份，给事实里的“2031 年”当出处。只拿来比年份，不算这一句写了日子。"""
+    clean = _nfkc(text).strip()
+    return {int(year) for match in _BARE_YEAR.finditer(clean) if not _NUMBER_LABEL.search(clean[: match.start()][-12:])
+            for year in match.groups() if year}
+
+
 def _clock_pairs(text: str) -> set[tuple[int, int]]:
     """事实里写成 HH:MM 的时刻，时间段 10:00-12:00 的后一个也算（它前面的 - 是连接号）。"""
     return zh_clock.hhmm(text)
@@ -806,8 +994,10 @@ def sentence_times(text: str, said: datetime, *, said_day: bool = True) -> Times
     times = Times()
     day0 = said.date()
     clean = _nfkc(text)
-    explicit = _explicit_dates(clean, day0, times)
-    explicit = _relative_dates(clean, day0, times) or explicit
+    explicit, rest = _range_days(clean, day0, times)
+    explicit = _explicit_dates(rest, day0, times) or explicit
+    explicit = _relative_dates(rest, day0, times) or explicit
+    explicit = _days_away(clean, day0, times) or explicit
     clocks = _clocks(clean)
     times.clock = set(clocks)
     if not explicit and not said_day:
@@ -831,6 +1021,15 @@ def said_times(moments: Iterable[datetime]) -> Times:
     return times
 
 
+def _glued(match: re.Match[str]) -> bool:
+    """这个词是从别的词里切出来的，不是日子：说明日本、目前天气、以后天天。"""
+    word, text = match.group(0), match.string
+    before, after = text[max(0, match.start() - 1) : match.start()], text[match.end() : match.end() + 1]
+    if not before or before not in _GLUED_BEFORE.get(word[0], ()):
+        return False
+    return word[0] != "明" or (bool(after) and after in _GLUED_AFTER.get(word, ()))
+
+
 def text_times(text: str, said: datetime) -> list[Times]:
     """事实文字里每一处写明的日期、相对的说法各自能是哪些时间。认法和原文的一样。"""
     clean = _nfkc(text)
@@ -841,6 +1040,8 @@ def text_times(text: str, said: datetime) -> list[Times]:
     ]
     for pattern in (_RELATIVE_DAY, _WEEKDAY):
         for match in pattern.finditer(clean):
+            if pattern is _RELATIVE_DAY and _glued(match):
+                continue
             times = Times()
             _relative_dates(match.group(0), said.date(), times)
             if not times.empty:
@@ -992,6 +1193,7 @@ def _window_facts(refs: Mapping[str, _Ref], extras: Sequence[str]) -> _WindowFac
             clocks |= found.clock
     spoken = said_times(ref.block.said_at for ref in refs.values())
     spoken.update(times)
+    spoken.years |= set().union(*map(_bare_years, texts)) if texts else set()
     everything = texts + list(extras)
     return _WindowFacts(
         numbers=_source_numbers(everything),
@@ -1081,12 +1283,6 @@ class _Value:
     raw: str = ""  # 写的那个数，去掉千分位（按数值比用）
 
 
-def _mask(text: str, spans: Iterable[tuple[int, int]]) -> str:
-    for start, end in spans:
-        text = text[:start] + " " * (end - start) + text[end:]
-    return text
-
-
 def _values(text: str, *, skip_dates: bool, skip: Sequence[tuple[int, int]] = ()) -> list[_Value]:
     """text 是 _nfkc 以后的。skip_dates：G6 查的那几种日期写法、时刻里的数不算；skip 里的那几段也不算。"""
     masked = _mask(text, skip)
@@ -1094,8 +1290,9 @@ def _values(text: str, *, skip_dates: bool, skip: Sequence[tuple[int, int]] = ()
         for kind, pattern in _DATE_PATTERNS:
             if kind in _TEXT_DATE_KINDS:
                 for match in pattern.finditer(masked):
-                    masked = masked[: match.start()] + " " * (match.end() - match.start()) + masked[match.end() :]
-        for match in _CLOCK.finditer(masked):
+                    if _could_be_date(kind, match):
+                        masked = masked[: match.start()] + " " * (match.end() - match.start()) + masked[match.end() :]
+        for match in zh_clock.written(masked):
             end = match.end()
             tail = _CLOCK_RANGE_TAIL.match(masked, end)  # 10:00-12:00 的后一个时刻
             if tail is not None:
@@ -1446,16 +1643,6 @@ def _contexts(proofs: Sequence[Proof], *, before: int = 0, conditions: bool = Fa
     return texts
 
 
-def _clauses_about(texts: Iterable[str], fact_text: str) -> list[str]:
-    """几段话里和这条事实说的是同一件事的那几小句（表格一格算一小句，条件和结果各算一段）。"""
-    found = []
-    for text in texts:
-        for clause, _ in _parts(text):
-            if len(_grams(clause)) >= _MIN_CLAUSE_GRAMS and _overlap(clause, fact_text) >= _CLAUSE_OVERLAP:
-                found.append(clause)
-    return found
-
-
 def _predicates(rest: str) -> list[str]:
     """否定词后面的那个词：汉字从三个字试到两个字，英文是后面一个词。先跳过“再、能、会、要、可以、是”这些字
     （“别再提醒”的“提醒”，J2.14）；不跳的也试。后面只剩一两个字的（“没开”“不读”“不去了”），一个字也算，
@@ -1684,12 +1871,13 @@ def _strip_hedges(text: str) -> str:
 _SHORT_CLAUSE_UNITS = 6  # 这么短的小句才一个字一个字比：长的一个字一个字比，总能凑上一半
 _PARENTHESES = re.compile(r"[()（）]")
 def _days_of(text: str, said: datetime) -> set[date]:
-    """一段话里写的日子（写明的、月日、几号、相对的说法），按说话那天换算。"""
+    """一段话里写的日子（写明的、月日、几号、连着的几天的两头、相对的说法），按说话那天换算。"""
     clean = _nfkc(text)
     times = Times()
-    for _, one, _ in _date_matches(clean, said.date()):
+    _, rest = _range_days(clean, said.date(), times)
+    for _, one, _ in _date_matches(rest, said.date()):
         times.update(one)
-    _relative_dates(clean, said.date(), times)
+    _relative_dates(rest, said.date(), times)
     return times.days
 
 
@@ -1700,7 +1888,9 @@ def _times_differ(one: str, other: str, said: datetime) -> bool:
     return bool(mine) and bool(theirs) and not mine & theirs
 
 
-_TIME_SPANS = tuple(pattern for _, pattern in _DATE_PATTERNS) + (_RELATIVE_DAY, _WEEKDAY, _WEEK, _MONTH_REL, _YEAR_REL)
+_TIME_SPANS = tuple(pattern for _, pattern in (*_RANGES, *_DATE_PATTERNS)) + (
+    _RELATIVE_DAY, _DAYS_AWAY, _WEEKDAY, _WEEK, _MONTH_REL, _YEAR_REL
+)
 
 
 def _strip_times(text: str) -> str:
@@ -1712,7 +1902,13 @@ def _strip_times(text: str) -> str:
 
 
 def _same_days(one: str, other: str, said: datetime) -> bool:
-    return bool(_days_of(one, said) & _days_of(other, said))
+    """两边写的有同一天（“可能三天后发货”和“11/11 发货”也算）。“三天后”只拿来认一样的，不拿来认不一样的（_times_differ）：
+    切成一小句一小句以后，看不见前面写的日子，数出来的不一定准。"""
+    mine, theirs = Times(), Times()
+    for text, times in ((one, mine), (other, theirs)):
+        times.days |= _days_of(text, said)
+        _days_away(_nfkc(text), said.date(), times)
+    return bool(mine.days & theirs.days)
 
 
 def _alike(part: str, fact_text: str) -> bool:
@@ -1921,6 +2117,7 @@ def check_time(
             seen.add((proof.shown, proof.said_at))
             found = sentence_times(proof.shown, proof.said_at)
             evidence.update(found)
+            evidence.years |= _bare_years(proof.shown)
             clocks |= found.clock
     spoken = said_times(proof.said_at for proof in proofs)
     for_text = Times()
@@ -2171,29 +2368,36 @@ def verify_window(
     return WindowCheck(window.window_id, window.scope, facts, kept, bad, relations)
 
 
+def tally(items: Iterable[Any], rule_order: Sequence[str]) -> tuple[dict[str, int], ...]:
+    """一批事实（或者关系）的数（summarize_checks、relcheck.summarize_relations 一样的那一段）：每条规则拦下多少（一条没过
+    几条规则就各算一次，照 rule_order 的先后）、每个原因多少、按第一条没过的规则、过了的上面的记号、过了的去掉的证据。"""
+    by_rule: dict[str, int] = {}
+    by_code: dict[str, int] = {}
+    first: dict[str, int] = {}
+    notes: dict[str, int] = {}
+    dropped: dict[str, int] = {}
+    for item in items:
+        for rule in sorted({finding.rule for finding in item.failures}, key=rule_order.index):
+            by_rule[rule] = by_rule.get(rule, 0) + 1
+        for code in sorted({finding.as_text() for finding in item.failures}):
+            by_code[code] = by_code.get(code, 0) + 1
+        if item.first_rule is not None:
+            first[item.first_rule] = first.get(item.first_rule, 0) + 1
+        if item.passed:
+            for note in item.notes:
+                notes[note] = notes.get(note, 0) + 1
+            for _, finding in item.dropped:
+                dropped[finding.as_text()] = dropped.get(finding.as_text(), 0) + 1
+    return by_rule, by_code, first, notes, dropped
+
+
 def summarize_checks(checks: Sequence[WindowCheck]) -> dict[str, object]:
     """这一批的数：每条规则拦下多少条（一条事实没过几条规则就各算一次）、按第一条没过的规则算多少条，
     去掉的证据、改过来的证据、时间降精度和去掉的。关系的另算一块（relations，relcheck.summarize_relations）。不抄原文。"""
     from javmem.pipeline.relcheck import summarize_relations
 
     facts = [fact for check in checks for fact in check.facts]
-    by_rule: dict[str, int] = {}
-    by_code: dict[str, int] = {}
-    first: dict[str, int] = {}
-    notes: dict[str, int] = {}
-    dropped: dict[str, int] = {}
-    for fact in facts:
-        for rule in sorted({finding.rule for finding in fact.failures}, key=RULE_ORDER.index):
-            by_rule[rule] = by_rule.get(rule, 0) + 1
-        for code in sorted({finding.as_text() for finding in fact.failures}):
-            by_code[code] = by_code.get(code, 0) + 1
-        if fact.first_rule is not None:
-            first[fact.first_rule] = first.get(fact.first_rule, 0) + 1
-        if fact.passed:
-            for note in fact.notes:
-                notes[note] = notes.get(note, 0) + 1
-            for _, finding in fact.dropped:
-                dropped[finding.as_text()] = dropped.get(finding.as_text(), 0) + 1
+    by_rule, by_code, first, notes, dropped = tally(facts, RULE_ORDER)
     return {
         "l4_version": L4_VERSION,
         "windows": len(checks),

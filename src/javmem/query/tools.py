@@ -377,11 +377,14 @@ def _overlaps(span: tuple[int, int], start: int, end: int) -> bool:
 
 def _relation_events(view: LedgerView, row: sqlite3.Row) -> list[tuple[str, int, int, str]]:
     """一条关系在时间线上的几个点：(change, 起, 止, at 的写法)。开始不知道用最早一句证据的时间；结束了又不知道哪天的，
-    用被替代、被纠正的时间，再没有用最早说它结束的那一处的时间。"""
+    用被替代、被纠正的时间，再没有用最早说它结束的那一处的时间（view.end_said）。说好哪天开始、没到那天就换了、不算了的，没开始过：
+    只有没了的那一条，正文里写着本来定的哪天。"""
     tz = view.settings.timezone
     events: list[tuple[str, int, int, str]] = []
     start = period(row["valid_from"], tz)
-    if start is not None:
+    if view.never_began(row):
+        pass
+    elif start is not None:
         events.append(("started", start[0], start[1], str(row["valid_from"])))
     else:
         said = view.earliest_said("relation_evidence", "relation_id", row["relation_id"])
@@ -394,23 +397,10 @@ def _relation_events(view: LedgerView, row: sqlite3.Row) -> list[tuple[str, int,
     if end is not None and (row["state"] == "ended" or end[1] <= view.as_of_epoch):
         events.append(("ended", end[0], end[1], str(row["valid_to"])))
     elif end is None and view.relation_state(row) == "ended":
-        when = _end_said(view, row)
+        when = view.end_said(row)
         if when is not None:
             events.append(("ended", when[0], when[0] + 1, when[1]))
     return events
-
-
-def _end_said(view: LedgerView, row: sqlite3.Row) -> tuple[int, str] | None:
-    for column in ("superseded_at", "corrected_at"):
-        moment = said_epoch(row[column])
-        if moment is not None:
-            return moment, str(row[column])
-    found = view.conn.execute(
-        "SELECT said_from_epoch, said_from FROM relation_claims WHERE relation_id = ? AND state = 'ended'"
-        " ORDER BY said_from_epoch LIMIT 1",
-        (row["relation_id"],),
-    ).fetchone()
-    return None if found is None else (int(found[0]), str(found[1]))
 
 
 # 同一个时间的几条：旧的先结束、再暂停、新的再开始，事实排在后面（文档 5.3 例子里 11 月 9 日那三条的先后），再按编号
@@ -553,7 +543,7 @@ def _bounds(view: LedgerView, row: sqlite3.Row, whole_day: bool) -> _Bounds:
             "SELECT max(said_to_epoch) FROM relation_claims WHERE relation_id = ? AND state IN ('active', 'paused')",
             (row["relation_id"],),
         ).fetchone()[0]
-        ended = _end_said(view, row)
+        ended = view.end_said(row)
         high = ended[0] if ended is not None else (said_epoch(row["as_of"]) or 0)
         low = min(int(last), high) if last is not None else high
         end = (low, max(high, low))
@@ -604,6 +594,8 @@ def _answer_relation_at(view: LedgerView, request: _RelationAtRequest, out: dict
         if match is not None:
             hits.append((0 if match == "certain" else 1, -bounds.start[0], row["relation_id"], row, match))
             continue
+        if view.never_began(row):
+            continue  # 没开始过的，不拿来当前后最近的一条
         if bounds.start[0] >= request.at_end:
             if after is None or (bounds.start[0], row["relation_id"]) < (after[0], after[1]):
                 after = (bounds.start[0], row["relation_id"], row)

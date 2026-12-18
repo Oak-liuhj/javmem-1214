@@ -513,12 +513,11 @@ def test_make_key_writes_a_long_key_only_three_can_read_and_force_replaces_the_f
         assert qs.key_file_readers(loose) is None  # 还继承着上一层的：不算收紧了
 
 
-def tighten(path: Path, *grants: str) -> None:
-    """跟 make_key 一样去掉继承、只给这几个（icacls 的 *SID:权限）。"""
+def icacls(path: Path, *args: str) -> None:
+    """照 icacls 改一下这个文件的权限（测试里造“原来带着别的条目”的样子用）。"""
     import subprocess
 
-    path.touch()
-    done = subprocess.run(["icacls", str(path), "/inheritance:r", "/grant:r", *grants], capture_output=True, check=False)
+    done = subprocess.run(["icacls", str(path), *args], capture_output=True, check=False)
     assert done.returncode == 0, done.stdout + done.stderr
 
 
@@ -528,7 +527,8 @@ def test_key_file_readers_spells_out_short_names_like_the_builtin_administrator(
     原来只认 SY、BA，make_key 在这种账户上收紧了也核不过、删了钥匙（CI 12-14 红的那一条）；现在简写都换成完整的 SID 再比。"""
     admin = peers.current_sid().rsplit("-", 1)[0] + "-500"  # 本机内置的 Administrator：跟当前账户同一个机器前缀
     path = tmp_path / "probe.key"
-    tighten(path, f"*{admin}:F", "*S-1-5-32-544:F", "*S-1-5-18:F")
+    path.touch()
+    assert qs._tighten_key_file(path, admin)
     assert qs.key_file_readers(path) == {admin, "S-1-5-32-544", "S-1-5-18"}
 
 
@@ -536,24 +536,72 @@ def test_key_file_readers_spells_out_short_names_like_the_builtin_administrator(
 def test_a_key_file_one_more_account_can_read_is_still_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """换成完整的写法以后照旧严：多一个账户（本机的 Users，SDDL 里写 BU）读得到的，key_file_readers 照实说出来；make_key 收紧时
     多给了一个的，核下来不只那三个，删了钥匙、报错，不因为换写法放宽。"""
-    import subprocess
-
     own = peers.current_sid()
     wide = tmp_path / "wide.key"
-    tighten(wide, f"*{own}:F", "*S-1-5-32-544:F", "*S-1-5-18:F", "*S-1-5-32-545:R")
+    wide.touch()
+    assert qs._tighten_key_file(wide, own)
+    icacls(wide, "/grant", "*S-1-5-32-545:R")
     assert qs.key_file_readers(wide) == {own, "S-1-5-32-544", "S-1-5-18", "S-1-5-32-545"}
-    real = subprocess.run
+    real = qs._tighten_key_file
 
-    def one_more(args, *rest, **options):  # noqa: ANN001, ANN002, ANN003, ANN202 make_key 那一回 icacls 多给 Users 读
-        if list(args[:1]) == ["icacls"] and "/grant:r" in args:
-            args = [*args, "*S-1-5-32-545:R"]
-        return real(args, *rest, **options)
+    def one_more(path: Path, sid: str) -> bool:  # make_key 那一回收紧完又多给了 Users 读
+        done = real(path, sid)
+        icacls(path, "/grant", "*S-1-5-32-545:R")
+        return done
 
-    monkeypatch.setattr(subprocess, "run", one_more)
+    monkeypatch.setattr(qs, "_tighten_key_file", one_more)
     key = tmp_path / "bin" / "query-service.key"
     with pytest.raises(qs.ConfigError, match="收紧不了"):
         qs.make_key(key)
     assert not key.exists()
+
+
+@pytest.mark.skipif(not WINDOWS, reason="钥匙文件的权限只在 Windows 上收紧")
+def test_an_owner_rights_entry_like_on_github_is_cleared_when_tightening(tmp_path: Path) -> None:
+    """GitHub 上 Windows 那台新建的文件带着一条没标继承的 S-1-3-4（OWNER RIGHTS，12-15 CI 红的三条）：原来照 icacls /inheritance:r
+    /grant:r 一条条换，它留下来，核出来四个。现在整张表一下子换成正好三条，它不留；也不认它（给的是文件现在的主人，主人能换）。"""
+    own = peers.current_sid()
+    old, new = tmp_path / "old.key", tmp_path / "new.key"
+    for path in (old, new):
+        path.touch()
+        icacls(path, "/grant", "*S-1-3-4:F")  # 像 GitHub 那台：一条明着的 S-1-3-4
+    icacls(old, "/inheritance:r", "/grant:r", f"*{own}:F", "*S-1-5-32-544:F", "*S-1-5-18:F")  # 原来 make_key 的收紧
+    assert "S-1-3-4" in (qs.key_file_readers(old) or set())
+    assert qs._tighten_key_file(new, own)
+    assert qs.key_file_readers(new) == {own, "S-1-5-32-544", "S-1-5-18"}
+
+
+@pytest.mark.skipif(not WINDOWS, reason="钥匙文件的权限只在 Windows 上收紧")
+def test_make_key_clears_what_the_new_file_came_with(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """make_key 整条走一遍：新建的那个空文件像 GitHub 那台一样带着 S-1-3-4（这里建完立刻明着加一条），照样收紧到只剩三个、钥匙
+    写得进去读得出来。改以前这一条红（核出来四个，删了钥匙、报错）。"""
+    real = Path.touch
+
+    def touch_like_github(self: Path, *args, **options) -> None:  # noqa: ANN002, ANN003
+        real(self, *args, **options)
+        icacls(self, "/grant", "*S-1-3-4:F")
+
+    monkeypatch.setattr(Path, "touch", touch_like_github)
+    key = tmp_path / "bin" / "query-service.key"
+    qs.make_key(key)
+    monkeypatch.undo()
+    assert qs.key_file_readers(key) == {peers.current_sid(), "S-1-5-32-544", "S-1-5-18"}
+    assert len(qs.read_key(key)) >= 60
+
+
+@pytest.mark.skipif(not WINDOWS, reason="钥匙文件的权限只在 Windows 上收紧")
+def test_a_key_file_that_cannot_be_tightened_is_deleted_not_left_half_made(tmp_path: Path,
+                                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+    """换权限表没成（回 False），或者换的时候出了想不到的错：跟原来一样，删了钥匙文件、报 ConfigError，不留半截文件。"""
+    def broken(path: Path, sid: str) -> bool:
+        raise OSError("编的")
+
+    for fake in (lambda path, sid: False, broken):
+        monkeypatch.setattr(qs, "_tighten_key_file", fake)
+        key = tmp_path / "bin" / "query-service.key"
+        with pytest.raises(qs.ConfigError, match="收紧不了"):
+            qs.make_key(key)
+        assert not key.exists()
 
 
 # ---------- 第二回专审（12-14）：口绑进证明、回答带证明、配置错和一时查不了的走老路、一点点发的到点就关 ----------

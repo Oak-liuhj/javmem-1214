@@ -120,7 +120,7 @@ def steps(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, int]]:
     counts: list[tuple[str, int]] = []
     original = withdraw.mark_on_arrival
 
-    def counting(conn: sqlite3.Connection, packet: Packet, now: str) -> list[str]:
+    def counting(conn: sqlite3.Connection, packet: Packet, now: str, *names: object) -> list[str]:
         walked = 0
 
         def tick() -> int:
@@ -130,7 +130,7 @@ def steps(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, int]]:
 
         conn.set_progress_handler(tick, 1)
         try:
-            return original(conn, packet, now)
+            return original(conn, packet, now, *names)
         finally:
             conn.set_progress_handler(None, 1)
             counts.append((packet.header.packet_id, walked))
@@ -257,7 +257,7 @@ def test_withdrawn_texts_are_the_same_as_a_full_scan(tmp_path: Path) -> None:
         migrate(conn)
         expected = withdrawals(conn)
         assert list(full_scan_withdrawn_texts(conn).items()) == expected
-        assert list(withdraw._withdrawn_texts(conn).items()) == expected
+        assert list(withdraw._withdrawn_texts(conn)[0].items()) == expected
     finally:
         conn.close()
 
@@ -285,11 +285,11 @@ def test_withdrawn_texts_do_not_depend_on_statistics(tmp_path: Path) -> None:
         _packet(conn, "C", "2026-11-21T09:00:00+08:00")
         _sentences(conn, "C", [DUP, "C 包里另外一句话，也够八个字。"])
         _sentences(conn, "A", ["A 包里另外一句话，也够八个字。", DUP])
-        expected = list(withdraw._withdrawn_texts(conn).items())
+        expected = list(withdraw._withdrawn_texts(conn)[0].items())
         assert dict(expected)[DUP.rstrip("。")] == "A"
         assert expected == list(full_scan_withdrawn_texts(conn).items())
         conn.execute("ANALYZE")
-        assert list(withdraw._withdrawn_texts(conn).items()) == expected
+        assert list(withdraw._withdrawn_texts(conn)[0].items()) == expected
     finally:
         conn.close()
 
@@ -309,7 +309,7 @@ def test_an_old_ledger_gets_the_small_indexes(tmp_path: Path) -> None:
             "SELECT count(*) FROM raw_sentences INDEXED BY raw_sentences_withdrawn WHERE withdrawn_at IS NOT NULL"
         ).fetchone()[0]
         assert in_index == 3
-        assert list(withdraw._withdrawn_texts(conn).items()) == expected
+        assert list(withdraw._withdrawn_texts(conn)[0].items()) == expected
     finally:
         conn.close()
 

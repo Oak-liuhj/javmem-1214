@@ -1,7 +1,7 @@
 """整本重建（H3.1，D244 ④）：把开发说明“整本重建”那一串现成的命令串成一条。
 
 `javmem rebuild --from 快照 --to 新数据目录 [--caches 数据目录] [--library 库 …] [--budget N] [--tag 标签]
-[--max-minutes M] [--dry-run] [--fake] [--fake-embeddings] [--json 文件]`
+[--max-minutes M] [--corrections 补包目录] [--dry-run] [--fake] [--fake-embeddings] [--json 文件]`
 
 用跑这条命令的这一份代码、现在的配置（来源登记、身份、主人的名字、别名表连同合并记录；`JAVMEM_*` 照这个进程的），
 把一份备份快照（`javmem backup --to` 的暂存：`data/`、`exports/`、清单 `javmem-backup.json`）里的原包重新收、抽、
@@ -14,12 +14,19 @@
    `exports/decisions-库.json`）。`--to` 不在仓库里，不是现在用的数据目录（`JAVMEM_DATA_DIR`），和快照、`--caches`
    谁也不在谁里面；是新的、空的，或者是这条命令拿同一份快照建了一半的（`rebuild/state.json`）。
 2. `javmem init`。
-3. **每个库：撤回记录**（`withdraw --library 库 --import exports/withdrawals-库.json`，收包以前，撤回过的包号照样不收），
+3. **每个库：撤回记录**（`withdraw --library 库 --import`，快照的 `exports/withdrawals-库.json`，补上照快照账本算的、认“Bot 又说了
+   一遍”的指纹，见 javmem.repeats；收包以前，撤回过的包号照样不收），
    **原包：** 快照里这个库归档里留着的各版（现行的 `<包号>.md`、替换下来的 `<包号>.rN.md`；`skipped/`、冲突副本
    `.conflict….md` 不要），撤回过的包号、彻底删除过的那一版不拷，照包头的来源放进 `--to` 这个库的收件目录，一轮一轮
    `javmem intake`：先每个包最早留着的那一版，收完再放下一版（收件不收比现行旧的），替换下来的照正式库当初那样让位、登记成
    旧版本，换上以后 `purge --revision` 照常删得掉。每一轮收件目录要收空、`failed/` 要空；现行的包数要和放进去的一样、
-   快照账本里现行没撤回的包号一个不少，不然停。
+   快照账本里现行没撤回的包号一个不少，不然停。**补包**（`--corrections 目录`，里面只有 `<来源>/<包号>.md`）：现行的包正好
+   高一版的改正版（比如说话人标错了），排在它归档里的各版后面收，成了新的现行版本；别的包照旧。建以前先照收件那一套核一遍，
+   再跟现行那一版比，对不上的（收件会拒的、不是现行的、版本不是正好高一版、包头除了第几版、打包时刻、实体还有一栏不一样、混着
+   别的文件）什么都不建。接着建要给第一回那一份。换上以后补包就在归档里，以后拍快照重建（退回去、下一回换版）不用再给。
+   **抽取以前再核一遍撤回的：** 快照里标着撤回的每一句（包号、时刻、原话），新账本里要还在、还是撤回的；补包换了说话人、动了标点还
+   认得出，并成一句、拆成两句的认不出来、会跟着回来。保不住的停下、说是哪个包几句，一个字都不发给模型。因为 Bot 又说了才挡下的，
+   各版都收完以后现行的包整个重新认一遍（settle_repeats），不在这一核里。
 4. **结果库、向量缓存**从 `--caches` 那个数据目录（不给就是快照的 `data/`）照在线备份拷进来；软变化的 `soft.db` 只从快照拷。
    接着**只在结果库里清一遍**（`scrub_store`，不动账本：这时一条说法都还没写）：窗口里装着撤回了的包、彻底删除过的那一版
    （照快照导出的撤回记录里的 `revisions`，不在结果库里现算），或者有撤回了的句子的，连同只被它用的结果、标注删掉；替换
@@ -59,16 +66,18 @@ import sqlite3
 import subprocess
 import sys
 import time
+from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-from javmem.config import ENV_DATA_DIR, LIBRARY_NAMES, PROD, ConfigError, Settings
+from javmem.config import ENV_DATA_DIR, LIBRARY_NAMES, PROD, TEST, ConfigError, Settings
 
 if TYPE_CHECKING:
     from javmem.patrol import AckCarry, Gap
+    from javmem.sources import Registry
 
 STATE_DIR = "rebuild"
 STATE_FILE = "state.json"
@@ -83,7 +92,6 @@ DROPPED_ENV = ("JAVMEM_QUERY_LOG",)
 OLD_REVISION = re.compile(r"\.r\d+\.md$", re.IGNORECASE)
 STEPS = ("withdrawals", "packets", "extract", "write", "entities", "decisions", "acks")
 CONFLICT = re.compile(r"\.conflict[^.]*\.md$", re.IGNORECASE)  # 收件留在归档里的冲突副本，从来不是现行版本
-MISSING_KEYS = ("windows_without_result", "windows_without_judgment", "windows_without_recheck")
 
 EXIT_OK, EXIT_ATTENTION, EXIT_CONFIG, EXIT_BUSY, EXIT_STOPPED, EXIT_RUNTIME = 0, 1, 2, 3, 4, 5
 
@@ -132,6 +140,8 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
                                                     "--dry-run 的一定要给")
     parser.add_argument("--tag", help="记账的标签（默认 rebuild-日子-时分秒；接着建的照第一回的）")
     parser.add_argument("--max-minutes", type=float, help="抽取过了这么多分钟不再开始新的调用")
+    parser.add_argument("--corrections", metavar="补包目录", help="现行的包高一版的改正版：只有 <来源>/<包号>.md，排在归档里的各版后面收"
+                                                                  "（接着建要给第一回那一份）")
     parser.add_argument("--dry-run", action="store_true", help="做到收完包，抽取只空跑出数，不调模型、不写账")
     parser.add_argument("--fake", action="store_true", help="抽取、写账用假模型（试流程用，只给测试）")
     parser.add_argument("--fake-embeddings", action="store_true", help="写账用假的向量（试流程用）")
@@ -154,16 +164,97 @@ def _sha256(path: Path) -> str:
 
 
 @dataclass(frozen=True)
+class Correction:
+    """补包里的一个：哪个库、哪个包、第几版（比快照里现行的高一版）、来源、原样的字节。"""
+
+    library: str
+    packet_id: str
+    revision: int
+    source: str
+    raw: bytes
+
+    @property
+    def sha256(self) -> str:
+        return hashlib.sha256(self.raw).hexdigest()
+
+
+@dataclass(frozen=True)
 class Plan:
     source: Path  # 快照目录
     target: Path  # 新数据目录
     caches: Path  # 拷结果库、向量缓存的那个数据目录
     libraries: tuple[str, ...]
     snapshot_id: str  # 快照清单的 sha256
+    corrections: tuple[Correction, ...] = ()  # 补包（--corrections）
+
+    @property
+    def correction_marks(self) -> dict[str, str]:
+        """记进 state.json 的：{包号: sha256}，接着建的时候照它核是不是同一份。"""
+        return {one.packet_id: one.sha256 for one in self.corrections}
+
+
+# 补包的包头只有这几栏可以跟现行那一版不一样：第几版、打包时刻、实体（打包时照正文认的）
+CORRECTION_MAY_CHANGE = frozenset({"revision", "created_at", "entities"})
+
+
+def _same(was: object, now: object) -> bool:
+    """包头的一栏一样不一样。时刻连时区一起比：只写几点几分的行，日期和时区照 covers_to 认，同一刻换个时区写，每句话都跟着挪。"""
+    return was == now and not (isinstance(was, datetime) and isinstance(now, datetime) and was.utcoffset() != now.utcoffset())
+
+
+def read_corrections(folder: Path, staged: Settings, libraries: Sequence[str], registry: Registry) -> tuple[Correction, ...]:
+    """补包目录：只能有 <来源>/<包号>.md。照包头的 env 认库，先照收件那一套（登记表、分区、时间、原话小节）核，再跟那个库里快照现行
+    （没撤回）的那一版比：正好高一版，包头除了 CORRECTION_MAY_CHANGE 都一样。对不上的报设置错误，说是哪个包。"""
+    from javmem.packet import Rejected, parse_packet, validate_packet
+
+    if not folder.is_dir():
+        raise ConfigError("--corrections 不是一个目录（补包要放成 <来源>/<包号>.md）")
+    current: dict[tuple[str, str], tuple[int, str]] = {}  # (库, 包号) → (第几版, 归档里的位置)
+    for name in libraries:
+        for packet_id, revision, archived in _rows(staged.library(name).db_path, "SELECT packet_id, revision, archive_path FROM packets "
+                                                   "WHERE state = 'current' AND withdrawn_at IS NULL"):
+            current[name, str(packet_id)] = (int(revision), str(archived))
+    found: list[Correction] = []
+    for path in sorted(item for item in folder.rglob("*") if item.is_file()):
+        relative = path.relative_to(folder)
+        if len(relative.parts) != 2 or path.suffix != ".md":
+            raise ConfigError(f"补包目录里只能有 <来源>/<包号>.md，多出来 {relative.as_posix()}：目录填错了？")
+        raw = path.read_bytes()
+        try:  # 收件会拒的建以前就说，别建到一半才停在 failed/ 上
+            env = parse_packet(raw, filename=path.name).header.env
+            name = TEST if env == "test" else PROD  # 正式库、测试库可以有同一个包号
+            header = validate_packet(raw, filename=path.name, directory=relative.parts[0], library=name, registry=registry).header
+        except Rejected as rejected:
+            raise ConfigError(f"补包 {relative.as_posix()} 收件会拒（{rejected}）") from None
+        except Exception as error:  # noqa: BLE001 坏了的包不猜，停下
+            raise ConfigError(f"补包解析不了（{type(error).__name__}）：{relative.as_posix()}") from None
+        if (name, header.packet_id) not in current:
+            raise ConfigError(f"补包 {header.packet_id} 不在快照 {name} 库现行的包里（没有、撤回过，或者这个库不在要建的里面）")
+        revision, archived = current[name, header.packet_id]
+        if header.revision != revision + 1:
+            raise ConfigError(f"补包 {header.packet_id} 是第 {header.revision} 版，快照里现行的是第 {revision} 版：要正好高一版")
+        try:
+            before = (staged.require_data_dir() / archived).read_bytes()
+        except FileNotFoundError:  # 别的 OSError（被别的程序占着）照抛：run_rebuild 报读写出错，再跑一回就过，不叫人换编号（审阅 -2 低 4）
+            raise ConfigError(f"补包 {header.packet_id} 在快照归档里现行的那一版没有：比不了包头") from None
+        try:
+            was = parse_packet(before, filename=path.name).header
+        except Exception as error:  # noqa: BLE001 坏了：比不了就不收
+            raise ConfigError(f"补包 {header.packet_id} 在快照归档里现行的那一版解析不了（{type(error).__name__}）：比不了包头") from None
+        moved = [one.name for one in fields(was) if one.name not in CORRECTION_MAY_CHANGE
+                 and not _same(getattr(was, one.name), getattr(header, one.name))]
+        if moved:
+            raise ConfigError(f"补包 {header.packet_id} 的包头跟现行那一版不一样（{'、'.join(moved)}）：谁看得到、送不送模型、日期都跟着变，"
+                              "补包只改正文")
+        found.append(Correction(name, header.packet_id, header.revision, header.source, raw))
+    if not found:
+        raise ConfigError("补包目录里一个 <来源>/<包号>.md 都没有：目录填错了？")
+    return tuple(found)
 
 
 def make_plan(args: argparse.Namespace, settings: Settings) -> Plan:
     from javmem.config import inside_repo
+    from javmem.sources import load_registry
 
     source = Path(args.source).resolve()
     target = Path(args.target).resolve()
@@ -202,7 +293,9 @@ def make_plan(args: argparse.Namespace, settings: Settings) -> Plan:
         for kind in ("withdrawals", "decisions"):
             if not (source / "exports" / f"{kind}-{name}.json").is_file():
                 raise ConfigError(f"快照里没有 {name} 库的导出 exports/{kind}-{name}.json（备份没做完？）")
-    return Plan(source, target, caches, names, _sha256(source / MANIFEST))
+    corrections = read_corrections(Path(args.corrections).resolve(), staged, names, load_registry(settings.sources_file)) \
+        if args.corrections else ()
+    return Plan(source, target, caches, names, _sha256(source / MANIFEST), corrections)
 
 
 # ---------- 记着做到哪了 ----------
@@ -228,6 +321,8 @@ def load_state(plan: Plan, tag: str | None) -> dict[str, object]:
             raise ConfigError(f"接着建要用第一回的标签 {state.get('tag')}")
         if state.get("caches") and state.get("caches_from") not in (None, str(plan.caches)):
             raise ConfigError(f"结果库头一回是从 {state.get('caches_from')} 拷的，接着建不换（给了别的 --caches）：要换就用一个新的 --to")
+        if (state.get("corrections") or {}) != plan.correction_marks:
+            raise ConfigError("接着建要给第一回那一份补包（--corrections）：这回给的不一样，或者少给了、多给了")
         if isinstance(state.get("attention"), list):  # 以前的样子：一句一句的列表，换成照哪个库哪一步记
             state["attention"] = {f"old:{index}": line for index, line in enumerate(state["attention"])}  # type: ignore[arg-type]
         return state
@@ -236,7 +331,7 @@ def load_state(plan: Plan, tag: str | None) -> dict[str, object]:
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
     return {"format": STATE_FORMAT, "snapshot": plan.snapshot_id, "source": str(plan.source),
             "tag": tag or f"rebuild-{stamp}", "init": False, "caches": False, "caches_from": str(plan.caches),
-            "libraries": {name: {"done": []} for name in plan.libraries}, "placed": {}}
+            "libraries": {name: {"done": []} for name in plan.libraries}, "placed": {}, "corrections": plan.correction_marks}
 
 
 def save_state(target: Path, state: Mapping[str, object]) -> None:
@@ -354,33 +449,28 @@ def conflict_copies(archive: Path) -> int:
     return sum(1 for path in archive.rglob("*.md") if CONFLICT.search(path.name)) if archive.is_dir() else 0
 
 
-def current_ids(db_path: Path) -> set[str]:
-    """一本账里现行、没撤回的包号（只读，生 SQL：快照那本是原来的代码写的，不能拿这一份代码去升它）。"""
+def _rows(db_path: Path, sql: str) -> list[tuple[Any, ...]]:
+    """一本账里查一句（只读，生 SQL：快照那本是原来的代码写的，不能拿这一份代码去升它）。"""
     conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
     try:
-        return {str(row[0]) for row in conn.execute(
-            "SELECT packet_id FROM packets WHERE state = 'current' AND withdrawn_at IS NULL")}
+        return [tuple(row) for row in conn.execute(sql)]
     finally:
         conn.close()
+
+
+def _versions(db_path: Path, sql: str) -> set[tuple[str, int]]:
+    """一本账里查一句（包号, 第几版）。"""
+    return {(str(row[0]), int(row[1])) for row in _rows(db_path, sql)}
 
 
 def current_versions(db_path: Path) -> set[tuple[str, int]]:
     """一本账里现行、没撤回的（包号, 第几版）（只读，生 SQL）。"""
-    conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
-    try:
-        return {(str(row[0]), int(row[1])) for row in conn.execute(
-            "SELECT packet_id, revision FROM packets WHERE state = 'current' AND withdrawn_at IS NULL")}
-    finally:
-        conn.close()
+    return _versions(db_path, "SELECT packet_id, revision FROM packets WHERE state = 'current' AND withdrawn_at IS NULL")
 
 
 def _registered(db_path: Path) -> set[tuple[str, int]]:
     """一本账里登记过的（包号, 第几版），什么状态都算（只读，生 SQL）。"""
-    conn = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
-    try:
-        return {(str(row[0]), int(row[1])) for row in conn.execute("SELECT packet_id, revision FROM packets")}
-    finally:
-        conn.close()
+    return _versions(db_path, "SELECT packet_id, revision FROM packets")
 
 
 def set_aside_old(failed_dir: Path, packet_ids: Collection[str], aside: Path) -> int:
@@ -467,6 +557,108 @@ def place_round(versions: Mapping[str, Sequence[Version]], index: int, inbox: Pa
     return placed
 
 
+_LIVE_PACKETS = ("FROM raw_sentences AS s JOIN packets AS p ON p.packet_id = s.packet_id AND p.revision = s.revision"
+                 " WHERE p.state = 'current' AND p.withdrawn_at IS NULL")
+
+
+def withdrawn_lines_back(snapshot_db: Path, new_db: Path, corrected: Collection[str] = ()) -> dict[str, int]:
+    """快照里撤回了、新账本里保不住的原话（只读，两本都不升）：{包号: 几句}。比的是归一以后的话（javmem.raw.said：标点、空白、转发标记
+    不算）。一句话从哪几样上认出来都只算一句：一，快照里撤回了的每一句（包号、时刻、原话），新账本里要还在、还是撤回的，一句不少：两句
+    并一句、一句拆两句都数得到（补包把它删掉的也算，要原样留着）。二，同一句原话没撤回的不能比快照里多：撤回的那句留着、另加一行别人说的
+    也算。三，补包（corrected）里没撤回的话，现行那一版里没有的，不能是这个包里以前单条撤回过的（老版本里撤回的、现行那一版里已经没有了）：
+    照撤回了的话的指纹认，不带说话人；指纹没记是哪个包的（以前的代码记的），当是这个包。
+
+    因为 Bot 又说了一遍才挡下的、跟着它标上的不在里头：它们照规矩认（javmem.repeats），新账本已经整个认过一遍，补包改成主人说的就该放回来。"""
+    from javmem.raw.index import covered, sentence_hash
+    from javmem.raw.said import said
+    from javmem.withdraw import _quote_key, withdrawn_text_hash
+
+    def lines(db: sqlite3.Connection) -> tuple[Counter, Counter, Counter, dict]:  # type: ignore[type-arg]
+        """(主人撤回的、引用行，标着撤回的全部, 没撤回的 (包号, 话), 补包里没撤回的 (包号, 话) → 原话)。"""
+        caused: dict[str, set[tuple[str, str]]] = {}
+        for packet_id, mail, hashed in db.execute("SELECT packet_id, message_id, sentence_hash FROM withdrawn_sentences WHERE cause IS NOT NULL"):
+            caused.setdefault(packet_id, set()).add((mail, hashed))
+        owners, marked, live, texts = Counter(), Counter(), Counter(), {}  # type: ignore[var-annotated]
+        for packet_id, when, text, speaker, mail, quoted, gone in db.execute(
+            f"SELECT s.packet_id, s.said_at_epoch, s.text, s.speaker, s.message_id, s.quoted, s.withdrawn_at IS NOT NULL {_LIVE_PACKETS}"
+            " AND (s.withdrawn_at IS NOT NULL OR s.packet_id IN (SELECT packet_id FROM withdrawn_sentences)"
+            " OR s.packet_id IN (SELECT value FROM json_each(?)))", (json.dumps(sorted(corrected)),)):
+            key = said(text).key
+            if not gone:
+                live[packet_id, key] += 1
+                if packet_id in corrected:
+                    texts[packet_id, key] = text
+                continue
+            marked[packet_id, when, key] += 1
+            if quoted or not covered(caused.get(packet_id, set()), mail, sentence_hash(speaker, text)):
+                owners[packet_id, when, key] += 1
+        return owners, marked, live, texts
+
+    old = sqlite3.connect(f"{snapshot_db.resolve().as_uri()}?mode=ro", uri=True)
+    new = sqlite3.connect(f"{new_db.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        (owners, _, was, _), (_, marked, now, texts) = lines(old), lines(new)
+        places: dict[str, set[str]] = {}  # 单条撤回过的话的指纹 → 哪几个包里的
+        for (key,) in new.execute("SELECT key_hash FROM withdrawn_texts WHERE cause IS NULL"
+                                  " AND (key_hash LIKE 'named::%' OR key_hash NOT LIKE '%:%')"):
+            plain, _, packet_id = key.removeprefix("named::").partition(":")
+            places.setdefault(plain, set()).update({packet_id} - {""})
+    finally:
+        old.close()
+        new.close()
+    lost, more, again = Counter(), Counter(), Counter()  # type: ignore[var-annotated] # (包号, 话) → 几句
+    for (packet_id, _when, key), count in (owners - marked).items():
+        lost[packet_id, key] += count
+    for one in {(packet_id, key) for packet_id, _when, key in owners}:
+        if now[one] > was[one]:
+            more[one] = now[one] - was[one]
+    for one, text in texts.items():
+        found = places.get(withdrawn_text_hash(_quote_key(text)))
+        if now[one] > was[one] and found is not None and (not found or one[0] in found):
+            again[one] = now[one] - was[one]
+    back: dict[str, int] = {}
+    for one in lost.keys() | more.keys() | again.keys():
+        back[str(one[0])] = back.get(str(one[0]), 0) + max(lost[one], more[one], again[one])
+    return back
+
+
+def settle_repeats(settings: Settings, name: str, snapshot_db: Path) -> None:
+    """各版都收完了：现行的包整个认一遍，Bot 又说了撤回过的话的挡住（javmem.repeats）。一轮一轮收的时候，中间那一版里算数的话，最后一版里可能
+    已经没有了，那会儿放回来的要再挡上；最后一版收进来以前说的，照快照里那一版让位的时刻认，还是算数。"""
+    from javmem import repeats
+    from javmem.ledger import open_ledger, transaction
+    from javmem.timeutil import iso
+    from javmem.withdraw import WithdrawReport, settle_all
+
+    old = sqlite3.connect(f"{snapshot_db.resolve().as_uri()}?mode=ro", uri=True)
+    conn = open_ledger(settings.library(name))
+    try:
+        with transaction(conn):
+            repeats.replaced_at(conn, old)
+            settle_all(conn, settings, iso(settings.now()), WithdrawReport(name))
+    finally:
+        conn.close()
+        old.close()
+
+
+def _unkept(name: str, back: Mapping[str, int], corrected: Collection[str]) -> str:
+    """撤回那一核停下时说的：哪个包几句、怎么办。release.py 照退出码 2 加“补包”两个字叫人改好补包、换编号，所以毛病不在补包里的
+    不提补包（审阅 -2 低 4）。"""
+    def told(items: Mapping[str, int]) -> str:
+        more = f"，还有 {len(items) - 10} 个包" if len(items) > 10 else ""
+        return "、".join(f"{packet_id} {count} 句" for packet_id, count in sorted(items.items())[:10]) + more
+
+    ours = {packet_id: count for packet_id, count in back.items() if packet_id in corrected}
+    rest = {packet_id: count for packet_id, count in back.items() if packet_id not in corrected}
+    parts = []
+    if ours:
+        parts.append(f"补包动了撤回过的原话（{told(ours)}）：换了说话人、动了一个标点、删掉，撤回记录都认不出来，那句会跟着回来。那几句照快照里"
+                     "的样子原样留着（说话人、时刻、原话一个字都别动），换一个新的 --to 再建")
+    if rest:
+        parts.append(f"撤回过的原话没照样撤回着（{told(rest)}）：撤回记录没照上，收件或者导入出了毛病，先别换，看 {STATE_DIR}/{STEPS_LOG}")
+    return f"{name} 库{'；'.join(parts)}。还没抽、没发给模型"
+
+
 def _left_in(inbox: Path) -> int:
     return sum(1 for path in inbox.rglob("*.md") if ".tmp" not in path.parts) if inbox.is_dir() else 0
 
@@ -542,7 +734,8 @@ def _build(plan: Plan, state: dict[str, object], args: argparse.Namespace, repor
     env = child_env(plan.target)
     target_settings = Settings.from_env(env)
     staged = replace(target_settings, data_dir=plan.source / "data")
-    out(f"整本重建：快照 {plan.snapshot_id[:12]}，建到 {plan.target}，标签 {state['tag']}，库 {'、'.join(plan.libraries)}")
+    out(f"整本重建：快照 {plan.snapshot_id[:12]}，建到 {plan.target}，标签 {state['tag']}，库 {'、'.join(plan.libraries)}"
+        + (f"，补包 {len(plan.corrections)} 个" if plan.corrections else ""))
     if not state.get("init"):
         _check(javmem(env, log, "init")[0], "init")
         state["init"] = True
@@ -615,17 +808,23 @@ def _info(state: dict[str, object], name: str) -> dict[str, object]:
 def _collect(plan: Plan, state: dict[str, object], env: Mapping[str, str], log: Path, name: str,
              target_settings: Settings, staged: Settings) -> None:
     """一个库：导撤回记录（收包以前，撤回过的包号照样不收）、收快照归档里的现行包，核一个不少。"""
+    from javmem.packet import content_hash
+
     library = target_settings.library(name)
     done = _done(state, name)
     info = _info(state, name)
     if "withdrawals" not in done:
-        records = plan.source / "exports" / f"withdrawals-{name}.json"
+        records = plan.target / STATE_DIR / f"withdrawals-{name}.json"
+        records.write_text(json.dumps(_with_fingerprints(plan.source, staged, name), ensure_ascii=False), encoding="utf-8")
         _check(javmem(env, log, "withdraw", "--library", name, "--import", str(records))[0], "导撤回记录", name)
         done.append("withdrawals")
         save_state(plan.target, state)
     if "packets" not in done:
         versions, skipped = archive_versions(staged.library(name).archive, _withdrawn_ids(plan.source, name),
                                              purged_revisions(plan.source, [name]))
+        fixes = {one.packet_id: one for one in plan.corrections if one.library == name}  # 补包：排在各版后面收（make_plan 核过）
+        for packet_id, one in fixes.items():
+            versions.setdefault(packet_id, []).append((one.revision, one.source, one.raw))
         rejected: list[str] = []
         for index in range(max((len(items) for items in versions.values()), default=0)):
             # 一轮一轮收：先每个包最早留着的那一版，收完再放下一版（替换下来的照正式库当初那样让位、登记成旧版本）
@@ -653,12 +852,23 @@ def _collect(plan: Plan, state: dict[str, object], env: Mapping[str, str], log: 
         # 快照那本账里现行、没撤回的包，一个都不能少，现行的也要是同一版（归档里少了现行那一版的文件，旧版本会被当成现行的收进来：
         # 照（包号, 第几版）比，第六轮审阅新K）
         withdrawn_ids = _withdrawn_ids(plan.source, name)
-        expected = {(packet_id, revision) for packet_id, revision in current_versions(staged.library(name).db_path)
-                    if packet_id not in withdrawn_ids}
+        expected = {(packet_id, fixes[packet_id].revision if packet_id in fixes else revision)
+                    for packet_id, revision in current_versions(staged.library(name).db_path) if packet_id not in withdrawn_ids}
         missing = sorted(expected - current_versions(library.db_path))
         if missing:
             raise Stop(EXIT_RUNTIME, f"{name} 库有 {len(missing)} 个现行的包没照快照那一版收进来（快照归档里没有那一版的文件）："
                                      f"{'、'.join(f'{packet_id} 第 {revision} 版' for packet_id, revision in missing[:10])}")
+        # 归档里已经有同一版的，收件当成收过了跳过补包（拍快照正好落在收件归档了、还没转正的那一下）：比内容的指纹
+        stored = {str(packet_id): digest for packet_id, digest in
+                  _rows(library.db_path, "SELECT packet_id, content_hash FROM packets WHERE state = 'current'")}
+        shadowed = sorted(packet_id for packet_id, one in fixes.items() if stored.get(packet_id) != content_hash(one.raw))
+        if shadowed:  # 2：快照没换，再跑多少回都一样（审阅 -2 低 4）
+            raise Stop(EXIT_CONFIG, f"{name} 库有 {len(shadowed)} 个补包没收成现行的，内容对不上（快照归档里已经有同一版？）："
+                                     f"{'、'.join(shadowed[:10])}")
+        settle_repeats(target_settings, name, staged.library(name).db_path)
+        back = withdrawn_lines_back(staged.library(name).db_path, library.db_path, fixes)  # 抽取以前：一句都不发给模型
+        if back:
+            raise Stop(EXIT_CONFIG, _unkept(name, back, fixes))
         _attention(state, f"{name}:old_revisions",
                    f"{name} 库有 {len(rejected)} 个替换下来的旧版本今天的登记表不收（{'、'.join(rejected[:10])}）：没登记进新账本，"
                    f"文件在 {STATE_DIR}/old-rejected-{name}/；它们在结果库里的窗口换上以后 purge --revision 删不了（要删先在正式库删）"
@@ -667,7 +877,7 @@ def _collect(plan: Plan, state: dict[str, object], env: Mapping[str, str], log: 
         _attention(state, f"{name}:packets", f"{name} 库归档里有 {conflicts} 个收件留下的冲突副本（.conflict），"
                                               "不是现行版本，没收" if conflicts else None)
         state.setdefault("placed", {})[name] = {"packets": placed, "old_revisions": older,  # type: ignore[union-attr]
-                                                "withdrawn_skipped": skipped}
+                                                "withdrawn_skipped": skipped, **({"corrected": len(fixes)} if fixes else {})}
         done.append("packets")
         save_state(plan.target, state)
     info.update(state.get("placed", {}).get(name, {}))  # type: ignore[union-attr]
@@ -787,6 +997,28 @@ def _records(source: Path, library: str) -> dict[str, object]:
     return records
 
 
+def _with_fingerprints(source: Path, staged: Settings, library: str) -> dict[str, object]:
+    """快照里那份撤回清单，补上认“Bot 又说了一遍”的指纹（javmem.repeats，D343）和记下指纹的时刻：清单是以前的代码导的就没有。撤回了的包
+    不再收进新账本，以后算不出来，所以照快照账本里的原文现算（只读，不升）。"""
+    from javmem.repeats import bot_names, fingerprints
+
+    records, snapshot_db = _records(source, library), staged.library(library).db_path
+    texts = records.get("texts")
+    if not isinstance(texts, list) or not snapshot_db.is_file():  # 样子不对的照原样给，导的那一步会说
+        return records
+    conn = sqlite3.connect(f"{snapshot_db.resolve().as_uri()}?mode=ro", uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        when = {row[0]: row[1] for row in conn.execute("SELECT key_hash, withdrawn_at FROM withdrawn_texts")}
+        known = {one["key_hash"] for one in texts if isinstance(one, dict) and "key_hash" in one}
+        records["texts"] = [{"withdrawn_at": when.get(one.get("key_hash")), **one} if isinstance(one, dict) else one for one in texts] + [
+            {"key_hash": key, "cause": cause, "withdrawn_at": moment} for key, (cause, moment) in
+            {key: (cause, moment) for key, cause, moment in fingerprints(conn, bot_names(staged))}.items() if key not in known]
+    finally:
+        conn.close()
+    return records
+
+
 def purged_revisions(source: Path, libraries: Sequence[str]) -> set[tuple[str, int]]:
     """快照导出的撤回记录里彻底删除过的每一版（包号, 第几版；单删替换下来的旧版本也在里面）。要清哪几版照它，不在结果库里
     现算：清到一半停了再跑，算出来的还是这几版（第三轮审阅新-1）。"""
@@ -830,10 +1062,8 @@ def scrub_store(target: Path, settings: Settings, purged: Collection[tuple[str, 
             conn.close()
     with ResultStore(store_file.parent, exclusive=True) as store:
         found = store.doomed_windows(packets=packets, sentences=sentences, revisions=purged)
-        results = store.delete_windows([(one.window_id, one.cache_key) for one in found])
-        store.forget_preb(packets=packets, sentences=sentences, revisions=purged)
-        store.forget_prea(packets=packets, sentences=sentences, revisions=purged)
-        store.forget_prer(packets=packets, sentences=sentences, revisions=purged)
+        results = store.forget([(one.window_id, one.cache_key) for one in found], packets=packets, sentences=sentences,
+                               revisions=purged)
     return {"windows": len(found), "results": results, "purged_revisions": len(purged)}
 
 

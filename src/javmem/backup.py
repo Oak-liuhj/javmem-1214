@@ -74,7 +74,8 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from types import ModuleType
 
 from javmem.config import (
     ENV_ACCESS_FILE,
@@ -88,20 +89,17 @@ from javmem.config import (
     Settings,
     inside_repo,
 )
+from javmem.filelock import held
 from javmem.intake import IntakeBusy, intake_lock
 from javmem.ledger import LedgerError, connect_readonly, latest_version, open_ledger
 from javmem.packet.render import TMP_DIR
 from javmem.patrol import BACKUP_STATUS_FILE as STATUS_FILE
+from javmem.patrol import _size_text
 from javmem.pipeline.store import LOCK_FILE as STORE_LOCK_FILE
 from javmem.pipeline.store import StoreBusy
 from javmem.pipeline.write import LOCK_FILE as WRITE_LOCK_FILE
 from javmem.pipeline.write import WriteBusy, WriteLock
 from javmem.timeutil import iso, parse_aware
-
-if os.name == "nt":
-    import msvcrt
-else:
-    import fcntl
 
 FORMAT = "javmem-backup/1"
 STATUS_FORMAT = "javmem-backup-status/1"
@@ -203,14 +201,6 @@ def _is_lock(name: str) -> bool:
     return name in LOCK_NAMES or (name.startswith(".graph-") and name.endswith(".lock")) or is_lock_name(name)
 
 
-def _size_text(size: float) -> str:
-    for unit in ("B", "KB", "MB", "GB"):
-        if size < 1024:
-            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
-        size /= 1024
-    return f"{size:.1f} TB"
-
-
 def _raise(error: OSError) -> None:
     raise error
 
@@ -257,26 +247,8 @@ def store_lock(directory: Path) -> Iterator[None]:
     """L3 结果库的锁，和 ResultStore(exclusive=True) 拿的是同一把（同一个文件、同一个字节、同一种锁）：只拿锁，不打开库
     （打开会建库、升表，备份不改数据）。拿不到抛 StoreBusy。锁跟着进程走，进程死了系统会放开。"""
     directory.mkdir(parents=True, exist_ok=True)
-    handle = open(directory / STORE_LOCK_FILE, "a+b")  # noqa: SIM115
-    try:
-        try:
-            if os.name == "nt":
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise StoreBusy("这个结果库已经有一个抽取在跑") from None
-        try:
-            yield
-        finally:
-            if os.name == "nt":
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(handle, fcntl.LOCK_UN)
-    finally:
-        handle.close()
+    with held(directory / STORE_LOCK_FILE, StoreBusy("这个结果库已经有一个抽取在跑")):
+        yield
 
 
 class StagingBusy(Exception):
@@ -291,26 +263,8 @@ FAR_BYTE = 1 << 30  # 暂存目录的锁锁锁文件远处的这一个字节（S
 def staging_lock(staging: Path) -> Iterator[None]:
     """暂存目录自己的锁：同一个暂存目录同一时间只有一个备份（拷、算指纹、推异地都拿着）。拿不到抛 StagingBusy。"""
     staging.mkdir(parents=True, exist_ok=True)
-    handle = open(staging / STAGING_LOCK, "a+b")  # noqa: SIM115
-    try:
-        try:
-            if os.name == "nt":
-                handle.seek(FAR_BYTE)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise StagingBusy("这个暂存目录已经有一个备份在用") from None
-        try:
-            yield
-        finally:
-            if os.name == "nt":
-                handle.seek(FAR_BYTE)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(handle, fcntl.LOCK_UN)
-    finally:
-        handle.close()
+    with held(staging / STAGING_LOCK, StagingBusy("这个暂存目录已经有一个备份在用"), FAR_BYTE):
+        yield
 
 
 def _waiting(enter: Callable[[ExitStack], None], wait: float, *, sleep: Callable[[float], None] = time.sleep,
@@ -1147,9 +1101,23 @@ def _needs_purge(db_path: Path, packet_id: str) -> bool:
         conn.close()
 
 
-def _side_again(restored: Settings, report: RestoreReport) -> None:
+def _side_files(source: Path, manifest: Mapping[str, object]) -> list[str]:
+    """这份备份里用过的支线的库（data/side/<库>/side.db）；空壳不算（javmem.withdraw.side_empty，看拷贝本身：清单里只记了每张表
+    几行，meta 里是哪几行看不出来）。拷贝不在的不算，留给核清单那一步说“缺”。"""
+    from javmem.withdraw import side_empty
+
+    files = manifest.get("files")
+    paths = [PurePosixPath(str(relative)) for relative in files] if isinstance(files, Mapping) else []
+    return sorted(str(path) for path in paths if path.parts[:2] == (DATA, "side") and path.name == "side.db"
+                  and os.path.exists(source / path) and not side_empty(source / path))
+
+
+def _side_again(restored: Settings, report: RestoreReport, side: ModuleType | None) -> None:
     """支线（javmem.side）：照恢复出来、再删一遍以后的账本，第二证人的待确认按账本的现状删；支线的库在本机扫一遍（不连
-    体检库：撤回了的、彻底删除了的、换了版本的那几组，原文删掉、记成待清），删了的不留在文件里（scrub）。"""
+    体检库：撤回了的、彻底删除了的、换了版本的那几组，原文删掉、记成待清），删了的不留在文件里（scrub）。
+    side 是 None：支线那一半没接上（正式库），一开头核过恢复出来的这一份没用过支线，什么都不做。"""
+    if side is None:
+        return
     from javmem.side.store import SideStore, SideStoreError, side_dir, side_lock
     from javmem.side.sweep import sweep
     from javmem.side.witness import clean, has_rows
@@ -1174,12 +1142,12 @@ def _side_again(restored: Settings, report: RestoreReport) -> None:
             report.side[library.name] = {"groups_cleared": swept, "witness_dropped": dropped}
 
 
-def _detach(restored: Settings, report: RestoreReport) -> None:
+def _detach(restored: Settings, report: RestoreReport, side: ModuleType | None) -> None:
     """恢复出来的那一份忘了原来的图：账本忘了主图（graph init --reset 账本这一边），支线的库忘了体检库的标记。不然拿它们去
     同步、去扫，会动到正在用的图：标记对得上，就照这一份旧的写进去，还会把图里有、它这里没有的（备份以后才有的）当成
-    没主的删掉。忘了以后再连，标记对不上，一个字不写。做过的不再做。"""
+    没主的删掉。忘了以后再连，标记对不上，一个字不写。做过的不再做。side 是 None：支线那一半没接上（正式库），一开头核过
+    清单里没有用过的支线的库（空壳可以有，它没接过体检库），只忘主图。"""
     from javmem.graph.sync import forget
-    from javmem.side.store import SideStore, SideStoreError, side_dir
 
     data_dir = restored.require_data_dir()
     for library in restored.libraries():
@@ -1194,6 +1162,10 @@ def _detach(restored: Settings, report: RestoreReport) -> None:
                 pass  # 旧账本没有 graph_state（还没升到第 26 版）：本来就没接过图
             finally:
                 conn.close()
+        if side is None:
+            continue
+        from javmem.side.store import SideStore, SideStoreError, side_dir
+
         if (side_dir(data_dir, library.name) / "side.db").is_file():
             try:
                 with SideStore.open(data_dir, library.name) as store:
@@ -1263,7 +1235,14 @@ def restore_check(settings: Settings, source: Path, target: Path, *, withdrawals
         return _finish(report, target, started)
     report.manifest_id = str(manifest.get("id"))
     report.backup_at = str(manifest.get("started_at"))
+    from javmem.withdraw import side_half, side_used
 
+    side = side_half()  # 支线在额外那一份里（D314 ③）：这份备份用过支线、这里又没装，先停
+    if side is None and _side_files(source, manifest):
+        report.problems.append("这份备份里有支线的库；支线在额外那一份里，这里没装：没往下恢复，什么都没动；到装了它的环境里跑")
+        return _finish(report, target, started)
+
+    restoring = False  # 开始往 --to 里拷了没有
     try:
         moment = time.monotonic()
         _verify(source, manifest, report)
@@ -1272,8 +1251,10 @@ def restore_check(settings: Settings, source: Path, target: Path, *, withdrawals
             return _finish(report, target, started)  # 坏了的不往下恢复
 
         restored = _restored_settings(settings, target, manifest)  # 只是拼路径：先算出来，拷到一半出错也照样忘了图
+        used: list[str] = []  # 用过支线的库（支线这里没装）：哪个库、是哪一样
         try:
             moment = time.monotonic()
+            restoring = True
             _restore_files(source, target, manifest)
             report.seconds["copy"] = round(time.monotonic() - moment, 2)
             moment = time.monotonic()
@@ -1283,34 +1264,45 @@ def restore_check(settings: Settings, source: Path, target: Path, *, withdrawals
                     open_ledger(library).close()
                     report.ledgers[library.name] = {"backup": before, "now": _user_version(library.db_path)}
             report.seconds["open"] = round(time.monotonic() - moment, 2)
+            if side is None:
+                for library in restored.libraries():
+                    why = side_used(restored.require_data_dir(), library.name, library.db_path)
+                    if why is not None:
+                        used.append(f"{library.name} 库用过支线（{why}）")
+            if used:  # 第二证人的待确认要支线那一半按账本的现状清：这里没装，不往下再删一遍（报告等忘了主图以后再写）
+                report.problems.append(f"{'；'.join(used)}；支线在额外那一份里，这里没装：清不了，没往下再删一遍。恢复出来的这一份里"
+                                       "还留着备份以后撤回、彻底删除的，别用；到装了它的环境里跑")
+            else:
+                moment = time.monotonic()
+                _compare_patrol(restored, manifest, report)
+                report.seconds["patrol"] = round(time.monotonic() - moment, 2)
 
-            moment = time.monotonic()
-            _compare_patrol(restored, manifest, report)
-            report.seconds["patrol"] = round(time.monotonic() - moment, 2)
-
-            # 再删一遍走的是库函数（不调图的钩子），支线扫的时候不给图：这一段连不到哪个图；忘了图放在 finally 里，删完再忘：
-            # 先忘了，清向量缓存就照“没接图”清，关系拿来算向量的那一句也删了（J5.6 要留着）
-            moment = time.monotonic()
-            if not lists:
-                exports = manifest.get("exports") if isinstance(manifest.get("exports"), Mapping) else {}
-                exported = exports.get("withdrawals") if isinstance(exports.get("withdrawals"), Mapping) else {}
-                for relative in exported.values():
-                    value = json.loads((target / str(relative)).read_text(encoding="utf-8"))
-                    lists.append(_records(value, str(relative)))
-            _withdraw_again(restored, lists, report)
-            _side_again(restored, report)
-            report.seconds["withdraw"] = round(time.monotonic() - moment, 2)
-            _export_again(restored, target)
+                # 再删一遍走的是库函数（不调图的钩子），支线扫的时候不给图：这一段连不到哪个图；忘了图放在 finally 里，删完再忘：
+                # 先忘了，清向量缓存就照“没接图”清，关系拿来算向量的那一句也删了（J5.6 要留着）
+                moment = time.monotonic()
+                if not lists:
+                    exports = manifest.get("exports") if isinstance(manifest.get("exports"), Mapping) else {}
+                    exported = exports.get("withdrawals") if isinstance(exports.get("withdrawals"), Mapping) else {}
+                    for relative in exported.values():
+                        value = json.loads((target / str(relative)).read_text(encoding="utf-8"))
+                        lists.append(_records(value, str(relative)))
+                _withdraw_again(restored, lists, report)
+                _side_again(restored, report, side)
+                report.seconds["withdraw"] = round(time.monotonic() - moment, 2)
+                _export_again(restored, target)
         finally:
             try:
-                _detach(restored, report)  # 中途出了错（拷到一半盘满了也算）也要忘了图：--to/data 里不能留一本还接着正在用的图的账本
+                _detach(restored, report, side)  # 中途出了错（拷到一半盘满了也算）也要忘了图：--to/data 里不能留一本还接着正在用的图的账本
             except (OSError, sqlite3.Error, LedgerError) as error:
                 report.problems.append(f"恢复出来的没让它忘了原来的图（{type(error).__name__}）：别拿它连图")
+        if used:
+            return _finish(report, target, started)
         from javmem.patrol import run_patrol
 
         report.patrol_now = dict(sorted(Counter(item.kind for item in run_patrol(restored)).items()))
     except (OSError, ValueError, sqlite3.Error, ConfigError, LedgerError, BackupProblem) as error:
-        report.problems.append(f"跑到一半出错（{type(error).__name__}）：{error}")
+        report.problems.append(f"跑到一半出错（{type(error).__name__}）：{error}"
+                               + ("。恢复出来的这一份可能没删完（备份以后撤回、彻底删除的），别用" if restoring else ""))
     return _finish(report, target, started)
 
 

@@ -142,7 +142,7 @@ _PYTHON_STEPS = {"0010_raw_norm.sql": _fill_raw_norm, "0012_quote_copies.sql": _
 _WITHOUT_FOREIGN_KEYS = frozenset({"0014_bot_entities.sql"})
 
 
-class _ForeignKeyProblem(Exception):
+class _ForeignKeyViolationError(Exception):
     pass
 
 
@@ -177,9 +177,9 @@ def migrate(conn: sqlite3.Connection, migrations: Sequence[Migration] | None = N
                 if step is not None:
                     step(conn)
                 if rebuild and set(map(tuple, conn.execute("PRAGMA foreign_key_check"))) - broken:
-                    raise _ForeignKeyProblem
+                    raise _ForeignKeyViolationError
                 conn.execute(f"PRAGMA user_version = {int(migration.version)}")
-        except _ForeignKeyProblem:
+        except _ForeignKeyViolationError:
             raise LedgerError(f"迁移 {migration.name} 重建表以后外键对不上，撤销了，账本没动") from None
         finally:
             if rebuild and enforced:

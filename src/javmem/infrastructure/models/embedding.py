@@ -30,10 +30,14 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
+from http import HTTPStatus
 from urllib.parse import urlsplit
 
 from javmem.infrastructure.models.llm import is_loopback
 from javmem.shared.runtime.config import ConfigError
+
+_MAX_TIMEOUT_SECONDS = 600
+
 
 EMBEDDING_DIM = 2560
 MAX_BATCH = 16
@@ -105,8 +109,8 @@ class EmbeddingSettings:
             timeout = float(timeout_text) if timeout_text else DEFAULT_TIMEOUT
         except ValueError:
             raise ConfigError(f"{ENV_TIMEOUT} 要写成秒数") from None
-        if not math.isfinite(timeout) or not 1 <= timeout <= 600:
-            raise ConfigError(f"{ENV_TIMEOUT} 要在 1 到 600 秒之间")
+        if not math.isfinite(timeout) or not 1 <= timeout <= _MAX_TIMEOUT_SECONDS:
+            raise ConfigError(f"{ENV_TIMEOUT} 要在 1 到 {_MAX_TIMEOUT_SECONDS} 秒之间")
         return cls(base_url=base_url.rstrip("/"), model=model, api_key=api_key, timeout=timeout)
 
     def describe(self) -> dict[str, object]:
@@ -228,15 +232,15 @@ def _http_error(error: urllib.error.HTTPError) -> EmbeddingError:
             retry_after = float(header)
         except ValueError:
             retry_after = None
-    if 300 <= error.code < 400:
+    if HTTPStatus.MULTIPLE_CHOICES <= error.code < HTTPStatus.BAD_REQUEST:
         return EmbeddingError(CONFIG, text)  # 重定向：不跟过去
-    if error.code in (401, 403):
+    if error.code in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN):
         return EmbeddingError(AUTH, text)
-    if error.code == 404:
+    if error.code == HTTPStatus.NOT_FOUND:
         return EmbeddingError(CONFIG, text)
-    if error.code == 429:
+    if error.code == HTTPStatus.TOO_MANY_REQUESTS:
         return EmbeddingError(RATE_LIMIT, text, retry_after=retry_after)
-    if error.code >= 500:
+    if error.code >= HTTPStatus.INTERNAL_SERVER_ERROR:
         return EmbeddingError(SERVER, text, retry_after=retry_after)
     return EmbeddingError(BAD_REQUEST, text)
 
@@ -380,7 +384,7 @@ class FakeEmbeddingServer:
                     self._send(
                         reply,
                         {"error": {"type": "fake", "code": str(reply), "message": "原文" + "".join(texts)}},
-                        {"Retry-After": "0"} if reply == 429 else None,
+                        {"Retry-After": "0"} if reply == HTTPStatus.TOO_MANY_REQUESTS else None,
                     )
                     return
                 if reply == "bad_json":

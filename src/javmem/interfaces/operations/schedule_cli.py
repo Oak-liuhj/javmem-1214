@@ -89,6 +89,8 @@ from javmem.application.operations.schedule.runlog import (
 from javmem.shared.runtime.config import ConfigError, Settings
 from javmem.shared.runtime.timeutil import iso
 
+_MIN_SECRET_CHARS = 8
+
 EXIT_OK, EXIT_ATTENTION, EXIT_CONFIG = 0, 1, 2
 INSTALLED_FORMAT = "javmem-schedule-installed/1"
 SECRET_WORDS = ("KEY", "PASSWORD", "TOKEN", "SECRET")
@@ -456,7 +458,12 @@ def check_secrets(texts: Iterable[str], env: dict[str, str] | None = None) -> No
     joined = "\n".join(texts)
     source = os.environ if env is None else env
     for name, value in source.items():
-        if value and len(value) >= 8 and any(word in name.upper() for word in SECRET_WORDS) and value in joined:
+        if (
+            value
+            and len(value) >= _MIN_SECRET_CHARS
+            and any(word in name.upper() for word in SECRET_WORDS)
+            and value in joined
+        ):
             raise ConfigError(f"命令行里出现了 {name} 的值：拒装（密钥由启动脚本读进进程，不写进命令行、单子）")
 
 

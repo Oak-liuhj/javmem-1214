@@ -49,6 +49,10 @@ from javmem.infrastructure.storage.write_lock import WriteLock
 from javmem.shared.runtime.config import ConfigError, Settings
 from javmem.shared.runtime.timeutil import iso
 
+_ISO_DAY_CHARS = 10
+_RELATION_PAIR_SIZE = 2
+
+
 try:  # J2.14：值只是一个金额或日期的按统一写法比
     from javmem.domain.extraction.merge import value_text
 except ImportError:  # pragma: no cover
@@ -580,7 +584,7 @@ class _Importer:
                 return False
             from datetime import date
 
-            day = date.fromisoformat(said) if len(said) == 10 else None
+            day = date.fromisoformat(said) if len(said) == _ISO_DAY_CHARS else None
             return value_text(row["value"], day, str(attribute)) == value_text(str(value), day, str(attribute))
         return key_text(row["content"]) == key_text(str(fact.get("content") or ""))
 
@@ -1105,7 +1109,7 @@ class _Importer:
             return
         if kind == "other" and claims.get("reason") == SAME_TIME:  # 同一时刻两个的关系（J4.4）
             pair = [self.map.get(str(item)) for item in claims.get("relations") or []]
-            if len(pair) != 2 or None in pair or pair[0] == pair[1]:
+            if len(pair) != _RELATION_PAIR_SIZE or None in pair or pair[0] == pair[1]:
                 self._skip(review, "那两条关系在新账本里认不出来，或者成了同一条")
                 return
             self.touched |= set(pair)  # type: ignore[arg-type]

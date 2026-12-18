@@ -6,7 +6,7 @@
   主人：名字是“主人”“我”“用户”这些叫法、或者是配置里主人的名字的，加别名“主人”。
 - 日子：Graphiti 每条边只存一个时刻。正好是 UTC 零点的当“只知道哪天”，别的照北京时间写到分钟（J3.7 的 when_text）。
   有结束的算已结束，被顶掉的（expired_at）算被取代。
-- 出处：边记着它来自哪几个 episode（窗口）。在那个窗口里挑和这条边的事实最像、提到它两头的一两句话，再在这一两句话里
+- 出处：边记着它来自哪几个 episode（窗口）。在那个窗口里挑和这条边的事实最像、提到它两头的候选块，再在这一两句话里
   挑最像的一两个句子（J3.7 的 narrow）；挑不出来的用整个窗口的句子（数有几条）。只挑 T 行（能当证据的），
   C 行（引用、Bot 复述这些）只帮着理解。
 - 包：导出之前先扫一遍（撤回了的、换了版本的整组删，不进文件）。支线的库里有的组都算抽过的包；还没跑完的窗口（todo）
@@ -22,6 +22,7 @@ import collections
 import json
 import re
 from collections.abc import Callable, Collection, Iterable, Sequence
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -29,7 +30,18 @@ from typing import Any
 from javmem.application.comparison.store import GroupRow, SideStore, now_text
 from javmem.domain.comparison.common import Cost, Entity, Fact, Relation, Side, When, dump_side
 from javmem.domain.extraction.merge import FIRST_PERSON, OWNER_NAMES, load_owner_names, name_key, owner_by_name
+from javmem.domain.language.grams import character_bigrams
+from javmem.domain.language.names import MIN_NAME_CHARS
 from javmem.shared.runtime.config import Settings
+
+_MIN_BLOCK_RATIO = 0.8
+_NAME_HIT_BONUS = 0.25
+_MAX_EVIDENCE_BLOCKS = 3
+_MIN_SENTENCE_RATIO = 0.5
+_MIN_TEXT_SIMILARITY = 0.2
+_MIN_BEST_SCORE = 0.25
+_MAX_EVIDENCE_SENTENCES = 2
+
 
 CN = timezone(timedelta(hours=8))
 FALLBACK_TYPE = "项目"
@@ -45,10 +57,8 @@ def norm(text: str) -> str:
 
 
 def grams(text: str) -> set[str]:
-    clean = norm(text)
-    if len(clean) < 2:
-        return {clean} if clean else set()
-    return {clean[i : i + 2] for i in range(len(clean) - 1)}
+    """生成用于覆盖率计算的相邻字符组合。"""
+    return character_bigrams(norm(text))
 
 
 def parse_ts(value: object) -> datetime | None:
@@ -74,41 +84,58 @@ def when_text(moment: datetime | None) -> tuple[str | None, str]:
     return moment.astimezone(CN).strftime("%Y-%m-%dT%H:%M+08:00"), "minute"
 
 
-def _score(fact: set[str], keys: Sequence[str], text: str) -> tuple[float, float, int]:
-    cov = len(fact & grams(text)) / len(fact) if fact else 0.0
-    hits = sum(1 for key in keys if key in norm(text))
-    return cov + 0.25 * hits, cov, hits
+@dataclass(frozen=True, slots=True)
+class _EvidenceScore:
+    coverage: float
+    name_hits: int
+
+    @property
+    def total(self) -> float:
+        """每个命中的关系端点单独加分。"""
+        return self.coverage + _NAME_HIT_BONUS * self.name_hits
+
+    def qualifies(self, best: float) -> bool:
+        """块的分数需接近最高分，同时满足文本覆盖或名称命中条件。"""
+        return self.total >= _MIN_BLOCK_RATIO * best and (self.coverage >= _MIN_TEXT_SIMILARITY or self.name_hits > 0)
+
+
+def _score(fact: set[str], names: Sequence[str], text: str) -> _EvidenceScore:
+    normalized = norm(text)
+    coverage = len(fact & character_bigrams(normalized)) / len(fact) if fact else 0.0
+    return _EvidenceScore(coverage, sum(name in normalized for name in names))
+
+
+def _select_sentences(
+    fact: set[str], names: Sequence[str], sentence_ids: Sequence[str], sentence_text: dict[str, str]
+) -> list[str]:
+    if len(sentence_ids) <= _MAX_EVIDENCE_SENTENCES:
+        return list(sentence_ids)
+    scores = {sid: _score(fact, names, sentence_text.get(sid, "")).total for sid in sentence_ids}
+    best = max(scores.values())
+    if best <= 0:
+        return list(sentence_ids)
+    eligible = (sid for sid in sentence_ids if scores[sid] >= _MIN_SENTENCE_RATIO * best)
+    chosen = set(sorted(eligible, key=scores.__getitem__, reverse=True)[:_MAX_EVIDENCE_SENTENCES])
+    # 评分只决定入选范围，引用仍按原文顺序返回。
+    return [sid for sid in sentence_ids if sid in chosen]
 
 
 def narrow(
     fact_text: str, candidates: Sequence[dict[str, Any]], names: Sequence[str], sentence_text: dict[str, str]
 ) -> tuple[list[str], bool]:
-    """一条边的出处（J3.7 的办法）：候选是窗口里的一块一块（一句话、一封邮件），先挑和事实最像、提到两头的一两块，
-    再在每块里挑最像的一两个句子（两句以内的整块给）。挑不出来的用整个窗口（第二个值 True）。"""
+    """先筛证据块，再筛块内句子。没有可靠候选时回退到整个窗口，并返回 True。"""
     fact = grams(fact_text)
-    keys = [norm(name) for name in names if len(norm(name)) >= 2]
-    scored = [(*_score(fact, keys, one["text"]), one) for one in candidates]
-    if not scored:
-        return [], True
-    best = max(score for score, _, _, _ in scored)
-    keep = [row for row in scored if row[0] >= 0.8 * best and (row[1] >= 0.2 or row[2] >= 1)]
-    keep.sort(key=lambda row: -row[0])
-    if not keep or best < 0.25:
-        return [sid for one in candidates for sid in one["sids"]], True
-    out: list[str] = []
-    for _, _, _, one in keep[:3]:
-        sids = one["sids"]
-        if len(sids) <= 2:
-            out += sids
-            continue
-        rows = [(_score(fact, keys, sentence_text.get(sid, ""))[0], sid) for sid in sids]
-        top = max(score for score, _ in rows)
-        if top <= 0:
-            out += sids
-            continue
-        chosen = {sid for _, sid in sorted((row for row in rows if row[0] >= 0.5 * top), key=lambda row: -row[0])[:2]}
-        out += [sid for sid in sids if sid in chosen]
-    return list(dict.fromkeys(out)), False
+    keys = [key for key in map(norm, names) if len(key) >= MIN_NAME_CHARS]
+    scored = [(_score(fact, keys, block["text"]), block) for block in candidates]
+    best = max((score.total for score, _ in scored), default=0.0)
+    eligible = [(score, block) for score, block in scored if score.qualifies(best)]
+    if not eligible or best < _MIN_BEST_SCORE:
+        return [sid for block in candidates for sid in block["sids"]], True
+    eligible.sort(key=lambda pair: pair[0].total, reverse=True)
+    selected: list[str] = []
+    for _, block in eligible[:_MAX_EVIDENCE_BLOCKS]:
+        selected.extend(_select_sentences(fact, keys, block["sids"], sentence_text))
+    return list(dict.fromkeys(selected)), False
 
 
 def is_owner(name: str, owner_keys: Collection[str]) -> bool:

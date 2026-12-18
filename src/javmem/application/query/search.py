@@ -32,9 +32,11 @@ from javmem.application.query.raw_search import (
 )
 from javmem.application.query.targets import sort_key_fact
 from javmem.application.query.view import NO_NAME, LedgerView, name_key_of, period
+from javmem.domain.language.names import MIN_NAME_CHARS
 from javmem.domain.language.search import search_key
 from javmem.domain.language.segment import query_words
 from javmem.shared.runtime.config import Settings
+from javmem.shared.runtime.timeutil import SECONDS_PER_DAY
 
 MAX_QUERY = 500
 MAX_CANDIDATES = 1000  # 账本视图一次最多拿多少条候选：都是看得到的，最近有人说的先拿
@@ -100,7 +102,7 @@ def _mentioned(view: LedgerView, question: str) -> tuple[list[str], set[str]]:
         found.setdefault(str(row["alias_key"]), set()).add(str(row["entity_id"]))
     for row in view.conn.execute("SELECT entity_id, canonical_name FROM entities"):
         key = name_key_of(str(row["canonical_name"]))
-        if len(key) < 2 or key not in text:
+        if len(key) < MIN_NAME_CHARS or key not in text:
             continue
         entity = str(row["entity_id"])
         if view.entity_visible(entity) and view.entity_name(entity) == row["canonical_name"]:
@@ -214,7 +216,7 @@ def _relation_span(view: LedgerView, row: sqlite3.Row) -> tuple[int, int]:
     if low == FOREVER_AGO:
         low = bounds.start[1] - 1
     end = period(row["valid_to"], view.settings.timezone)
-    high = end[0] if end is not None and end[1] - end[0] <= 86400 else bounds.end[1]
+    high = end[0] if end is not None and end[1] - end[0] <= SECONDS_PER_DAY else bounds.end[1]
     return low, max(high, low + 1)
 
 

@@ -27,9 +27,16 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
+from http import HTTPStatus
 from urllib.parse import urlsplit
 
 from javmem.shared.runtime.config import ConfigError
+
+_MIN_TIMEOUT_SECONDS = 0.1
+_MAX_TIMEOUT_SECONDS = 3600
+_MIN_OUTPUT_TOKENS = 256
+_MAX_OUTPUT_TOKENS = 200000
+
 
 ENV_BASE_URL = "JAVMEM_LLM_BASE_URL"
 ENV_MODEL = "JAVMEM_LLM_MODEL"
@@ -147,8 +154,8 @@ def _float(env: Mapping[str, str], name: str, default: float) -> float:
         value = float(text)
     except ValueError:
         raise ConfigError(f"{name} 要写成秒数") from None
-    if not 0.1 <= value <= 3600:
-        raise ConfigError(f"{name} 要在 0.1 到 3600 秒之间")
+    if not _MIN_TIMEOUT_SECONDS <= value <= _MAX_TIMEOUT_SECONDS:
+        raise ConfigError(f"{name} 要在 {_MIN_TIMEOUT_SECONDS} 到 {_MAX_TIMEOUT_SECONDS} 秒之间")
     return value
 
 
@@ -181,8 +188,8 @@ def _max_tokens(value: str, name: str) -> int:
         tokens = int(text) if text else DEFAULT_MAX_OUTPUT_TOKENS
     except ValueError:
         raise ConfigError(f"{name} 要写成整数") from None
-    if not 256 <= tokens <= 200000:
-        raise ConfigError(f"{name} 要在 256 到 200000 之间")
+    if not _MIN_OUTPUT_TOKENS <= tokens <= _MAX_OUTPUT_TOKENS:
+        raise ConfigError(f"{name} 要在 {_MIN_OUTPUT_TOKENS} 到 {_MAX_OUTPUT_TOKENS} 之间")
     return tokens
 
 
@@ -539,10 +546,10 @@ class OpenAIChat:
         started = time.monotonic()
         status, headers, data = self._post(body)
         seconds = time.monotonic() - started
-        if status != 200:
+        if status != HTTPStatus.OK:
             kind, code = _error_info(data)
             label = (f"HTTP {status} " + "/".join(part for part in (kind, code) if part)).strip()
-            if status == 429:
+            if status == HTTPStatus.TOO_MANY_REQUESTS:
                 if code == "insufficient_quota" or kind == "insufficient_quota":
                     raise ModelError(QUOTA, label)
                 if (
@@ -553,15 +560,28 @@ class OpenAIChat:
                     # Flex 资源不够（官网叫 Resource Unavailable，不收钱）。认不出代码的 429 也算这一种：都是等一会儿再试
                     raise ModelError(UNAVAILABLE, label, retry_after=retry_delay(headers))
                 raise ModelError(RATE_LIMIT, label, retry_after=retry_delay(headers))
-            if status in (401, 403):
+            if status in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN):
                 raise ModelError(AUTH, f"HTTP {status}")  # 这种回复里可能带着打了星号的密钥，什么都不抄
-            if status in (400, 413) and code == "context_length_exceeded":
+            if (
+                status in (HTTPStatus.BAD_REQUEST, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                and code == "context_length_exceeded"
+            ):
                 raise ModelError(TOO_LONG, label)
-            if status in (400, 422) and (code in _CONTENT_CODES or kind in _CONTENT_CODES):
+            if status in (HTTPStatus.BAD_REQUEST, HTTPStatus.UNPROCESSABLE_ENTITY) and (
+                code in _CONTENT_CODES or kind in _CONTENT_CODES
+            ):
                 raise ModelError(CONTENT_REJECTED, label)
-            if status in (400, 404, 413, 422):
+            if status in (
+                HTTPStatus.BAD_REQUEST,
+                HTTPStatus.NOT_FOUND,
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                HTTPStatus.UNPROCESSABLE_ENTITY,
+            ):
                 raise ModelError(BAD_REQUEST, label)
-            if status in (408, 409) or status >= 500:
+            if (
+                status in (HTTPStatus.REQUEST_TIMEOUT, HTTPStatus.CONFLICT)
+                or status >= HTTPStatus.INTERNAL_SERVER_ERROR
+            ):
                 raise ModelError(SERVER, label, retry_after=retry_delay(headers))
             raise ModelError(TRANSPORT, label)
         try:

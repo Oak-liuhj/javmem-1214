@@ -57,6 +57,7 @@ from javmem.application.operations.newbot import (
     pending_path,
     read_pending,
 )
+from javmem.application.operations.sizes import format_size
 from javmem.application.operations.versions import (
     BASELINE_FILE,
     OFFICIAL_LLM,
@@ -77,6 +78,9 @@ from javmem.infrastructure.models.embedding import Embedder, EmbeddingReply
 from javmem.infrastructure.storage.ledger import open_ledger, transaction
 from javmem.shared.runtime.config import ConfigError, Library, PatrolLimits, Settings
 from javmem.shared.runtime.timeutil import epoch, iso, parse_aware
+
+_VERSION_PAIR_SIZE = 2
+
 
 _WARNING_TEXT = {
     "unknown_heading": "认不出的标题",
@@ -620,14 +624,6 @@ def _ledger_bytes(db_path: Path) -> int:
     return total
 
 
-def _size_text(size: float) -> str:
-    for unit in ("B", "KB", "MB", "GB"):
-        if size < 1024:
-            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
-        size /= 1024
-    return f"{size:.1f} TB"
-
-
 def _disk_items(library: Library, limits: PatrolLimits) -> list[PatrolItem]:
     """账本太大、磁盘快满：备份、升级、整本重建都要再放一份账本。"""
     size = _ledger_bytes(library.db_path)
@@ -635,7 +631,7 @@ def _disk_items(library: Library, limits: PatrolLimits) -> list[PatrolItem]:
     if free >= limits.disk_ratio * size:
         return []
     message = (
-        f"账本 {_size_text(size)}（连同 -wal），所在的磁盘只剩 {_size_text(free)}，不到账本的 {limits.disk_ratio:g} 倍："
+        f"账本 {format_size(size)}（连同 -wal），所在的磁盘只剩 {format_size(free)}，不到账本的 {limits.disk_ratio:g} 倍："
         "备份、升级、整本重建都要再放一份"
     )
     stats = {"ledger_bytes": size, "free_bytes": free, "limit": limits.disk_ratio}
@@ -1119,7 +1115,7 @@ def _rules_mixed_items(library: Library, conn: sqlite3.Connection) -> list[Patro
         for layer, found in rules.items()
     ]
     if len(l1) > 1:
-        how_many = "两" if len(l1) == 2 else f" {len(l1)} "
+        how_many = "两" if len(l1) == _VERSION_PAIR_SIZE else f" {len(l1)} "
         parts.append(
             f"包是{how_many}版 L1 认的（" + "、".join(f"{version} {count} 个" for version, count in l1.items()) + "）"
         )

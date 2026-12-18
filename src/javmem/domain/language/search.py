@@ -24,6 +24,7 @@ import unicodedata
 from decimal import Decimal
 
 from javmem.domain.language.numbers import MAX_DIGITS, cn_number
+from javmem.shared.runtime.timeutil import MAX_DAY, MAX_MONTH
 
 VERSION = "s1"
 OPEN, CLOSE = "⟦", "⟧"
@@ -74,13 +75,13 @@ def _dates(text: str, *, marks: bool) -> str:
 
     def ymd(match: re.Match[str]) -> str:
         month, day = int(match.group(2)), int(match.group(3))
-        if not (1 <= month <= 12 and 1 <= day <= 31):
+        if not (1 <= month <= MAX_MONTH and 1 <= day <= MAX_DAY):
             return match.group(0)
         return f"{_mark(int(match.group(1)))}年{_mark(month)}月{_mark(day)}日"
 
     def ym(match: re.Match[str]) -> str:
         month = _small(match.group(2))
-        if month is None or not 1 <= month <= 12:
+        if month is None or not 1 <= month <= MAX_MONTH:
             return match.group(0)
         return f"{_mark(int(match.group(1)))}年{_mark(month)}月"
 
@@ -91,13 +92,13 @@ def _dates(text: str, *, marks: bool) -> str:
             return match.group(0)  # 十/五 这种不是日期；另一份里斜杠、横线照写
         if match.group(2) == "月" and not match.group(4) and not arabic:
             return match.group(0)
-        if month is None or day is None or not (1 <= month <= 12 and 1 <= day <= 31):
+        if month is None or day is None or not (1 <= month <= MAX_MONTH and 1 <= day <= MAX_DAY):
             return match.group(0)
         return f"{_mark(month)}月{_mark(day)}日"
 
     def m(match: re.Match[str]) -> str:
         month = _small(match.group(1))
-        if month is None or not 1 <= month <= 12:
+        if month is None or not 1 <= month <= MAX_MONTH:
             return match.group(0)
         return f"{_mark(month)}月"
 

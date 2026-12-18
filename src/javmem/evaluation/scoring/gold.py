@@ -29,6 +29,10 @@ from pathlib import Path
 from javmem.domain.comparison.common import ScoreInputError, When
 from javmem.domain.comparison.dates import TOLERANCE_DAYS, close, interval, precision_rank
 
+_PAIR_SIZE = 2
+_SENTENCE_POSITION_PARTS = 3
+
+
 GOLD_SCHEMA = "javmem-gold-prelabel/1"
 ENTITY_SCHEMA = "javmem-gold-entities/1"
 ITEM_TYPES = ("fact", "relation", "change", "alias")
@@ -264,7 +268,7 @@ def _not_labeled(raw: object, unit: str, packets: Sequence[str]) -> NotLabeled:
         packet = packets[0]
     if "range" in raw:
         pair = raw["range"]
-        if not isinstance(pair, list) or len(pair) != 2 or not all(isinstance(one, str) for one in pair):
+        if not isinstance(pair, list) or len(pair) != _PAIR_SIZE or not all(isinstance(one, str) for one in pair):
             raise ScoreInputError(f"单元 {unit} 的 not_labeled.range 要写两头")
         return NotLabeled(packet, pair[0], pair[1])
     if "sids" in raw:
@@ -499,7 +503,7 @@ def utterance(sid: str) -> str:
     """一句所在的那一段话（包号#小节.行）：模型引的是同一段里别的句子，也算挨着。"""
     packet, tail = split_sid(sid)
     parts = tail.split(".")
-    return f"{packet}#{'.'.join(parts[:2])}" if len(parts) >= 3 else sid
+    return f"{packet}#{'.'.join(parts[:2])}" if len(parts) >= _SENTENCE_POSITION_PARTS else sid
 
 
 def is_not_labeled(unit: GoldUnit, sid: str) -> bool:

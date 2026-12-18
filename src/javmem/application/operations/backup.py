@@ -79,6 +79,7 @@ from typing import TypedDict
 
 from javmem.application.intake.intake import IntakeBusy, intake_lock
 from javmem.application.operations.patrol import BACKUP_STATUS_FILE as STATUS_FILE
+from javmem.application.operations.sizes import format_size
 from javmem.domain.intake.packet.render import TMP_DIR
 from javmem.infrastructure.storage.ledger import LedgerError, connect_readonly, latest_version, open_ledger
 from javmem.infrastructure.storage.store import LOCK_FILE as STORE_LOCK_FILE
@@ -97,6 +98,10 @@ from javmem.shared.runtime.config import (
     Settings,
 )
 from javmem.shared.runtime.timeutil import iso, parse_aware
+
+_MAX_LINKS_SHOWN = 5
+_MIN_BACKUP_PATH_PARTS = 2
+
 
 if os.name == "nt":
     import msvcrt
@@ -201,14 +206,6 @@ def _is_lock(name: str) -> bool:
     from javmem.application.query.qalog import is_lock_name  # 问答日志旁边的锁（D243 修补）
 
     return name in LOCK_NAMES or (name.startswith(".graph-") and name.endswith(".lock")) or is_lock_name(name)
-
-
-def _size_text(size: float) -> str:
-    for unit in ("B", "KB", "MB", "GB"):
-        if size < 1024:
-            return f"{size:.0f} {unit}" if unit == "B" else f"{size:.1f} {unit}"
-        size /= 1024
-    return f"{size:.1f} TB"
 
 
 def _raise(error: OSError) -> None:
@@ -738,7 +735,9 @@ def _run_locked(
             _replace(staging / MANIFEST, staging / PREVIOUS)
         target_root.mkdir(exist_ok=True)
         if links:
-            shown = "、".join(links[:5]) + (f" 等 {len(links)} 个" if len(links) > 5 else "")
+            shown = "、".join(links[:_MAX_LINKS_SHOWN]) + (
+                f" 等 {len(links)} 个" if len(links) > _MAX_LINKS_SHOWN else ""
+            )
             report.problems.append(f"数据目录里有链接、联接，没跟进去、没备：{shown}（暂存里原来拷好的留着）")
             report.error = report.error or "link"
         for relative in dirs:  # 原来是文件、现在是目录的
@@ -945,11 +944,11 @@ def describe_backup(report: BackupReport) -> list[str]:
     if report.manifest_id:
         ledgers = "、".join(f"{name} 第 {version} 版" for name, version in report.ledgers.items()) or "没有账本"
         lines.append(
-            f"  SQLite {report.sqlite['count']} 个（{_size_text(report.sqlite['bytes'])}），在线备份拷的；账本 {ledgers}"
+            f"  SQLite {report.sqlite['count']} 个（{format_size(report.sqlite['bytes'])}），在线备份拷的；账本 {ledgers}"
         )
         files = report.files
         lines.append(
-            f"  别的文件 {files['plain']} 个（{_size_text(files['bytes'])}；这次新拷 {files['copied']} 个，其中归档 "
+            f"  别的文件 {files['plain']} 个（{format_size(files['bytes'])}；这次新拷 {files['copied']} 个，其中归档 "
             f"{files['archive_copied']} 个，删了 {files['removed']} 个）；配置 {report.configs} 个"
         )
         for name, counts in report.withdrawals.items():
@@ -1042,7 +1041,7 @@ def _verify(source: Path, manifest: Mapping[str, object], report: RestoreReport)
         parts = relative.split("/")
         if (
             parts[0] not in (DATA, CONFIG, EXPORTS)
-            or len(parts) < 2
+            or len(parts) < _MIN_BACKUP_PATH_PARTS
             or ".." in parts
             or "" in parts
             or "\\" in relative
@@ -1466,7 +1465,7 @@ def describe_restore(report: RestoreReport) -> list[str]:
     files = report.files
     lines.append(
         f"  清单（编号 {(report.manifest_id or '?')[:12]}，备份于 {report.backup_at}）：文件对上 {files['checked']} 个"
-        f"（{_size_text(int(files['bytes']))}），sha256 对不上 {len(files['mismatched'])} 个、缺 {len(files['missing'])} 个、"
+        f"（{format_size(int(files['bytes']))}），sha256 对不上 {len(files['mismatched'])} 个、缺 {len(files['missing'])} 个、"
         f"多出来 {len(files['extra'])} 个；SQLite 核了 {report.sqlite['checked']} 个"
     )
     for name, versions in report.ledgers.items():

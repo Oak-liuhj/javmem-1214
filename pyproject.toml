@@ -127,7 +127,16 @@ line-length = 120
 src = ["src"]
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F", "I", "UP006", "UP007", "UP035", "B904", "D100", "D104"]
+select = ["E4", "E7", "E9", "F", "I", "UP006", "UP007", "UP035", "B904", "D100", "D104", "N", "PLR2004"]
+
+[tool.ruff.lint.pep8-naming]
+# 保留已有的公开异常名，避免改变外部捕获方式和日志里的类型名。
+extend-ignore-names = [
+    "BackupProblem", "CannotEdit", "CannotRun", "CycleBusy", "DockerTrouble", "GraphBusy", "GraphNotSetUp",
+    "GraphRefused", "GraphUnavailable", "ImportBusy", "IntakeBusy", "LedgerBusy", "LockBusy", "LogBusy",
+    "NetBlocked", "NotAQueryLog", "OutOfTime", "PdfUnavailable", "PendingUnreadable", "RefusedInTests",
+    "Rejected", "SideBusy", "StagingBusy", "StoreBusy", "UnknownIdentity", "WriteBusy",
+]
 
 [tool.ruff.lint.pydocstyle]
 convention = "pep257"

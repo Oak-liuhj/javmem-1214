@@ -21,6 +21,11 @@ import re
 import unicodedata
 from collections.abc import Iterable, Mapping
 
+from javmem.shared.runtime.timeutil import MAX_DAY, MAX_MONTH
+
+_MIN_CODE_DIGITS = 3
+
+
 DATE, CODE, AMOUNT = "日子", "编号", "金额"
 KINDS = (DATE, CODE, AMOUNT)
 Values = dict[str, frozenset[str]]
@@ -90,7 +95,7 @@ def _date(month: str, day: str) -> str | None:
         word = month.lower().rstrip(".")
         m = _MONTHS.get(word, 0) or _MONTHS.get(word[:4], 0) or _MONTHS.get(word[:3], 0)
     d = int(day)
-    return f"{m:02d}-{d:02d}" if 1 <= m <= 12 and 1 <= d <= 31 else None
+    return f"{m:02d}-{d:02d}" if 1 <= m <= MAX_MONTH and 1 <= d <= MAX_DAY else None
 
 
 def _amount(number: str, unit: str | None) -> str | None:
@@ -112,7 +117,7 @@ def spans(text: str) -> list[tuple[int, int, str, str]]:
                 found.append((match.start(), match.end(), DATE, value))
     for match in _CODE.finditer(text):
         code = match.group(1)
-        if sum(ch.isdigit() for ch in code) >= 3:
+        if sum(ch.isdigit() for ch in code) >= _MIN_CODE_DIGITS:
             found.append((match.start(), match.end(), CODE, code.upper()))
     for pattern in (_AMOUNT_UNIT, _AMOUNT_CURRENCY):
         for match in pattern.finditer(text):

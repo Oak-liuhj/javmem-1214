@@ -20,6 +20,15 @@ import unicodedata
 from datetime import date
 from decimal import Decimal, InvalidOperation
 
+from javmem.shared.runtime.timeutil import MAX_MONTH
+
+_DIGIT_PAIR_LENGTH = 2
+_PERCENT_SCALE = 100
+_MAX_AMOUNT_CHARS = 40
+_EARLIEST_OFFSET_DAYS = -30
+_LATEST_OFFSET_DAYS_EXCLUSIVE = 335
+
+
 DIGITS = {"零": 0, "〇": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
 UNITS = {"十": 10, "百": 100, "千": 1000}
 BIG = {"万": 10_000, "亿": 100_000_000}
@@ -69,7 +78,7 @@ def cn_number(text: str) -> int | None:
                 total = BIG[char]  # 单写一个“万”是一万（“万人”）
             section, digit, last, zero = 0, None, BIG[char], False
     if digit is not None:
-        section += digit * (last // 10) if last >= 100 and not zero else digit
+        section += digit * (last // UNITS["十"]) if last >= UNITS["百"] and not zero else digit
     return total + section
 
 
@@ -108,9 +117,9 @@ def _pieces(run: str) -> list[str]:
 
 def _one_by_one(run: str, after: str, number: int | None) -> bool:
     """几个字连着的什么时候一个字一个数：九十月份（后面跟着“月”又不是一个月份），三四天、一两个（两个数字连着）。"""
-    if after == "月" and (number is None or not 1 <= number <= 12):
+    if after == "月" and (number is None or not 1 <= number <= MAX_MONTH):
         return True
-    return len(run) == 2 and all(DIGITS.get(char) for char in run)
+    return len(run) == _DIGIT_PAIR_LENGTH and all(DIGITS.get(char) for char in run)
 
 
 def after_digit(text: str, start: int) -> bool:
@@ -129,7 +138,7 @@ def cn_values(text: str) -> set[str]:
             if value is not None:
                 found.add(decimal_text(value))
                 if pattern is _PERCENT:
-                    found.add(decimal_text(value / 100))
+                    found.add(decimal_text(value / _PERCENT_SCALE))
                 elif match.group(3):
                     found.add(decimal_text(value * BIG[match.group(3)]))
             masked = masked[: match.start()] + " " * (match.end() - match.start()) + masked[match.end() :]
@@ -168,7 +177,7 @@ def cn_decimals(text: str) -> list[tuple[int, int, str, tuple[str, ...]]]:
                 continue
             alternatives: tuple[str, ...] = ()
             if pattern is _PERCENT:
-                alternatives = (decimal_text(value / 100),)
+                alternatives = (decimal_text(value / _PERCENT_SCALE),)
             elif match.group(3):
                 value *= BIG[match.group(3)]
             found.append((match.start(), match.end(), decimal_text(value), alternatives))
@@ -292,7 +301,7 @@ def amount_key(value: str) -> str | None:
     """值只是一个金额（可以带一个币种、“约”“左右”）的统一写法：币种代码（小写）加整数写法的数。别的返回 None。"""
     text = unicodedata.normalize("NFKC", value).translate(_MINUS).strip().casefold()
     text = _ROUGHLY.sub("", _APPROX.sub("", text)).strip()
-    if not text or len(text) > 40:
+    if not text or len(text) > _MAX_AMOUNT_CHARS:
         return None
     codes = currency_codes(text)
     if len(codes) > 1:
@@ -352,7 +361,7 @@ def date_key(value: str, said: date | None, attribute: str | None = None) -> str
     # 说话那天离得近的几次，说的同一个写法总是同一个键
     for year in (said.year - 1, said.year, said.year + 1):
         day = _valid(year, month, day_number)
-        if day is not None and -30 <= (day - said).days < 335:
+        if day is not None and _EARLIEST_OFFSET_DAYS <= (day - said).days < _LATEST_OFFSET_DAYS_EXCLUSIVE:
             return day.isoformat()
     return None
 

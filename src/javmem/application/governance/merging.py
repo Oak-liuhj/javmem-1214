@@ -65,6 +65,9 @@ from javmem.infrastructure.storage.write_lock import WriteLock
 from javmem.shared.runtime.config import ConfigError, Settings
 from javmem.shared.runtime.timeutil import iso
 
+_MIN_DISTINCT_NAMES = 2
+
+
 MERGED = "merged"  # 待确认的决定：合并时关掉的（成了同一条的冲突、并掉的实体的歧义）
 
 
@@ -125,7 +128,7 @@ class MergeReport:
         return lines
 
 
-class _DryRun(Exception):
+class _DryRunRollbackError(Exception):
     def __init__(self, report: MergeReport) -> None:
         super().__init__("dry run")
         self.report = report
@@ -208,7 +211,7 @@ def apart_record(
     infos = [entity_info(conn, entity_id) for entity_id in proposal.entities]
     entity_type = proposal.type
     names = list(dict.fromkeys(info.name for info in infos if info is not None and info.type == entity_type))
-    if len({name_key(name) for name in names}) < 2:
+    if len({name_key(name) for name in names}) < _MIN_DISTINCT_NAMES:
         raise MergeError("这条提议里同一类型的不到两个：类型不一样的本来就不会按别名连起来")
     return {
         "id": lex.next_record_id(records),
@@ -1011,8 +1014,8 @@ def run(
                 with transaction(conn):
                     _apply(conn, settings, lexicon, plan, items, written, vectors_dir, report)
                     if dry_run:
-                        raise _DryRun(report)
-            except _DryRun:
+                        raise _DryRunRollbackError(report)
+            except _DryRunRollbackError:
                 pass
         finally:
             conn.close()

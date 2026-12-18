@@ -35,12 +35,14 @@ import urllib.request
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from http import HTTPStatus
 from typing import Any
 
 from javmem.application.comparison.config import SideSettings
 from javmem.application.comparison.episodes import Episode
 from javmem.application.comparison.store import SideStore, now_text
 from javmem.application.extraction.relcheck import ALLOWED
+from javmem.domain.language.grams import character_bigrams
 from javmem.infrastructure.models.embedding import (
     EMBEDDING_DIM,
     MAX_BATCH,
@@ -49,6 +51,10 @@ from javmem.infrastructure.models.embedding import (
     unpack_vector,
 )
 from javmem.shared.runtime.usage import TokenLedger
+
+_REQUEST_ATTEMPTS = 2
+_EMBEDDING_ATTEMPTS = 4
+
 
 GRAPHITI_VERSION = "0.31.2"
 MARKER_LABEL = "JavmemSideMarker"
@@ -453,21 +459,21 @@ def build_qwen_client(settings: SideSettings, recorder: Recorder, *, timeout: fl
 
         async def _ask(self, body: dict[str, Any], prompt: str, attempt: int, key: str) -> tuple[str, str]:
             """问一次（连不上、服务出错的等 10 秒再试一次）。返回 (回的文字, 为什么停)。"""
-            for tries in (1, 2):
+            for tries in range(1, _REQUEST_ATTEMPTS + 1):
                 async with self._lanes():
                     try:
                         out, seconds = await asyncio.to_thread(self._post, body)
                     except urllib.error.HTTPError as error:
                         status = f"http_{error.code}"
                         recorder.record(purpose=f"side:{prompt}", attempt=attempt, status=status, key=key)
-                        if error.code == 400:
+                        if error.code == HTTPStatus.BAD_REQUEST:
                             raise SideFormatError(prompt, "Qwen 不收这个请求（400）") from None
-                        if tries == 2 or error.code < 500:
+                        if tries == _REQUEST_ATTEMPTS or error.code < HTTPStatus.INTERNAL_SERVER_ERROR:
                             raise SideTransportError(f"本机 Qwen 出错：{status}") from None
                         retry = True
                     except (*_TRANSIENT, ValueError) as error:
                         recorder.record(purpose=f"side:{prompt}", attempt=attempt, status="transport_error", key=key)
-                        if tries == 2:
+                        if tries == _REQUEST_ATTEMPTS:
                             raise SideTransportError(f"本机 Qwen 连不上：{type(error).__name__}") from None
                         retry = True
                     else:
@@ -567,13 +573,13 @@ def build_embedder(embeddings: OpenAIEmbeddings, recorder: Recorder) -> Any:
         async def _embed(self, texts: list[str]) -> list[list[float]]:
             texts = [text if text.strip() else "（空）" for text in texts]
             delay = 2.0
-            for attempt in range(1, 5):
+            for attempt in range(1, _EMBEDDING_ATTEMPTS + 1):
                 async with self._guard():
                     try:
                         reply = await asyncio.to_thread(embeddings.embed, texts)
                     except EmbeddingError as error:
                         recorder.record(purpose="side_embed", model=embeddings.name, attempt=attempt, status=error.kind)
-                        if error.fatal or attempt == 4:
+                        if error.fatal or attempt == _EMBEDDING_ATTEMPTS:
                             raise SideTransportError(f"向量服务出错：{error.kind}") from None
                     else:
                         recorder.record(
@@ -609,7 +615,7 @@ def build_embedder(embeddings: OpenAIEmbeddings, recorder: Recorder) -> Any:
 
 def _bigrams(text: str) -> set[str]:
     clean = re.sub(r"\s+", "", text or "").lower()
-    return {clean[i : i + 2] for i in range(len(clean) - 1)} or ({clean} if clean else set())
+    return character_bigrams(clean)
 
 
 def build_reranker() -> Any:

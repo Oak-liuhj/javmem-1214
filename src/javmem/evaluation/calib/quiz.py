@@ -33,6 +33,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from javmem.shared.runtime.timeutil import MAX_DAY, MAX_MONTH
+
 if TYPE_CHECKING:
     from javmem.evaluation.regress.evidence import Item
 
@@ -51,6 +53,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from javmem.shared.runtime.config import Settings
+
+_MIN_SIGNIFICANT_DIGITS = 2
 
 EXIT_OK, EXIT_PARTIAL, EXIT_INPUT = 0, 1, 2
 QUESTIONS_FORMAT = "javmem-regress-questions/1"
@@ -166,7 +170,7 @@ def values(text: str) -> list[Value]:
 
     def day(month: str, date: str | None) -> None:
         m, d = int(month), int(date) if date else 0
-        if 1 <= m <= 12 and 0 <= d <= 31:
+        if 1 <= m <= MAX_MONTH and 0 <= d <= MAX_DAY:
             found.append(Value("date", Decimal(m * 100 + d), Decimal(1), 0))
 
     for pattern, build in (
@@ -201,7 +205,7 @@ def _same(wanted: Value, got: Value) -> bool:
     if wanted.value == got.value:
         return True
     coarse, fine = (wanted, got) if wanted.unit >= got.unit else (got, wanted)
-    if coarse.unit == fine.unit or coarse.digits < 2:
+    if coarse.unit == fine.unit or coarse.digits < _MIN_SIGNIFICANT_DIGITS:
         return False
     rounded = (fine.value / coarse.unit).quantize(Decimal(1), rounding=ROUND_HALF_UP) * coarse.unit
     return rounded == coarse.value

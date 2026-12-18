@@ -42,6 +42,9 @@ from pathlib import Path
 from javmem.evaluation.regress.suite import GoldLine, RetrievalLine, Suite, load_suite
 from javmem.shared.runtime.config import ConfigError
 
+_MODEL_STOPPED_EXIT = 4
+
+
 EXIT_OK, EXIT_DROPPED, EXIT_CANNOT = 0, 1, 2
 BASELINE_FORMAT = "javmem-regress-baseline/1"
 BUILD_FORMAT = "javmem-regress-build/1"
@@ -215,7 +218,7 @@ def _write(env: Mapping[str, str], root: Path, *, fake_embeddings: bool) -> dict
     waiting = int(this_run.get("packets_waiting") or 0)
     if waiting:
         raise CannotRun(f"{root.name}：写完账还有 {waiting} 个包留着排队（没全写进账本，看 {log}）")
-    if code == 4:
+    if code == _MODEL_STOPPED_EXIT:
         raise CannotRun(f"{root.name}：向量服务调不通，缺的向量没补上（javmem write 退出码 4）：起好本机的向量服务再跑")
     if code != 0:
         raise CannotRun(f"{root.name}：javmem write 退出码 {code}（看 {log}）")

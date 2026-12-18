@@ -58,9 +58,13 @@ from javmem.domain.extraction.evidence import DASHES, QUOTE_MARKS, fold
 from javmem.domain.extraction.merge import OWNER_NAME, name_key
 from javmem.domain.extraction.window import Window
 from javmem.domain.governance.redaction import RedactionPattern, redact, scan_types
+from javmem.domain.language.names import MIN_NAME_CHARS
 from javmem.infrastructure.storage.ledger import connect_readonly
 from javmem.infrastructure.storage.store import RELATION_MARK, RELATIONS_HEADER, ResultStore
 from javmem.shared.runtime.timeutil import iso
+
+_MIN_ALIAS_FIELDS = 2
+
 
 PRE_R_VERSION = "r1"
 MAX_RELATIONS = 40  # 一个窗口最多放几条
@@ -388,7 +392,7 @@ class LedgerView:
             keyed.setdefault(key, []).append((entity_id, key, is_name, proof))
             words = _word_fold(text)
             spot = (words, True) if words.isascii() else (fold(text), False)  # 全是英文数字的按词比
-            if len(spot[0].replace(" ", "")) >= 2:
+            if len(spot[0].replace(" ", "")) >= MIN_NAME_CHARS:
                 texts.setdefault(spot, []).append((entity_id, key, is_name, proof))
         by_key = {str(key): match for key, match in matches(keyed).items()}
         literals = [(spot[0], spot[1], match) for spot, match in matches(texts).items()]  # type: ignore[index]
@@ -403,7 +407,7 @@ class LedgerView:
         found: dict[str, _Hit] = {}
         for pairs in notes.values():
             for pair in pairs:
-                match = by_key.get(name_key(str(pair[1]))) if len(pair) >= 2 else None
+                match = by_key.get(name_key(str(pair[1]))) if len(pair) >= _MIN_ALIAS_FIELDS else None
                 if match is not None:
                     found.setdefault(match.entity_id, _Hit()).add(match)
         shown = [rendered.shown.get(line.ref, "") for line in window.lines]

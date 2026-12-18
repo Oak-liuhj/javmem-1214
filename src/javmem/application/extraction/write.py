@@ -75,6 +75,7 @@ from javmem.application.extraction.writing.records import (
 )
 from javmem.application.extraction.writing.relation_evidence import PreparedRelation, RelationEvidence
 from javmem.application.extraction.writing.relation_evidence import proof_order as _proof_order
+from javmem.application.extraction.writing.segment_ids import assign_segment_ids
 from javmem.application.extraction.writing.summary import ledger_summary as ledger_summary
 from javmem.domain.extraction.merge import (
     DIRECTIVE_PREFIX,
@@ -88,7 +89,6 @@ from javmem.domain.extraction.merge import (
     ClaimView,
     GroupFact,
     RelationClaimView,
-    RelationSummary,
     TimelineSegment,
     base_status,
     date_bounds,
@@ -106,11 +106,11 @@ from javmem.domain.extraction.merge import (
     relation_timeline,
     representative,
     succession,
-    summarize_segment,
 )
 from javmem.domain.extraction.normalize import Scope
 from javmem.domain.extraction.soft import rules as soft_rules
 from javmem.domain.extraction.soft import words as soft_words
+from javmem.domain.extraction.timeline import claim_order
 from javmem.domain.extraction.window import Window
 from javmem.domain.governance import answers, correct
 from javmem.domain.governance.review_policy import (
@@ -136,6 +136,7 @@ from javmem.domain.intake.packet.model import ORIGIN_SAID, ROLE_BOT, ROLE_OWNER
 from javmem.domain.intake.sentences import MASKED
 from javmem.domain.language.lexicon import EMPTY as EMPTY_LEXICON
 from javmem.domain.language.lexicon import Lexicon, load_lexicon
+from javmem.domain.language.names import MIN_NAME_CHARS
 from javmem.infrastructure.models.embedding import (
     EMBEDDING_DIM,
     Embedder,
@@ -151,6 +152,13 @@ from javmem.infrastructure.storage.vectors import VectorCache, text_sha256
 from javmem.shared.runtime.config import ConfigError, Settings
 from javmem.shared.runtime.timeutil import epoch, iso, parse_aware
 from javmem.shared.runtime.timeutil import local_timestamp as _now
+
+_YEAR_ROLLOVER_DAYS = 60
+_MAX_ROLLOVER_LEAD_DAYS = 300
+_SENTENCE_POSITION_PARTS = 3
+_CONFLICT_PAIR_SIZE = 2
+_FINGERPRINT_FIELDS = 2
+
 
 JUDGE_HOLD = ("llm_unsure", "llm_failed", precheck.LOCAL_NO_ANSWER)
 
@@ -236,11 +244,6 @@ def writer_options(settings: Settings) -> WriterOptions:
     return {"owner_names": owner_names, "lexicon": lexicon}
 
 
-def _claim_order(claim: RelationClaimView) -> tuple[int, str, str]:
-    """关系的说法按说的先后排（和 merge 走一遍的先后一样）。"""
-    return (claim.said_from_epoch, claim.anchor, claim.claim_id)
-
-
 def _moment_of(at: str, like: str) -> str:
     """判的那天写成带时区的时刻（替代时间和别处一样是说话的时刻）：只到天、月、季、年的取那一段第一天零点，时区照 like
     （那一处说法说话的时刻）；认不出的取 like（第三轮审阅小的第 2 条）。"""
@@ -306,10 +309,10 @@ def _iso_day(text: str, said: date) -> str | None:
     yyyy = int(match.group(1)) if match.group(1) else said.year
     try:
         when = date(yyyy, month, day or 1)
-        if not match.group(1) and (said - when).days > 60:
+        if not match.group(1) and (said - when).days > _YEAR_ROLLOVER_DAYS:
             yyyy += 1
             when = date(yyyy, month, day or 1)
-            if (when - said).days > 300:
+            if (when - said).days > _MAX_ROLLOVER_LEAD_DAYS:
                 return None
     except ValueError:
         return None
@@ -320,7 +323,7 @@ def _message_of(sentence_id: str) -> tuple[str, str, str] | None:
     """句子编号（包号#小节.行.句）是哪一条消息的：(包号, 小节, 行)。认不出的 None。"""
     packet, _, position = sentence_id.partition("#")
     parts = position.split(".")
-    return (packet, parts[0], parts[1]) if len(parts) >= 3 else None
+    return (packet, parts[0], parts[1]) if len(parts) >= _SENTENCE_POSITION_PARTS else None
 
 
 class LedgerWriter:
@@ -2176,8 +2179,9 @@ class LedgerWriter:
         # 软变化（J4.4 第 4 段）：候选那几处，判过要改的照结论放出来（改成判的样子）；没判的、判了不改的（A、E、30 天没人管）、
         # 还要主人看的先挡着（走一遍时会改到组里以前说的才挡）
         # 主人冻结的那几行上的说法不挡（主人担保了，和冻结的事实一样）
-        soft_all = {str(row["claim_id"]): str(row["soft_sentence"]) for row in rows if row["soft_sentence"]}
-        soft = soft_all  # 判过的照结论（冻结的那几行上的也照判的样子：重建导回以后和原来一样）
+        soft = {
+            str(row["claim_id"]): str(row["soft_sentence"]) for row in rows if row["soft_sentence"]
+        }  # 判过的照结论（冻结的那几行上的也照判的样子：重建导回以后和原来一样）
         decided = self._soft_decided(
             "relation", [(sentence, by_claim[claim_id]["identity_key"]) for claim_id, sentence in soft.items()]
         )
@@ -2275,73 +2279,20 @@ class LedgerWriter:
                 cut_only=set(fixes) if kinship_mode else None,
             )
             placed += [(org, segment, timeline) for segment in timeline]
-        # 每一段的编号：放进去的冻结关系在哪一段，就用它的编号；别的按“同一条关系 + 这一段最早那一句”
-        ids: dict[int, str] = {}
-        keys: dict[int, str] = {}
-        owned: set[int] = set()  # 编号是冻结关系自己的那几段（放进去走的、接上藏着的）
-        summaries: dict[int, RelationSummary] = {}
-        for number, (_, segment, _) in enumerate(placed):
-            shells = [claim.claim_id[len(SHELL_PREFIX) :] for claim in segment.members if claim.shell]
-            summaries[number] = summarize_segment(segment.members)
-            keys[number] = relation_merge_key(segment.identity, summaries[number].anchor)
-            if shells:
-                ids[number] = max(shells, key=lambda one: (existing[one]["as_of_epoch"] or 0, one))
-                owned.add(number)
-            else:
-                ids[number] = relation_id_of(keys[number])
-        # 藏着的冻结关系（证据都撤回了）后来又有人说起、中间没写结束、也没被顶掉：这一条关系最后那一段就是它，放回来。
-        # 它最后被说起以后有人说过结束的：后来又说起的是结束以后的另一段，不是它，接着藏着等主人定（审阅第 3 条）
-        for identity, shells in sorted(hidden_shells.items()):
-            last = max(
-                (number for number, (_, segment, _) in enumerate(placed) if segment.identity == identity),
-                key=lambda number: min((claim.said_from_epoch, claim.anchor) for claim in placed[number][1].members),
-                default=None,
-            )
-            if last is None:
-                continue
-            segment = placed[last][1]
-            if segment.closed or any(claim.shell for claim in segment.members):
-                continue
-            living = [row for row in shells if row["state"] != "ended"]
-            if not living:
-                continue
-            chosen = max(living, key=lambda row: (row["as_of_epoch"] or 0, row["relation_id"]))
-            since = int(chosen["as_of_epoch"] or 0)
-            if any(
-                claim.closes and claim.said_from_epoch > since for claim in views.get(identity, ()) if not claim.shell
-            ):
-                continue
-            ids[last] = chosen["relation_id"]
-            owned.add(last)
-        # 编号不撞（审阅第 1 条）：同一条关系的两段从同一句开始的（L3 在一个窗口里把它给了两次，一处写了结束、一处没写），
-        # 或者撞上了冻结关系自己的编号：冻结关系的那段、早说的那段留着这个编号，后面的键里再加它最早那处说法的编号
-        taken: set[str] = set()
-        # 冻结的、藏着的那几行，只给原来就挂在它上面的说法（或者放进去走的它自己）那一段用：别的段算出来的编号碰巧一样的
-        # （包重发时同一个位置的句子编号不变），另算，不然那一行就被别的说法盖掉、藏着的被放出来（第二轮审阅 S1）
-        protected = {one for one, row in existing.items() if row["frozen"] or row["withdrawn_at"] is not None}
-        for number in sorted(
-            ids, key=lambda one: (one not in owned, min(_claim_order(claim) for claim in placed[one][1].members))
-        ):
-            segment = placed[number][1]
-            foreign = (
-                ids[number] in protected
-                and number not in owned
-                and not any(before.get(claim.claim_id) == ids[number] for claim in segment.members if not claim.pseudo)
-            )
-            if ids[number] in taken or foreign:
-                first = min((claim for claim in placed[number][1].members if not claim.pseudo), key=_claim_order)
-                keys[number] = relation_merge_key(
-                    placed[number][1].identity, f"{summaries[number].anchor}\n{first.claim_id}"
-                )
-                ids[number] = relation_id_of(keys[number])
-            if ids[number] in taken:
-                raise RuntimeError(f"关系分段的编号撞了：{ids[number]}")
-            taken.add(ids[number])
-        index_of = {id(segment): number for number, (_, segment, _) in enumerate(placed)}
+        assignments = assign_segment_ids(
+            [segment for _, segment, _ in placed],
+            existing=existing,
+            hidden_shells=hidden_shells,
+            views=views,
+            before=before,
+        )
+        relation_ids = {
+            id(segment): assignment.relation_id for (_, segment, _), assignment in zip(placed, assignments, strict=True)
+        }
         after: dict[str, str] = {}
-        for number, (org, segment, _) in enumerate(placed):
+        for (_, segment, _), assignment in zip(placed, assignments, strict=True):
             template = templates[segment.identity]
-            relation_id = ids[number]
+            relation_id = assignment.relation_id
             self.conn.execute(
                 "INSERT OR IGNORE INTO relations (relation_id, subject_entity_id, relation_type, object_entity_id, kinship,"
                 " org_entity_id, state, status, scope_partitions, scope_sensitive, merge_key, identity_key, created_at,"
@@ -2355,7 +2306,7 @@ class LedgerWriter:
                     template["org_entity_id"],
                     template["scope_partitions"],
                     template["scope_sensitive"],
-                    keys[number],
+                    assignment.merge_key,
                     segment.identity,
                     now,
                     now,
@@ -2369,7 +2320,7 @@ class LedgerWriter:
                 self.conn.execute(
                     "UPDATE relation_claims SET relation_id = ? WHERE claim_id = ?", (relation_id, claim_id)
                 )
-        new_ids = set(ids.values())
+        new_ids = set(relation_ids.values())
         renamed: dict[str, str] = {}  # 旧的一行的说法多半去了哪一行，冻结标记、替代、待确认就给哪一行
         for old_id in existing:
             if old_id in new_ids:
@@ -2387,23 +2338,23 @@ class LedgerWriter:
         known: dict[tuple[str, str], bool] = {}
         conflicts: list[tuple[str, str, str]] = []  # (种类, 一边, 另一边)
         held: list[tuple[str, RelationClaimView]] = []  # 挡住的那几处：(哪一行, 哪一处)，最后进待确认
-        for number, (org, segment, timeline) in enumerate(placed):
-            relation_id = ids[number]
+        for (org, segment, timeline), assignment in zip(placed, assignments, strict=True):
+            relation_id = assignment.relation_id
             if all(claim.pseudo for claim in segment.members):
                 continue  # 只有冻结关系自己（没有说法）：各列照它自己的，不动
             template = templates[segment.identity]
-            summary = summaries[number]
+            summary = assignment.summary
             scope = scope_from_row(template["scope_partitions"], template["scope_sensitive"])
             state, valid_to = summary.state, (summary.valid_to, summary.valid_to_precision, summary.valid_to_basis)
             superseded_by = superseded_at = None
             if segment.cut is not None:  # 被顶掉了（或者只补历史）：在那天结束；主人纠正掉、哪天不知道的空着（J4.6）
                 state, valid_to = "ended", segment.cut
                 if segment.superseded_by is not None:
-                    superseded_by = ids[index_of[id(timeline[segment.superseded_by])]]
+                    superseded_by = relation_ids[id(timeline[segment.superseded_by])]
                     superseded_at = segment.superseded_at
             status, reason = summary.status, None
             if segment.pending is not None and segment.conflict_with is not None:
-                other = ids[index_of[id(timeline[segment.conflict_with])]]
+                other = relation_ids[id(timeline[segment.conflict_with])]
                 if segment.pending == "frozen_conflict":
                     decided = self._frozen_decision(other, relation_id)
                     if decided is None:
@@ -2427,7 +2378,7 @@ class LedgerWriter:
                 held.append((relation_id, segment.members[0]))
             paused = state == "paused"
             # 亲属的具体说法按比对写法认（大小写不同的是同一条）：存的写法取这一段最早说的那一处，和写的先后无关（审阅第 6 条）
-            first_real = min((claim for claim in segment.members if not claim.pseudo), key=_claim_order)
+            first_real = min((claim for claim in segment.members if not claim.pseudo), key=claim_order)
             kinship = (
                 by_claim[first_real.claim_id]["kinship"]
                 if template["relation_type"] == KINSHIP
@@ -2521,7 +2472,7 @@ class LedgerWriter:
                 (SAME_TIME,),
             ).fetchall():
                 pair = json.loads(row["claims"]).get("relations") or []
-                if len(pair) == 2 and set(pair) <= new_ids and ledger_json(sorted(pair)) not in live:
+                if len(pair) == _CONFLICT_PAIR_SIZE and set(pair) <= new_ids and ledger_json(sorted(pair)) not in live:
                     self.conn.execute("DELETE FROM review_queue WHERE review_id = ?", (row["review_id"],))
         for relation_id, claim in held:
             key = str(by_claim[claim.claim_id]["identity_key"])
@@ -3197,7 +3148,7 @@ class LedgerWriter:
         """指纹（包号、sentence_hash）→ 这个包现在那一版里、没撤回、指纹一样的那几句的编号（包重发挪了位置也认得出）。"""
         wanted: dict[str, set[str]] = {}
         for one in prints:
-            if len(one) == 2:
+            if len(one) == _FINGERPRINT_FIELDS:
                 wanted.setdefault(str(one[0]), set()).add(str(one[1]))
         found: dict[tuple[str, str], list[str]] = {}
         for packet_id, hashes in wanted.items():
@@ -3628,7 +3579,7 @@ class LedgerWriter:
                 for name in self._changed_end_names(claims.get(str(claims.get("item"))))
             }
             said_to = re.sub(r"\s+", "", target.group(1).casefold()) if target is not None else ""
-            if not any(len(name) >= 2 and name in said_to for name in names):
+            if not any(len(name) >= MIN_NAME_CHARS and name in said_to for name in names):
                 return None
         return at, condition
 
@@ -3670,7 +3621,7 @@ class LedgerWriter:
             prints = [
                 one
                 for one in (*(record.get("question_prints") or ()), *(record.get("answer_prints") or ()))
-                if isinstance(one, list) and len(one) == 2
+                if isinstance(one, list) and len(one) == _FINGERPRINT_FIELDS
             ]
             if packets is not None and not {str(one[0]) for one in prints} & set(packets):
                 continue

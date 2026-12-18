@@ -1013,7 +1013,7 @@ def _relation_texts(settings: Settings) -> set[str]:
 
 
 def _clean_vectors(settings: Settings, vectors_dir: Path, *, vacuum: bool = False) -> int:
-    """返回删了几条。vacuum 时整理没做完（有人正读着）抛 _Incomplete。"""
+    """返回删了几条。vacuum 时整理没做完（有人正读着）抛 _CleanupIncompleteError。"""
     if not (vectors_dir / VECTOR_FILE).is_file():
         return 0
     keep = _fact_texts(settings) | _relation_texts(settings)
@@ -1022,7 +1022,7 @@ def _clean_vectors(settings: Settings, vectors_dir: Path, *, vacuum: bool = Fals
         for model in cache.models():
             deleted += cache.delete_unused(model, keep)
         if vacuum and not cache.vacuum():
-            raise _Incomplete("向量缓存")
+            raise _CleanupIncompleteError("向量缓存")
     return deleted
 
 
@@ -1275,7 +1275,7 @@ def _release_followers(conn: sqlite3.Connection, cause: str) -> set[str]:
 # ---------- 彻底删除 ----------
 
 
-class _Incomplete(Exception):
+class _CleanupIncompleteError(Exception):
     """整理没做完：有查询正读着，删掉的内容可能还在空页、日志里。"""
 
 
@@ -1429,7 +1429,7 @@ def purge(
             conn.close()
         try:
             report.vectors_deleted = _clean_vectors(settings, vectors_dir, vacuum=True)
-        except _Incomplete as error:
+        except _CleanupIncompleteError as error:
             report.incomplete.append(str(error))
         report.query_log_deleted, report.query_log_problems = _clean_query_log(settings, library_name, *log_targets)
     return report

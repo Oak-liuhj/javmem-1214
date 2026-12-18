@@ -67,6 +67,9 @@ from javmem.shared.runtime.config import ConfigError
 from javmem.shared.runtime.timeutil import iso, parse_aware
 from javmem.shared.runtime.yamlio import load_yaml
 
+_MIN_BOUNDARY_OCCURRENCES = 2
+
+
 if os.name == "nt":
     import msvcrt
 else:
@@ -555,7 +558,7 @@ def _recovered_children(part: Message) -> list[Message]:
     counts: dict[bytes, int] = {}
     for match in _BOUNDARY_LINE.finditer(raw):
         counts[match.group(1)] = counts.get(match.group(1), 0) + 1
-    boundary = next((token for token, count in counts.items() if count >= 2), None)
+    boundary = next((token for token, count in counts.items() if count >= _MIN_BOUNDARY_OCCURRENCES), None)
     if boundary is None:
         return []
     rebuilt = email.message_from_bytes(

@@ -84,6 +84,9 @@ from javmem.infrastructure.models.embedding import Embedder, EmbeddingSettings, 
 from javmem.shared.runtime.config import ConfigError, Settings
 from javmem.shared.runtime.timeutil import epoch
 
+_MAX_ENTITY_HOPS = 2
+
+
 SEARCH_VERSION = "gs2"
 # 和 J2.15 跑分用的同一句（调试题问题的向量在它的缓存里都有）；事实本身入库时不加前缀
 QUERY_INSTRUCTION = (
@@ -766,7 +769,7 @@ class GraphSearch:
             near = [row["id"] for row in budget.run(_NEIGHBORS, ids=normal, skip=seeds, limit=p.neighbors, **base)]
             if near:
                 found.extend(pull(near, 1, ["subject"], p.entity_facts, p.entity_relations))
-                if p.hops >= 2:
+                if p.hops >= _MAX_ENTITY_HOPS:
                     far = [
                         row["id"]
                         for row in budget.run(_NEIGHBORS, ids=near, skip=[*seeds, *near], limit=p.far_entities, **base)

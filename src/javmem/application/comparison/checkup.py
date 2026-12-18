@@ -26,6 +26,9 @@ from javmem.infrastructure.storage.ledger import connect_readonly
 from javmem.shared.runtime.config import ConfigError
 from javmem.shared.runtime.yamlio import load_yaml
 
+MAX_WEEKLY_SAMPLES = 200
+
+
 ENV_SIDE_FILE = "JAVMEM_SIDE_FILE"
 DEFAULT_PARTITIONS = ("finance", "investment")
 DEFAULT_WEEKLY = 10
@@ -52,8 +55,8 @@ class SidePlan:
         count = data.get("weekly_count", DEFAULT_WEEKLY)
         if not isinstance(partitions, list) or not all(isinstance(one, str) and one for one in partitions):
             raise ConfigError(f"{ENV_SIDE_FILE} 的 every_packet_partitions 要写成分区的列表")
-        if not isinstance(count, int) or isinstance(count, bool) or not 1 <= count <= 200:
-            raise ConfigError(f"{ENV_SIDE_FILE} 的 weekly_count 要在 1 到 200 之间")
+        if not isinstance(count, int) or isinstance(count, bool) or not 1 <= count <= MAX_WEEKLY_SAMPLES:
+            raise ConfigError(f"{ENV_SIDE_FILE} 的 weekly_count 要在 1 到 {MAX_WEEKLY_SAMPLES} 之间")
         return cls(tuple(partitions), count)
 
 

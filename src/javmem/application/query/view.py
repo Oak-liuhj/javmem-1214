@@ -34,6 +34,7 @@ from javmem.domain.governance.access import (
     visible_scope,
 )
 from javmem.domain.language.lexicon import LEDGER_TYPES, Lexicon, load_lexicon
+from javmem.domain.language.names import MIN_NAME_CHARS
 from javmem.shared.runtime.config import ConfigError, Settings
 from javmem.shared.runtime.precheck import enabled as precheck_enabled
 from javmem.shared.runtime.timeutil import epoch, parse_aware
@@ -103,7 +104,9 @@ def mask_names(text: str, hidden: Mapping[str, str], protected: Collection[str])
     - protected 是看得到的名字：藏起来的叫法整个落在一个看得到的名字里面的不换（“周建”在“周建华”里），不然看得到的
       名字被拦腰换掉，一对原句就看得出藏的是什么。看得到的名字落在藏起来的里面的照换（“Mai”在“Tran Mai”里）。
     - 一遍换完，换上去的名字不会再被换。"""
-    keys = sorted((key for key in hidden if len(key) >= 2 and key not in protected), key=lambda key: (-len(key), key))
+    keys = sorted(
+        (key for key in hidden if len(key) >= MIN_NAME_CHARS and key not in protected), key=lambda key: (-len(key), key)
+    )
     if not text or not keys:
         return text
     # 先拿比对写法（有缓存）粗查：它就是 fold_map 那一份去掉两头的标点，藏起来的叫法两头没有这些标点，对不对得上一样；
@@ -371,7 +374,10 @@ class LedgerView:
             (visible if one["seen"] else hidden).add(
                 _key(str(one["alias"]))
             )  # 照现在的写法算，以前的规矩存下的也对得上
-        keys = (frozenset(key for key in visible if key), frozenset(key for key in hidden - visible if len(key) >= 2))
+        keys = (
+            frozenset(key for key in visible if key),
+            frozenset(key for key in hidden - visible if len(key) >= MIN_NAME_CHARS),
+        )
         self._names_of[entity_id] = keys
         return keys
 

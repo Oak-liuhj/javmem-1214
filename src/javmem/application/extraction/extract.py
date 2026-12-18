@@ -223,17 +223,21 @@ def read_prompt_file(path: Path) -> FilePrompt:
     pre_a, relations = head.get("pre_a"), head.get("relations")
     if not isinstance(pre_a, bool):
         raise _file_error("的声明要写 pre_a: true（带预处理 A 的〔日子〕标注）或 pre_a: false")
-    if type(relations) is not int or relations not in (6, 7):
+    if type(relations) is not int or relations not in (len(D13_RELATION_TYPES), len(RELATION_TYPES)):
         raise _file_error("的声明要写 relations: 6（六种关系）或 relations: 7（七种，加隶属于）")
     body = "\n".join(lines[closing + 1 :])
     if not body.strip():
         raise _file_error("的正文是空的")
-    schema = SCHEMA_V5 if relations == 7 else SCHEMA
+    schema = SCHEMA_V5 if relations == len(RELATION_TYPES) else SCHEMA
     digest = hashlib.sha256(
         (text + "\n" + json.dumps(schema, ensure_ascii=False, sort_keys=True)).encode("utf-8")
     ).hexdigest()
     return FilePrompt(
-        name=PROMPT_FILE_PREFIX + digest[:12], text=body, pre_a=pre_a, part_of=relations == 7, fingerprint=digest
+        name=PROMPT_FILE_PREFIX + digest[:12],
+        text=body,
+        pre_a=pre_a,
+        part_of=relations == len(RELATION_TYPES),
+        fingerprint=digest,
     )
 
 
@@ -719,7 +723,7 @@ class _Budget:
             self.cond.notify_all()
 
 
-class _StopRun(Exception):
+class _ExtractionStoppedError(Exception):
     """账或者结果库写不进去，整批停下。"""
 
 
@@ -925,12 +929,12 @@ class ModelRun:
                 )
             except OSError as error:
                 self.halt(f"ledger: token 账写不进去（{type(error).__name__}）")
-                raise _StopRun from None
+                raise _ExtractionStoppedError from None
         try:
             self.record_call(row)
         except (OSError, sqlite3.Error) as error:
             self.halt(f"store: 结果库写不进去（{type(error).__name__}）")
-            raise _StopRun from None
+            raise _ExtractionStoppedError from None
 
     def input_estimate(self, rendered: _Request) -> int:
         return int((len(self.system) + len(rendered.text)) * self.options.tokens_per_char)
@@ -951,7 +955,7 @@ class ModelRun:
         outcome = WindowOutcome(window.window_id, key, NOT_STARTED)
         try:
             return self._work(window, rendered, key, outcome)
-        except _StopRun:  # 账或者库写不进去，整批已经停了
+        except _ExtractionStoppedError:  # 账或者库写不进去，整批已经停了
             outcome.status = FAILED if outcome.attempts else NOT_STARTED
             outcome.detail = self.stopped or ""
             return outcome

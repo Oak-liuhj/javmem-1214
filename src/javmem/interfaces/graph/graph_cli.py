@@ -49,6 +49,10 @@ from javmem.infrastructure.storage.vectors import VectorCache
 from javmem.shared.runtime.config import ConfigError, Settings
 from javmem.shared.runtime.paths import inside_repo
 
+_MAX_CHUNK_SIZE = 5000
+_MAX_IDS_SHOWN = 20
+
+
 EXIT_OK = 0
 EXIT_ATTENTION = 1
 EXIT_INPUT = 2
@@ -100,8 +104,8 @@ def run(args: argparse.Namespace, settings: Settings, out: Callable[[str], None]
         if args.graph_command == "export" and args.out and inside_repo(Path(args.out)):
             out("导不了：--out 在仓库里。导出里有内容，要放仓库外")
             return EXIT_INPUT
-        if args.graph_command in ("sync", "rebuild") and not 1 <= args.chunk <= 5000:
-            out("--chunk 要在 1 到 5000 之间")
+        if args.graph_command in ("sync", "rebuild") and not 1 <= args.chunk <= _MAX_CHUNK_SIZE:
+            out(f"--chunk 要在 1 到 {_MAX_CHUNK_SIZE} 之间")
             return EXIT_INPUT
         if args.graph_command == "rebuild" and not args.yes:
             out("整张重建会先把图清空：确定的话加 --yes")
@@ -338,7 +342,10 @@ def _check(settings: Settings, args: argparse.Namespace, graph: neo.NeoGraph, ou
         conn.close()
     for key, label in (("only_graph", "图里多出来的"), ("only_ledger", "图里少了的"), ("different", "两边不一样的")):
         ids = found[key]
-        out(f"{label}：{len(ids)}" + (f"（{'、'.join(ids[:20])}{'……' if len(ids) > 20 else ''}）" if ids else ""))
+        out(
+            f"{label}：{len(ids)}"
+            + (f"（{'、'.join(ids[:_MAX_IDS_SHOWN])}{'……' if len(ids) > _MAX_IDS_SHOWN else ''}）" if ids else "")
+        )
     return EXIT_ATTENTION if any(found.values()) else EXIT_OK
 
 

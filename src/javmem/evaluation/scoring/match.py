@@ -35,6 +35,7 @@ from typing import TypedDict
 from javmem.domain.comparison.common import Change, Fact, Ref, Relation, Side, When
 from javmem.domain.comparison.dates import TOLERANCE_DAYS, close, interval, precision_rank, single_day
 from javmem.domain.extraction.merge import name_key
+from javmem.domain.language.names import MIN_NAME_CHARS
 from javmem.domain.language.search import search_key
 from javmem.evaluation.scoring.align import TABLE_ALIAS, Alignment
 from javmem.evaluation.scoring.gold import (
@@ -50,6 +51,16 @@ from javmem.evaluation.scoring.gold import (
     sid_order,
     utterance,
 )
+
+_MIN_VALUE_WEIGHT = 2
+# 对外评分结果保留已有整数编码，同一原句比同一条消息更精确。
+NO_OVERLAP = 0
+SAME_MESSAGE = 1
+SAME_SENTENCE = 2
+DIFFERENT_SUBJECT = 0
+SUBJECT_MENTIONED = 1
+SUBJECT_MATCHED = 2
+
 
 # ---------- 字面比 ----------
 
@@ -117,10 +128,10 @@ def side_units(fact: Fact) -> Units:
 
 def gold_value_units(item: GoldItem) -> Units:
     value = units(item.value)
-    if value.weight >= 2:
+    if value.weight >= _MIN_VALUE_WEIGHT:
         return value
     both = units(" ".join(part for part in (item.attribute, item.value) if part))
-    return both if both.weight >= 2 else units(item.content)
+    return both if both.weight >= _MIN_VALUE_WEIGHT else units(item.content)
 
 
 # ---------- 范围：哪几句算这个单元的 ----------
@@ -147,10 +158,10 @@ def overlap(side_sids: Iterable[str], gold_sids: Iterable[str]) -> int:
     side = set(side_sids)
     gold = set(gold_sids)
     if side & gold:
-        return 2
+        return SAME_SENTENCE
     if {utterance(sid) for sid in side} & {utterance(sid) for sid in gold}:
-        return 1
-    return 0
+        return SAME_MESSAGE
+    return NO_OVERLAP
 
 
 # ---------- 实体 ----------
@@ -170,7 +181,7 @@ class EntityView:
         if any(self.gold_of(one) == gold_name for one in fact.entities):
             return True
         text = name_key(fact.text)
-        return any(len(key) >= 2 and key in text for key in self.gold_keys.get(gold_name, ()))
+        return any(len(key) >= MIN_NAME_CHARS and key in text for key in self.gold_keys.get(gold_name, ()))
 
     def subject_level(self, gold_name: str | None, fact: Fact) -> int | None:
         """2：主体就是它；1：不是主体，但提到了；0：主体是别的实体；None：说不准（金标准没写主体、这一边的主体没对上）。"""
@@ -178,12 +189,12 @@ class EntityView:
             return None
         side = self.gold_of(fact.subject)
         if side == gold_name:
-            return 2
+            return SUBJECT_MATCHED
         if self.mentioned(gold_name, fact):
-            return 1
+            return SUBJECT_MENTIONED
         if side is None:
             return None
-        return 0
+        return DIFFERENT_SUBJECT
 
 
 # ---------- 事实 ----------
@@ -211,14 +222,20 @@ def grade_pair(item: GoldItem, fact: Fact, view: EntityView, *, evidence: int) -
     numbers_ok = not numbers or numbers <= candidate.numbers
     grade = "没抽到"
     if evidence:
-        needed = COMPLETE if evidence == 2 and level != 1 else COMPLETE_LOOSE
-        if level != 0 and value is not None and value >= needed and numbers_ok:
+        needed = COMPLETE if evidence == SAME_SENTENCE and level != SUBJECT_MENTIONED else COMPLETE_LOOSE
+        if level != DIFFERENT_SUBJECT and value is not None and value >= needed and numbers_ok:
             grade = "完整"
-        elif level == 0 and evidence == 2 and value is not None and value >= COMPLETE and numbers_ok:
+        elif (
+            level == DIFFERENT_SUBJECT
+            and evidence == SAME_SENTENCE
+            and value is not None
+            and value >= COMPLETE
+            and numbers_ok
+        ):
             grade = "主体不对"
-        elif evidence == 2 and ((value or 0) >= PARTIAL or (whole or 0) >= PARTIAL):
+        elif evidence == SAME_SENTENCE and ((value or 0) >= PARTIAL or (whole or 0) >= PARTIAL):
             grade = "部分"
-        elif evidence == 1 and (value or 0) >= PARTIAL_LOOSE:
+        elif evidence == SAME_MESSAGE and (value or 0) >= PARTIAL_LOOSE:
             grade = "部分"
     return FactMatch(item.id, item.unit, fact.id, grade, evidence, level, value, whole)
 
@@ -308,9 +325,9 @@ def found_back(fact: Fact, items: Iterable[GoldItem]) -> str | None:
             continue
         theirs = gold_units(item)
         back = cover(mine, theirs)
-        if back is not None and back >= (FOUND_BACK if evidence == 2 else FOUND_BACK_LOOSE):
+        if back is not None and back >= (FOUND_BACK if evidence == SAME_SENTENCE else FOUND_BACK_LOOSE):
             return item.id
-        if evidence == 2 and len(mine.numbers & theirs.numbers) >= FOUND_NUMBERS:
+        if evidence == SAME_SENTENCE and len(mine.numbers & theirs.numbers) >= FOUND_NUMBERS:
             return item.id
     return None
 
@@ -326,7 +343,9 @@ def relation_as_fact(
         fact = side.facts[fact_id]
         if not overlap(fact.evidence, item.sids):
             continue
-        if view.subject_level(item.subject[0], fact) in (1, 2) and view.subject_level(item.object[0], fact) in (1, 2):
+        if view.subject_level(item.subject[0], fact) in (SUBJECT_MENTIONED, SUBJECT_MATCHED) and view.subject_level(
+            item.object[0], fact
+        ) in (SUBJECT_MENTIONED, SUBJECT_MATCHED):
             return fact_id
     return None
 

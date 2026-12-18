@@ -64,6 +64,7 @@ from javmem.evaluation.scoring.gold import (
 from javmem.evaluation.scoring.match import (
     HELD,
     PARTIAL,
+    SAME_SENTENCE,
     AliasVerdict,
     ChangeVerdict,
     EntityView,
@@ -278,7 +279,9 @@ def score(
         mine_pending = [item for item in pending if item.unit == uid]
         for fact_id in list(countable):  # 金标准这一条审的时候改了、还没写成结构：落在它上面的不算对也不算错
             fact = side.facts[fact_id]
-            if fact_id not in result.matched and any(overlap(fact.evidence, item.sids) == 2 for item in mine_pending):
+            if fact_id not in result.matched and any(
+                overlap(fact.evidence, item.sids) == SAME_SENTENCE for item in mine_pending
+            ):
                 result.held.add(fact_id)
                 countable.remove(fact_id)
         changes = [change for change in every_change if scope.touched(_change_sids(side, change))]

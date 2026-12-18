@@ -33,20 +33,18 @@ from javmem.domain.extraction.window import Window, build_windows
 from javmem.domain.governance.redaction import load_patterns
 from javmem.domain.language.lexicon import load_lexicon
 from javmem.infrastructure.models.embedding import EmbeddingSettings, OpenAIEmbeddings
-from javmem.infrastructure.models.llm import FATAL_KINDS, FakeModel, LLMSettings, ModelName, OpenAIChat
+from javmem.infrastructure.models.llm import FakeModel, LLMSettings, ModelName, OpenAIChat
 from javmem.infrastructure.storage.ledger import connect_readonly
 from javmem.infrastructure.storage.store import ResultStore, StoreBusy
 from javmem.interfaces.commands.console import (
-    EXIT_ATTENTION,
     EXIT_BUSY,
     EXIT_OK,
     EXIT_RUNTIME,
-    EXIT_STOPPED,
-    count_text,
     emit,
     print_error,
 )
 from javmem.interfaces.extraction.options import build_fact_spec, build_prechecks, one_packet
+from javmem.interfaces.extraction.report import ExtractionStages, report_extraction
 from javmem.shared.runtime.config import ConfigError, Settings
 from javmem.shared.runtime.usage import TokenLedger, token_ledger_path
 
@@ -361,135 +359,20 @@ def _cmd_extract(args: argparse.Namespace, settings: Settings) -> int:
         except (sqlite3.Error, OSError) as error:  # 跑到一半库或目录出错，不是配置错
             print_error(error)
             return EXIT_RUNTIME
-    stopped = result.stopped or (recheck_result.stopped if recheck_result is not None else None)
-    if stopped is None and judge_result is not None:
-        stopped = judge_result.stopped
-    if stopped is None and fact_result is not None:
-        stopped = fact_result.stopped
-    summary["problems"] = [{"packet_id": packet_id, "reason": reason} for packet_id, reason in batch.problems]
-    summary["stopped"] = stopped
-    # 这一回的 L3（D248：按时跑的一轮靠它分清封顶、到点停下的和没抽成的）：新抽、存过的、没抽成、没开始、不发的 private，
-    # 没抽成的每一种各几个（冒号前面那一段：budget、deadline、failed_before、transport、refusal……）
-    this_run: dict[str, object] = {
-        name: result.count(name) for name in ("done", "cached", "failed", "not_started", "private")
-    }
-    failed_by: dict[str, int] = {}
-    for outcome in result.outcomes:
-        if outcome.status == "failed":
-            reason = outcome.detail.split(":", 1)[0].strip() or "unknown"
-            failed_by[reason] = failed_by.get(reason, 0) + 1
-    this_run["failed_by"] = dict(sorted(failed_by.items()))
-    summary["this_run"] = this_run
-    if args.summary is not None:
-        Path(args.summary).write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tokens = summary["tokens"]
-    assert isinstance(tokens, dict)
-    emit(
-        f"这次：新抽 {result.count('done')}，存过的 {result.count('cached')}，失败 {result.count('failed')}，"
-        f"没开始 {result.count('not_started')}，不发的 private {result.count('private')}"
+    return report_extraction(
+        summary,
+        stages=ExtractionStages(
+            extraction=result,
+            recheck=recheck_result,
+            relations=judge_result,
+            facts=fact_result,
+            recheck_requested=checker is not None,
+            relations_requested=judge is not None,
+            facts_requested=fact_spec is not None,
+        ),
+        problems=batch.problems,
+        summary_path=Path(args.summary) if args.summary is not None else None,
     )
-    emit(
-        f"这批一整遍：{summary['windows']} 个窗口，有结果的 {summary['done']}，还没有的 {summary['missing']}；"
-        f"调用 {summary['calls']} 次，格式错误率 {summary['format_error_rate']}，"
-        f"输入 {tokens['input_tokens']}，输出 {tokens['output_tokens']} token"
-    )
-    recheck_missing = 0
-    if checker is not None and recheck_result is None:
-        emit("复核没跑：L3 那一段停下了")
-    if recheck_result is not None:
-        recheck = summary["recheck"]
-        assert isinstance(recheck, dict)
-        verdicts, recheck_tokens = recheck["verdicts"], recheck["tokens"]
-        recheck_missing = int(recheck["windows_without_recheck"]) + int(recheck["windows_not_sent_unredacted"])
-        emit(
-            f"复核这次：新核 {recheck_result.count('done')}，存过的 {recheck_result.count('cached')}，"
-            f"失败 {recheck_result.count('failed')}，没开始 {recheck_result.count('not_started')}，"
-            f"没有过了规则的事实 {recheck_result.count('nothing')}，L4 核不了 {recheck_result.count('skipped')}"
-        )
-        emit(
-            f"复核一整遍：有判定的窗口 {recheck['windows_rechecked']}，还没有的 {recheck_missing}；"
-            f"要核的事实 {recheck['facts_to_check']} 条，核过的 {recheck['facts_checked']} 条，判定 {count_text(verdicts)}；"  # type: ignore[arg-type]
-            f"调用 {recheck['calls']} 次，格式错误率 {recheck['format_error_rate']}，"
-            f"输入 {recheck_tokens['input_tokens']}，输出 {recheck_tokens['output_tokens']} token"  # type: ignore[index]
-        )
-    judge_waiting = 0
-    if judge is not None and judge_result is None:
-        emit("判断 C 没跑：前面那一段停下了")
-    if judge_result is not None:
-        judged_summary = summary["judge"]
-        assert isinstance(judged_summary, dict)
-        local_run = judge_result.local
-        judge_waiting = int(judged_summary["windows_waiting"])
-        llm_text = ""
-        if judge_result.llm is not None:
-            llm_text = (
-                f"；第二档新判 {judge_result.llm.count('done')}，失败 {judge_result.llm.count('failed')}，"
-                f"没开始 {judge_result.llm.count('not_started')}"
-            )
-        emit(
-            f"判断 C 这次：要判的关系 {judge_result.relations} 条；本机那一档新问 {local_run.asked}，存过的 {local_run.cached}，"
-            f"连不上的 {local_run.failed}，回的不是“是 / 否”的 {local_run.no_answer}，说太长、不收的 {local_run.rejected}"
-            f"（以前说过太长、这次没再问的 {local_run.too_long_before}；输入 {local_run.input_tokens}，"
-            f"输出 {local_run.output_tokens} token）{llm_text}；第二档存过的 {judge_result.llm_cached}，"
-            f"以前重调也没用的 {judge_result.llm_failed_before}，打码没打干净不发的 {judge_result.llm_unsent}"
-        )
-        emit(
-            f"判断 C 一整遍：判过的 {judged_summary['judged']} 条，留下 {judged_summary['kept']}，挡下 {judged_summary['blocked']}"
-            f"（{count_text(judged_summary['blocked_by_code'])}），还没判完的窗口 {judge_waiting}"  # type: ignore[arg-type]
-        )
-    fact_waiting = 0
-    if fact_spec is not None and fact_result is None:
-        emit("事实的判断没跑：前面那一段停下了")
-    if fact_result is not None:
-        facts_summary = summary["precheck"]
-        assert isinstance(facts_summary, dict)
-        fact_local = fact_result.local
-        fact_waiting = int(facts_summary["windows_waiting"])
-        fact_llm = ""
-        if fact_result.llm is not None:
-            fact_llm = (
-                f"；第二档新判 {fact_result.llm.count('done')}，失败 {fact_result.llm.count('failed')}，"
-                f"没开始 {fact_result.llm.count('not_started')}"
-            )
-        emit(
-            f"事实的判断这次：要判的事实 {fact_result.relations} 条；本机那一档新问 {fact_local.asked}，存过的 {fact_local.cached}，"
-            f"连不上的 {fact_local.failed}，回的不是“是 / 否”的 {fact_local.no_answer}，说太长、不收的 {fact_local.rejected}"
-            f"（以前说过太长、这次没再问的 {fact_local.too_long_before}；输入 {fact_local.input_tokens}，"
-            f"输出 {fact_local.output_tokens} token）{fact_llm}；第二档存过的 {fact_result.llm_cached}，"
-            f"以前重调也没用的 {fact_result.llm_failed_before}，打码没打干净不发的 {fact_result.llm_unsent}"
-        )
-        emit(
-            f"事实的判断一整遍：判过的 {facts_summary['judged']} 条，留下 {facts_summary['kept']}，挡下 {facts_summary['blocked']}"
-            f"（{count_text(facts_summary['blocked_by_code'])}），转人工 {facts_summary['held']}（{count_text(facts_summary['held_by_code'])}），"  # type: ignore[arg-type]
-            f"财务投资转人工的关系 {facts_summary['relations_held']} 条，还没判完的窗口 {fact_waiting}"
-        )
-    if stopped is not None:
-        emit(f"停下了：{stopped}")
-    if judge_result is not None and judge_result.local.stopped is not None and judge_result.local.stopped != stopped:
-        emit(f"判断 C 本机那一档停下了：{judge_result.local.stopped}")
-    if fact_result is not None and fact_result.local.stopped is not None and fact_result.local.stopped != stopped:
-        emit(f"事实的判断本机那一档停下了：{fact_result.local.stopped}")
-    if stopped is not None:
-        if stopped.split(":")[0] in FATAL_KINDS:
-            return EXIT_STOPPED
-        if stopped.split(":")[0] in ("ledger", "store"):
-            return EXIT_RUNTIME
-    if (checker is not None and recheck_result is None) or (judge is not None and judge_result is None):
-        return EXIT_ATTENTION
-    if fact_spec is not None and fact_result is None:
-        return EXIT_ATTENTION
-    # 本机模型说太长、没判上的：当没把握照规矩办了，可还是让人看一眼（退出码 1）
-    rejected = judge_result.local.rejected if judge_result is not None else 0
-    rejected += fact_result.local.rejected if fact_result is not None else 0
-    ok = (
-        summary["missing"] == 0
-        and not batch.problems
-        and recheck_missing == 0
-        and judge_waiting == 0
-        and rejected == 0
-        and fact_waiting == 0
-    )
-    return EXIT_OK if ok else EXIT_ATTENTION
 
 
 def _current_revisions(ledger_path: Path) -> set[tuple[str, int]]:

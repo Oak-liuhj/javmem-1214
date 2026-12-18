@@ -55,6 +55,24 @@ from javmem.domain.intake.sentences import (
     split_sentences,
 )
 
+_MIN_QUOTE_FRAGMENT_CHARS = 4
+_MIN_ATTRIBUTION_WORD_CHARS = 4
+_MAX_PHONE_NAME_WORDS = 3
+_MAX_SHORT_NAME_CHARS = 3
+_MIN_PROSE_WORDS = 2
+_MAX_CJK_TITLE_CHARS = 12
+_MAX_TITLE_WORDS = 8
+_MIN_PHONE_DIGITS = 6
+_MIN_PHONE_DIGIT_RATIO = 0.6
+_MAX_PHONE_LABEL_LETTERS = 4
+_MIN_CJK_NAME_CHARS = 2
+_MAX_SIGNER_WORDS = 6
+_MIN_SENDER_WORD_CHARS = 2
+_MIN_MAILBOX_CHARS = 3
+_MAX_ATTRIBUTION_WORDS = 4
+_MAX_AUTHOR_CHARS = 40
+
+
 # l1-v7：认网易邮箱的回复抬头、转发抬头（旧信头不带冒号），原始邮件块里套着的转发块也是旧信；
 # 签名放宽（结尾问候到引用抬头之间的几行，中间可以有空行，邮编门牌号不算），免责声明、[cid:…] 图片占位当签名
 # l1-v8（D93）：签名收紧又补回几种（一句话带着邮箱、地址的是正文，短的决定不是名字，系统通知只标那一行；
@@ -318,7 +336,7 @@ def withdrawn_quote(text: str, withdrawn_texts: Collection[str]) -> bool:
         body = body[:-1].rstrip()
     elif body.endswith("..."):
         body = body[:-3].rstrip()
-    return len(body) >= 4 and any(body in withdrawn_text for withdrawn_text in withdrawn_texts)
+    return len(body) >= _MIN_QUOTE_FRAGMENT_CHARS and any(body in withdrawn_text for withdrawn_text in withdrawn_texts)
 
 
 def _locate(texts: list[str], sentences: list[Sentence]) -> list[tuple[int, int]] | None:
@@ -474,7 +492,8 @@ def _folded_attribution_start(line: str) -> bool:
         return True
     rest = _ANGLE_ADDRESS.sub(" ", line)
     return not any(
-        len(word) >= 4 and word[0].islower() and word not in _ATTRIBUTION_WORDS for word in _plain_words(rest)
+        len(word) >= _MIN_ATTRIBUTION_WORD_CHARS and word[0].islower() and word not in _ATTRIBUTION_WORDS
+        for word in _plain_words(rest)
     )
 
 
@@ -741,7 +760,7 @@ def _phone_line(line: str) -> bool:
     """电话那一行：写着 Tel、电话这些字、带着号码的，整行差不多都是号码的（+86 21 0000 0000），
     或者名字加号码（Lin Hao/13800000000：一串 7 位以上的数，别的只有两三个大写开头的词）。"""
     digits = sum(char.isdigit() for char in line)
-    if digits < 6:
+    if digits < _MIN_PHONE_DIGITS:
         return False
     label = _CONTACT_PREFIX.match(line)
     if label and not _phone_label(
@@ -753,10 +772,14 @@ def _phone_line(line: str) -> bool:
     if _PHONE_WORD.search(line):
         return True
     compact = "".join(line.split())
-    if digits >= 0.6 * len(compact) or _PLUS_NUMBER.search(line):
+    if digits >= _MIN_PHONE_DIGIT_RATIO * len(compact) or _PLUS_NUMBER.search(line):
         return True
     words = _plain_words(line)
-    return bool(_LONG_NUMBER.search(line)) and 0 < len(words) <= 3 and all(word[0].isupper() for word in words)
+    return (
+        bool(_LONG_NUMBER.search(line))
+        and 0 < len(words) <= _MAX_PHONE_NAME_WORDS
+        and all(word[0].isupper() for word in words)
+    )
 
 
 _LONG_NUMBER = re.compile(r"(?<!\d)\d{7,}(?!\d)")
@@ -781,13 +804,13 @@ def _sentence_like(line: str, *, comma: bool = True, loose: bool = False, speech
         spoken = _ZH_STREET_SPEECH.sub("", spoken)
     # 会、要、将：长一点的一行里有，或者开头就是（D96 第 35 条：“要退货”不是名字，名字很少这样开头）。名字加职位不看这一条
     if speech != "off" and _ZH_MAYBE_SPEECH.search(spoken) and not _zh_name_and_title(line):
-        if _ZH_MAYBE_SPEECH.match(spoken.lstrip()) or len(_CJK.findall(line)) > 3:
+        if _ZH_MAYBE_SPEECH.match(spoken.lstrip()) or len(_CJK.findall(line)) > _MAX_SHORT_NAME_CHARS:
             return True
     words = _plain_words(line)
     content = sum(
         1 for word in words if word[0].islower() and word not in _CONNECTIVES and word.lower() not in _SIGNATURE_WORDS
     )
-    return len(words) >= 2 and content >= (2 if loose else 1)
+    return len(words) >= _MIN_PROSE_WORDS and content >= (2 if loose else 1)
 
 
 # 写着公司、职位、部门字样的一行（D101）
@@ -899,7 +922,7 @@ def _signature_piece(piece: str) -> bool:
     （D96 审阅第 3 条：“Sales Manager | 138 0000 0000”是签名）。"""
     if not _signature_line(piece):
         return False
-    if sum(char.isdigit() for char in piece) < 6 or not any(char.isalpha() for char in piece):
+    if sum(char.isdigit() for char in piece) < _MIN_PHONE_DIGITS or not any(char.isalpha() for char in piece):
         return True
     return bool(_CONTACT_PREFIX.match(piece) or _PHONE_WORD.search(piece) or _EMAIL.search(piece) or _URL.search(piece))
 
@@ -910,12 +933,12 @@ def _title_line(line: str) -> bool:
     if zh:
         head = _without_tail(line)
         title = _ZH_TITLE.search(head)
-        if title is None or len(zh) > 12 or _ZH_TITLE_VERB.search(head):
+        if title is None or len(zh) > _MAX_CJK_TITLE_CHARS or _ZH_TITLE_VERB.search(head):
             return False
         # 结尾只是一个“总”的（李总、销售副总），整行要短（D96 第 42 条：“大货价格再问一下李总”是正文）
         return title.group(0) != "总" or len(zh) <= _ZH_ZONG_CHARS
     words = [word.lower() for word in _plain_words(line)]
-    return 0 < len(words) <= 8 and all(word in _TITLE_WORDS or word in _CONNECTIVES for word in words)
+    return 0 < len(words) <= _MAX_TITLE_WORDS and all(word in _TITLE_WORDS or word in _CONNECTIVES for word in words)
 
 
 def _without_tail(line: str) -> str:
@@ -1009,7 +1032,11 @@ def _contact_only(line: str) -> bool:
     compact = "".join(rest.split())
     digits = sum(char.isdigit() for char in compact)
     letters = sum(char.isalpha() for char in compact)  # ext、转这类，最多几个：“明天打我手机 139…”不是一行号码
-    return digits >= 6 and digits >= 0.6 * len(compact) and letters <= 4
+    return (
+        digits >= _MIN_PHONE_DIGITS
+        and digits >= _MIN_PHONE_DIGIT_RATIO * len(compact)
+        and letters <= _MAX_PHONE_LABEL_LETTERS
+    )
 
 
 def _signature_line(line: str) -> bool:
@@ -1061,9 +1088,9 @@ def _name_line(line: str) -> bool:
         return False
     zh = len(_CJK.findall(line))
     latin = [word for word in words if not _CJK.match(word)]
-    if zh > _ZH_NAME_CHARS or (zh and not latin and zh < 2):
+    if zh > _ZH_NAME_CHARS or (zh and not latin and zh < _MIN_CJK_NAME_CHARS):
         return False
-    return len(words) <= 6
+    return len(words) <= _MAX_SIGNER_WORDS
 
 
 def _title_case_line(line: str) -> bool:
@@ -1593,11 +1620,11 @@ def _sender_mark(sender: Address) -> re.Pattern[str] | None:
     display = (sender.name or "").strip()
     words = [word for word in _NAME_WORDS.split(display) if word]
     if display:
-        names |= {display, *(word for word in words if len(word) >= 2)}
+        names |= {display, *(word for word in words if len(word) >= _MIN_SENDER_WORD_CHARS)}
     if len(words) >= _INITIALS_MIN and all(word[0].isascii() and word[0].isalpha() for word in words):
         names.add("".join(word[0].upper() for word in words))
     local = sender.addr.split("@", 1)[0]
-    if len(local) >= 3:
+    if len(local) >= _MIN_MAILBOX_CHARS:
         names.add(local)
     if not names:
         return None
@@ -1670,14 +1697,18 @@ def _header_author(line: str) -> str | None:
         for word in reversed(
             [word for word in _NAME_SPLIT.split(head[: address.start()].rstrip(" \t(（\"'“")) if word]
         ):
-            if len(words) == 4 or any(char.isdigit() for char in word) or word.lower() in _NOT_AUTHOR_WORDS:
+            if (
+                len(words) == _MAX_ATTRIBUTION_WORDS
+                or any(char.isdigit() for char in word)
+                or word.lower() in _NOT_AUTHOR_WORDS
+            ):
                 break
             words.insert(0, word)
         return " ".join([*words, address.group(0)])
     tail = re.split(r"[,，]", head)[-1].strip()
     if (
         tail
-        and len(tail) <= 40
+        and len(tail) <= _MAX_AUTHOR_CHARS
         and not any(char.isdigit() for char in tail)
         and not _ATTRIBUTION_START.match(f"{tail} ")
     ):

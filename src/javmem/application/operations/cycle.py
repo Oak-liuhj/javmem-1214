@@ -106,6 +106,9 @@ from javmem.shared.runtime.config import TEST, ConfigError, Library, Settings
 from javmem.shared.runtime.timeutil import iso, parse_aware
 from javmem.shared.runtime.usage import TokenLedger
 
+_FIRST_RETRY = 2
+
+
 EXIT_OK, EXIT_ATTENTION, EXIT_CONFIG, EXIT_BUSY, EXIT_STOPPED, EXIT_RUNTIME = 0, 1, 2, 3, 4, 5
 STOP_NOW = frozenset({EXIT_CONFIG, EXIT_BUSY, EXIT_RUNTIME})
 FORMAT = "javmem-cycle/1"
@@ -408,7 +411,7 @@ def schedule_retry() -> int | None:
     if not _RETRY_NUMBER.fullmatch(text):
         return None
     number = int(text)
-    return number if number >= 2 else None
+    return number if number >= _FIRST_RETRY else None
 
 
 def _before_just_ran(status: dict[str, object], library: str, program: Path, now: datetime) -> datetime | None:

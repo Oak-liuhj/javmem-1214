@@ -56,6 +56,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from javmem.domain.language.names import MIN_NAME_CHARS
 from javmem.evaluation.drill.common import (
     EMBEDDING_PASS,
     EXIT_CANNOT,
@@ -80,6 +81,9 @@ from javmem.evaluation.drill.common import (
     token_rows,
 )
 from javmem.shared.runtime.config import TEST, ConfigError, Settings
+
+_MIN_ASCII_PROBE_CHARS = 4
+
 
 FORMAT = "javmem-drill-delete/1"
 SAMPLES = 30
@@ -596,7 +600,12 @@ def record_before(data: Path, library: str, packet: str, settings: Settings) -> 
             header_names = []
         for name, entity in [*found, *((one, "") for one in header_names)]:
             clean = name.strip()
-            if len(clean) < 2 or clean in other_aliases or clean in names or _elsewhere(clean, corpus, config):
+            if (
+                len(clean) < MIN_NAME_CHARS
+                or clean in other_aliases
+                or clean in names
+                or _elsewhere(clean, corpus, config)
+            ):
                 continue
             names.append(clean)
             if entity:
@@ -768,7 +777,7 @@ def probe_queries(before: Before, settings: Settings, *, today: date) -> dict[st
         asks.append(("raw_search", {"query": "".join(sentence.split())[:40], "limit": 20}))
         asks.append(("memory_search", {"query": sentence[:40], "limit": 20}))
     for name in before.names:
-        if len("".join(name.split())) >= 2:
+        if len("".join(name.split())) >= MIN_NAME_CHARS:
             asks.append(("raw_search", {"query": "".join(name.split()), "limit": 20}))
         asks.append(("memory_search", {"query": name, "limit": 20}))
         asks.append(("entity_card", {"entity": name}))
@@ -1503,7 +1512,7 @@ def check_stage(
 
 def _byte_names(names: Sequence[str]) -> list[str]:
     """拿去逐字节搜的名字：全是英文字母、数字又不到 4 个字的不搜（二进制、JSON 的键里碰上的太多），查询接口那一层照样问。"""
-    return [name for name in names if not (name.isascii() and len(name) < 4)]
+    return [name for name in names if not (name.isascii() and len(name) < _MIN_ASCII_PROBE_CHARS)]
 
 
 # ---------- 说一遍 ----------

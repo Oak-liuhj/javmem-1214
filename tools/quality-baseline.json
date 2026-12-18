@@ -21,7 +21,7 @@
   },
   "src/javmem/application/comparison/export.py": {
     "C901": 1,
-    "D103": 5,
+    "D103": 4,
     "arg-type": 1
   },
   "src/javmem/application/comparison/graph.py": {
@@ -77,10 +77,8 @@
     "arg-type": 1
   },
   "src/javmem/application/extraction/prea.py": {
-    "C901": 1,
     "D102": 1,
-    "D107": 1,
-    "assignment": 1
+    "D107": 1
   },
   "src/javmem/application/extraction/preb.py": {
     "C901": 4,
@@ -172,9 +170,9 @@
     "D101": 1,
     "D102": 1,
     "arg-type": 8,
-    "assignment": 5,
+    "assignment": 4,
     "attr-defined": 2,
-    "index": 6,
+    "index": 2,
     "misc": 1,
     "return-value": 2
   },
@@ -390,12 +388,9 @@
     "D103": 1
   },
   "src/javmem/domain/extraction/merge.py": {
-    "C901": 3,
-    "D102": 5,
-    "D103": 5,
-    "assignment": 1,
-    "operator": 1,
-    "truthy-function": 1
+    "C901": 2,
+    "D102": 2,
+    "D103": 5
   },
   "src/javmem/domain/extraction/normalize.py": {
     "C901": 5,

@@ -255,6 +255,21 @@ def test_narrow_picks_the_matching_block() -> None:
     assert whole and found == ["p#1.1.1", "p#1.2.1"]
 
 
+def test_evidence_keeps_source_order_and_removes_duplicates_across_blocks() -> None:
+    sentences = {"a": "东岸证券", "b": "明天开会", "c": "东岸证券开户"}
+    blocks = [
+        {"sids": ["a", "b", "c"], "text": "东岸证券开户"},
+        {"sids": ["c"], "text": "东岸证券开户"},
+    ]
+    # 最后一条得分最高，但证据按原句顺序呈现，同一句只引用一次。
+    assert narrow("东岸证券开户", blocks, ["东岸证券"], sentences) == (["a", "c"], False)
+
+
+def test_evidence_keeps_the_block_when_sentence_text_is_unavailable() -> None:
+    blocks = [{"sids": ["a", "b", "c"], "text": "东岸证券开户"}]
+    assert narrow("东岸证券开户", blocks, ["东岸证券"], {}) == (["a", "b", "c"], False)
+
+
 def test_when_text_day_or_minute() -> None:
     from datetime import UTC, datetime
 

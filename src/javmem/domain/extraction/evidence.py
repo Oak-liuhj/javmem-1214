@@ -7,6 +7,11 @@ import unicodedata
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
+from javmem.shared.runtime.timeutil import MAX_HOUR, MAX_MINUTE, MAX_MONTH, MAX_UTC_OFFSET_HOURS
+
+_MAX_TIMESTAMP_CHARS = 40
+
+
 QUOTE_MARKS = str.maketrans(
     {"“": '"', "”": '"', "„": '"', "‟": '"', "″": '"', "〃": '"', "‘": "'", "’": "'", "‚": "'", "‛": "'", "′": "'"}
 )
@@ -99,7 +104,7 @@ class Occurred:
 
 def parse_occurred(value: object) -> Occurred | None:
     """解析模型日期，保留精度与时区，格式错误时返回空值。"""
-    if not isinstance(value, str) or len(value) > 40:
+    if not isinstance(value, str) or len(value) > _MAX_TIMESTAMP_CHARS:
         return None
     match = _OCCURRED.fullmatch(value.strip())
     if match is None:
@@ -110,7 +115,7 @@ def parse_occurred(value: object) -> Occurred | None:
     if not match["m"]:
         return Occurred("year", year)
     month = int(match["m"])
-    if not 1 <= month <= 12:
+    if not 1 <= month <= MAX_MONTH:
         return None
     if not match["d"]:
         return Occurred("month", year, month)
@@ -125,7 +130,7 @@ def parse_occurred(value: object) -> Occurred | None:
 def _parse_minute(match: re.Match[str], year: int, month: int, day: int) -> Occurred | None:
     """校验时分及时区偏移，避免把无效时间当作只有日期的证据。"""
     hour, minute = int(match["H"]), int(match["M"])
-    if hour > 23 or minute > 59:
+    if hour > MAX_HOUR or minute > MAX_MINUTE:
         return None
     offset = None
     if match["tz"]:
@@ -134,7 +139,7 @@ def _parse_minute(match: re.Match[str], year: int, month: int, day: int) -> Occu
             offset = timedelta(0)
         else:
             digits = tz[1:].replace(":", "")
-            if int(digits[:2]) > 14 or int(digits[2:]) > 59:
+            if int(digits[:2]) > MAX_UTC_OFFSET_HOURS or int(digits[2:]) > MAX_MINUTE:
                 return None
             offset = (-1 if tz[0] == "-" else 1) * timedelta(hours=int(digits[:2]), minutes=int(digits[2:]))
     return Occurred("minute", year, month, day, hour, minute, offset=offset)

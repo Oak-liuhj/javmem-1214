@@ -4,6 +4,24 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
+MONTHS_PER_QUARTER = 3
+QUARTERS_PER_YEAR = 4
+MONTHS_PER_YEAR = MONTHS_PER_QUARTER * QUARTERS_PER_YEAR
+
+# 月份实际天数仍由 date 校验。
+MAX_MONTH = MONTHS_PER_YEAR
+MAX_DAY = 31
+MAX_HOUR = 23
+MAX_MINUTE = 59
+MAX_UTC_OFFSET_HOURS = 14
+SECONDS_PER_DAY = 86_400
+
+
+def shift_month(year: int, month: int, delta: int) -> tuple[int, int]:
+    """月份从 1 开始，按月偏移并跨年进退，日期范围由调用方校验。"""
+    year_delta, month_index = divmod(month - 1 + delta, MONTHS_PER_YEAR)
+    return year + year_delta, month_index + 1
+
 
 def parse_aware(value: object) -> datetime | None:
     """解析带时区的 ISO 8601。不是文本、格式不对、没带时区，都返回 None。"""

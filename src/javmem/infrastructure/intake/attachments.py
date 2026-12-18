@@ -76,6 +76,10 @@ from javmem.domain.intake.packet.render import clean_text
 from javmem.infrastructure.intake.textconv import decode_bytes, html_to_text
 from javmem.shared.runtime.config import ConfigError
 
+_ENCRYPTION_ENTRY_BYTES = 67
+_EXCEL_INTEGER_LIMIT = 1e15
+
+
 MAX_FILE_BYTES = 20 * 1024 * 1024  # 文件超过 20 MB 不打开
 MAX_TEXT_CHARS = 20_000  # 转出来的文字最多收这么多字，和规范第 2 节原话的 2 万字一样
 PDF_SECONDS = 60  # 一个 PDF 最多读这么久。平常的几十页报告几秒就读完了
@@ -348,7 +352,7 @@ def _encrypted_ooxml(data: bytes) -> bool:
     start = 0
     while (found := data.find(_ENCRYPTED_ENTRY, start)) >= 0:
         entry = data[found : found + 67]
-        if found % 128 == 0 and len(entry) == 67 and entry[64:67] == b"\x22\x00\x02":
+        if found % 128 == 0 and len(entry) == _ENCRYPTION_ENTRY_BYTES and entry[64:67] == b"\x22\x00\x02":
             return True
         start = found + 1
     return False
@@ -427,7 +431,7 @@ def _cell(value: object) -> str:
     if isinstance(value, bool):
         return "TRUE" if value else "FALSE"
     if isinstance(value, float):
-        if math.isfinite(value) and value == int(value) and abs(value) < 1e15:
+        if math.isfinite(value) and value == int(value) and abs(value) < _EXCEL_INTEGER_LIMIT:
             return str(int(value))
         return format(value, ".15g")
     if isinstance(value, _datetime.datetime):

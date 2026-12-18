@@ -39,6 +39,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
+from http import HTTPStatus
 from typing import TYPE_CHECKING
 from urllib.parse import urlsplit
 
@@ -62,6 +63,13 @@ from javmem.infrastructure.models.llm import (
 )
 from javmem.infrastructure.models.llm import ENV_PROXY_URL as ENV_LLM_PROXY_URL
 from javmem.shared.runtime.config import ConfigError
+
+_CLIENT_CLOSED_REQUEST = 499  # 代理在客户端提前断开时返回的非标准状态码
+
+_MAX_TIMEOUT_SECONDS = 3600
+_MIN_OUTPUT_TOKENS = 1024
+_MAX_OUTPUT_TOKENS = 128000
+
 
 if TYPE_CHECKING:  # 只给类型检查看：SDK 是可选依赖，真调时才 import
     import httpx2
@@ -106,8 +114,8 @@ def _float(env: Mapping[str, str], name: str, default: float) -> float:
         value = float(text)
     except ValueError:
         raise ConfigError(f"{name} 要写成秒数") from None
-    if not 1 <= value <= 3600:
-        raise ConfigError(f"{name} 要在 1 到 3600 秒之间")
+    if not 1 <= value <= _MAX_TIMEOUT_SECONDS:
+        raise ConfigError(f"{name} 要在 1 到 {_MAX_TIMEOUT_SECONDS} 秒之间")
     return value
 
 
@@ -158,8 +166,8 @@ class SoftSettings:
             tokens = int(tokens_text) if tokens_text else DEFAULT_MAX_OUTPUT_TOKENS
         except ValueError:
             raise ConfigError(f"{ENV_MAX_OUTPUT_TOKENS} 要写成整数") from None
-        if not 1024 <= tokens <= 128000:
-            raise ConfigError(f"{ENV_MAX_OUTPUT_TOKENS} 要在 1024 到 128000 之间")
+        if not _MIN_OUTPUT_TOKENS <= tokens <= _MAX_OUTPUT_TOKENS:
+            raise ConfigError(f"{ENV_MAX_OUTPUT_TOKENS} 要在 {_MIN_OUTPUT_TOKENS} 到 {_MAX_OUTPUT_TOKENS} 之间")
         return cls(
             base_url.rstrip("/"), model, api_key, effort, proxy, _float(env, ENV_TIMEOUT, DEFAULT_TIMEOUT), tokens
         )
@@ -317,7 +325,10 @@ def model_error(error: BaseException, *, proxied: bool = False) -> ModelError:
     if isinstance(error, (anthropic.RequestTooLargeError, anthropic.ContentTooLargeError)):
         return ModelError(TOO_LONG, detail)
     if isinstance(error, anthropic.APIStatusError):
-        if status is not None and (status >= 500 or status in (408, 409, 499)):  # SDK 自己也重试这几种
+        if status is not None and (
+            status >= HTTPStatus.INTERNAL_SERVER_ERROR
+            or status in (HTTPStatus.REQUEST_TIMEOUT, HTTPStatus.CONFLICT, _CLIENT_CLOSED_REQUEST)
+        ):  # SDK 自己也重试这几种
             return ModelError(SERVER, detail)
         if _error_type(error) in ("billing_error", "insufficient_credits", "credit_balance_too_low"):
             return ModelError(QUOTA, detail)

@@ -22,6 +22,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from javmem.application.comparison.checkup import MAX_WEEKLY_SAMPLES
+
 if TYPE_CHECKING:
     from javmem.application.comparison.run import WindowGraph
     from javmem.domain.comparison.common import Side
@@ -42,6 +44,8 @@ from javmem.infrastructure.storage.ledger import LedgerError
 from javmem.shared.runtime.config import ConfigError, Settings
 from javmem.shared.runtime.paths import inside_repo
 from javmem.shared.runtime.usage import TokenLedger
+
+_MAX_PARALLELISM = 4
 
 EXIT_OK = 0
 EXIT_ATTENTION = 1  # 有抽不成的窗口、停下了、拦下了往外的连接
@@ -118,8 +122,8 @@ def run(args: argparse.Namespace, settings: Settings, out: Callable[[str], None]
         if args.side_command in ("compare", "checkup") and inside_repo(Path(args.out)):
             out("比不了：--out 在仓库里。结果里有名字和句子编号，要放仓库外")
             return EXIT_INPUT
-        if args.side_command == "run" and not 1 <= args.parallel <= 4:
-            out("--parallel 要在 1 到 4 之间")
+        if args.side_command == "run" and not 1 <= args.parallel <= _MAX_PARALLELISM:
+            out(f"--parallel 要在 1 到 {_MAX_PARALLELISM} 之间")
             return EXIT_INPUT
     except ConfigError as error:
         out(f"配置不对：{error}")
@@ -367,8 +371,8 @@ def _pick(args: argparse.Namespace, settings: Settings, store: SideStore, out: C
         out("--since、--until 要带时区，--since 要早于 --until")
         return EXIT_INPUT
     count = args.count if args.count is not None else SidePlan.from_env().weekly_count
-    if not 1 <= count <= 200:
-        out("--count 要在 1 到 200 之间")
+    if not 1 <= count <= MAX_WEEKLY_SAMPLES:
+        out(f"--count 要在 1 到 {MAX_WEEKLY_SAMPLES} 之间")
         return EXIT_INPUT
     pool = candidates(settings.library(args.library).db_path, store, since, until)
     chosen = pick(pool, count, args.seed)

@@ -43,6 +43,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from javmem.domain.language.names import MIN_NAME_CHARS
 from javmem.evaluation.drill.common import (
     EXIT_CANNOT,
     EXIT_FAIL,
@@ -1055,7 +1056,7 @@ def _foreign_names(conn: sqlite3.Connection, packet: str, owner: set[str]) -> li
         if not any(name in raw for name in names):
             canonical = conn.execute("SELECT canonical_name FROM entities WHERE entity_id = ?", (entity_id,)).fetchone()
             found.add(str(canonical[0]) if canonical else entity_id)
-    known = {name for names in names_of.values() for name in names if len(name) >= 2 and name not in owner}
+    known = {name for names in names_of.values() for name in names if len(name) >= MIN_NAME_CHARS and name not in owner}
     texts = [
         str(row[0] or "")
         for row in conn.execute(

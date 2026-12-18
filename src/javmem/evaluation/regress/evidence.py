@@ -40,6 +40,10 @@ from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+_MIN_TRUNCATED_CONTEXT_CHARS = 40
+_SOURCE_FIELDS = 2
+
+
 BUDGETS = (5000, 1500)
 PAGE_LIMIT = 50
 PAGE_CHARS = 6000
@@ -89,7 +93,7 @@ def fill(items: Sequence[Item], budget: int) -> list[Item]:
             break
         text = item.text
         if len(text) > room:
-            if room < 40:
+            if room < _MIN_TRUNCATED_CONTEXT_CHARS:
                 break
             out.append(replace(item, text=text[: room - 1] + "…"))
             break
@@ -164,7 +168,7 @@ class Sentences:
     def resolve(self, source: str) -> list[str]:
         """一条出处 → 对上的原句编号（对不上的是空的）。"""
         parts = _SOURCE_SPLIT.split(source.strip(), maxsplit=1)
-        if len(parts) != 2:
+        if len(parts) != _SOURCE_FIELDS:
             return []
         packet_id = parts[0].strip()
         quote = _no_ws(_LINE_PREFIX.sub("", _norm_ws(parts[1])))

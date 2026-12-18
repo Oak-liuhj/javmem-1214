@@ -61,6 +61,9 @@ from javmem.domain.intake.sources import DEFAULT_DOMAINS, SOURCE_ID, Registry, l
 from javmem.shared.runtime.config import PROD, ConfigError, Settings
 from javmem.shared.runtime.yamlio import load_yaml
 
+_MIN_ASCII_LETTERS = 3
+
+
 PENDING_FILE = "sources-pending.json"  # 数据目录 logs/ 下
 PENDING_FORMAT = "javmem-sources-pending/1"
 GENERAL = "general"
@@ -383,7 +386,7 @@ def zone_from_name(name: str) -> str:
     text = unicodedata.normalize("NFKC", name)
     letters = [char for char in text if unicodedata.category(char)[0] in "LN"]
     ascii_letters = [char for char in letters if char.isascii()]
-    if len(ascii_letters) < 3 or len(ascii_letters) * 2 < len(letters):
+    if len(ascii_letters) < _MIN_ASCII_LETTERS or len(ascii_letters) * 2 < len(letters):
         return ""
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
 

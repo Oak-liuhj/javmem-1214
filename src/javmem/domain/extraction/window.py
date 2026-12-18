@@ -45,6 +45,9 @@ from javmem.domain.extraction.normalize import (
     quote_body,
 )
 
+_MIN_QUOTED_CONTEXT_CHARS = 2
+
+
 L2_VERSION = "l2-v4"
 
 CLIP_TAIL = "tail"  # 只留了后面一段，前面加 …
@@ -279,7 +282,7 @@ class _Assembler:
             line = item.line
             if line.kind == QUOTED:
                 body = quote_body(line.text)
-                if len(body) < 2 or body in self.seen:
+                if len(body) < _MIN_QUOTED_CONTEXT_CHARS or body in self.seen:
                     continue
             if context or not line.target:
                 self.contexts += 1

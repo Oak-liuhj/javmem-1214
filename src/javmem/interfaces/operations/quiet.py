@@ -14,6 +14,9 @@ import subprocess
 import sys
 from datetime import datetime
 
+_LOG_OPTION_FIELDS = 2
+
+
 MAX_BYTES = 1024 * 1024
 KEEP_BYTES = 256 * 1024
 CANNOT_START = 127
@@ -45,7 +48,7 @@ def _note(handle: object, text: str) -> None:
 def main(argv: list[str] | None = None) -> int:
     args = list(sys.argv[1:] if argv is None else argv)
     log: str | None = None
-    if len(args) >= 2 and args[0] == "--log":
+    if len(args) >= _LOG_OPTION_FIELDS and args[0] == "--log":
         log, args = args[1], args[2:]
     if args[:1] == ["--"]:
         args = args[1:]

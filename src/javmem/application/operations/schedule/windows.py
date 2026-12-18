@@ -33,6 +33,9 @@ from xml.sax.saxutils import escape
 from javmem.application.operations.schedule.plan import DAILY, LOGON, WEEKDAYS, WEEKLY, Task, Trigger
 from javmem.infrastructure.operations.proc import powershell_exe
 
+_MIN_TASK_YEAR = 2000
+
+
 SOURCE = "javmem-schedule"
 TASK_NS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 TASK_CREATE_OR_UPDATE = 6
@@ -240,7 +243,7 @@ def _moment(text: object) -> datetime | None:
         moment = datetime.fromisoformat(text)
     except ValueError:
         return None
-    if moment.year < 2000:
+    if moment.year < _MIN_TASK_YEAR:
         return None
     return moment.astimezone()
 

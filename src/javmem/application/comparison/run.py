@@ -57,7 +57,7 @@ class RunResult:
     stopped: str | None = None
 
 
-class _Stop(Exception):
+class _ComparisonStoppedError(Exception):
     pass
 
 
@@ -109,7 +109,7 @@ async def run_packet(
     for episode in episodes:  # 窗口编号里没有版本：还记在上一版的组里的，先扫一遍，不建空的新组
         found = store.window(episode.window_id)
         if found is not None and found.group_id != episode.group_id:
-            raise _Stop(f"{episode.window_id} 还记在上一版的组里：先 javmem side sweep 把上一版删了")
+            raise _ComparisonStoppedError(f"{episode.window_id} 还记在上一版的组里：先 javmem side sweep 把上一版删了")
     await _restart_if_changed(episodes, store, graph, out)
     store.start_group(first)
     for episode in episodes:
@@ -124,9 +124,9 @@ async def run_packet(
             if row is None or row.status != "todo":
                 continue
             if deadline is not None and time.monotonic() > deadline:
-                raise _Stop("到了 --max-minutes，不再开始新的窗口")
+                raise _ComparisonStoppedError("到了 --max-minutes，不再开始新的窗口")
             if stop is not None and stop.is_set():
-                raise _Stop("别的包停下了，这个包也不再开始新的窗口")
+                raise _ComparisonStoppedError("别的包停下了，这个包也不再开始新的窗口")
             found = await graph.find_episode(episode.group_id, episode.window_id)
             if found is not None:
                 store.finish_window(episode.window_id, "done", episode_uuid=found)
@@ -142,7 +142,9 @@ async def run_packet(
             except SideFormatError as error:
                 if await _discard_if_saved(episode, store, graph):
                     dropped = True
-                    raise _Stop(f"{episode.window_id} 出了错却已经存进体检库：这一组整组删了，下次重跑") from None
+                    raise _ComparisonStoppedError(
+                        f"{episode.window_id} 出了错却已经存进体检库：这一组整组删了，下次重跑"
+                    ) from None
                 seconds = time.monotonic() - started
                 store.finish_window(episode.window_id, "failed", reason="format", step=error.prompt, seconds=seconds)
                 report.failures.append((episode.window_id, error.prompt))
@@ -150,7 +152,7 @@ async def run_packet(
                 out(f"{episode.window_id}：抽不成（{error.prompt}，重问以后格式还是不对），{seconds:.0f} 秒")
                 failures_in_a_row += 1
                 if failures_in_a_row >= STOP_AFTER_FAILURES:
-                    raise _Stop(f"连着 {STOP_AFTER_FAILURES} 个窗口抽不成，停下") from None
+                    raise _ComparisonStoppedError(f"连着 {STOP_AFTER_FAILURES} 个窗口抽不成，停下") from None
                 continue
             except SideTransportError:
                 # 我们的客户端连不上、Graphiti 却存了（它哪一步吞了错）：存进去的不可信，整组删
@@ -202,7 +204,7 @@ async def run_packets(
                         packet, store, graph, retry_failed=retry_failed, deadline=deadline, stop=stop, out=out
                     )
                 )
-            except _Stop as error:
+            except _ComparisonStoppedError as error:
                 result.stopped = result.stopped or str(error)
                 stop.set()
             except SideTransportError as error:

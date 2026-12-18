@@ -55,6 +55,10 @@ import yaml
 from javmem.shared.runtime.config import ConfigError
 from javmem.shared.runtime.yamlio import load_yaml
 
+GROUPS_VERSION = 2
+_MIN_GROUP_NAMES = 2
+
+
 ENTITY_TYPES = ("人", "公司或机构", "项目", "订单或合同", "地点", "资产")  # 和 L3 的一样（extract.ENTITY_TYPES）
 BOT = "Bot"  # 第七类实体（D13）：L3 现在的提示词还给不出这一类，名单里的写法 L5 改成它
 LEDGER_TYPES = (*ENTITY_TYPES, BOT)  # 账本里实体的类型
@@ -171,12 +175,12 @@ class Lexicon:
     def group_of(self, name: str, entity_type: str, partitions: Collection[str]) -> AliasGroup | None:
         """L3 给的名字对到哪一组（第二版才有）：名字是组里的一个，或者按斜杠、竖线、括号拆开以后每一段都是这一组的；
         L3 给的类型是组的类型或者 from_types；窗口的分区都在这一组算数的分区里。"""
-        if self.version < 2:
+        if self.version < GROUPS_VERSION:
             return None
         found = self.group_by_key(_name_key(name), entity_type)
         if found is None:
             keys = [key for key in (_name_key(piece) for piece in _PIECES.split(name)) if key]
-            if len(keys) >= 2:
+            if len(keys) >= _MIN_GROUP_NAMES:
                 every = {self._groups.get((entity_type, key)) for key in keys}
                 if len(every) == 1 and None not in every:
                     found = self.groups[every.pop()]  # type: ignore[index]
@@ -190,7 +194,7 @@ class Lexicon:
     def bot_of(self, name: str, mention: str, entity_type: str, speakers: Iterable[str]) -> BotEntry | None:
         """L3 给的名字是不是名单里的 Bot（第二版才有）。名单里的写法 L3 给什么类型都算；plain 的写法只在 L3 标成 Bot、
         或者窗口里这个 Bot 就是说话人时才算。名字对不上的，写法（mention）不是 plain 的也算。"""
-        if self.version < 2 or not self.bots:
+        if self.version < GROUPS_VERSION or not self.bots:
             return None
         speaker_keys = {_name_key(speaker) for speaker in speakers}
         for text, plain_ok in ((name, True), (mention, False)):
@@ -209,7 +213,7 @@ class Lexicon:
     def not_entity(self, name: str) -> bool:
         """不建实体的名字（第二版才有）：比对写法一样的，去掉括号里的说明以后一样的；path_like 的话，像文件路径、
         带扩展名的文件名的（组里、Bot 名单里写了的让路）。"""
-        if self.version < 2:
+        if self.version < GROUPS_VERSION:
             return False
         key = _name_key(name)
         if key in self._not or _name_key(_PARENS.sub(" ", name)) in self._not:
@@ -242,7 +246,7 @@ class Lexicon:
         这里不放：不然一个它看不到的名字在不在别名表里，切出来不一样、答的跟着变，就能试出别名表里有没有它。words 那一项没有
         分区，照放，和这些不放的名字比对写法一样的除外。第一版的组不算主人配置里写的名字（规矩题 1 只认第二版），都不放。"""
         shown: list[str] = []
-        if self.version >= 2:
+        if self.version >= GROUPS_VERSION:
             shown += [group.standard for group in self.groups if self.group_seen_by(group, partitions)]
             shown += [bot.standard for bot in self.bots]
             named = [
@@ -260,7 +264,9 @@ class Lexicon:
         """L5 用到的那些（不算 words）的指纹：账本里记着写账时用的是哪一份，巡检比对。"""
         body = {
             "version": self.version,
-            "aliases": [[group_type, list(names)] for group_type, names in self.aliases] if self.version < 2 else [],
+            "aliases": [[group_type, list(names)] for group_type, names in self.aliases]
+            if self.version < GROUPS_VERSION
+            else [],
             "groups": [
                 [g.type, list(g.names), list(g.where) if g.where is not None else None, list(g.from_types)]
                 for g in self.groups
@@ -323,7 +329,7 @@ def _v1(data: Mapping[str, object]) -> Lexicon:
         if group["type"] not in ENTITY_TYPES:
             raise ConfigError(f"别名表的第 {number} 组的类型要是 {'、'.join(ENTITY_TYPES)} 之一")
         names = _names(group["names"], f"第 {number} 组的 names")
-        if len(names) < 2:
+        if len(names) < _MIN_GROUP_NAMES:
             raise ConfigError(f"别名表的第 {number} 组至少要有两个名字")
         groups.append((group["type"], names))
     words = _names(data.get("words") or [], "words")
@@ -381,7 +387,7 @@ def _parse_apart(value: object) -> list[Apart]:
         if not isinstance(item, dict) or set(item) != {"type", "names"} or item["type"] not in ENTITY_TYPES:
             raise ConfigError(f"别名表的{where}要写成 {{type: 类型, names: [名字, 名字]}}")
         names = _dedupe(_names(item["names"], f"{where}的 names"))
-        if len(names) < 2:
+        if len(names) < _MIN_GROUP_NAMES:
             raise ConfigError(f"别名表的{where}至少要有两个名字")
         found.append(Apart(item["type"], names, where))
     return found

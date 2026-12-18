@@ -60,6 +60,7 @@ from collections import Counter, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
+from http import HTTPStatus
 from importlib import resources
 from typing import Protocol
 
@@ -87,6 +88,10 @@ from javmem.infrastructure.models.llm import ModelReply, Usage, is_loopback
 from javmem.infrastructure.storage.store import ResultStore
 from javmem.shared.runtime.config import ConfigError
 from javmem.shared.runtime.usage import TokenLedger
+
+_LOCAL_TOKEN_FIELDS = 4
+_CASCADE_TOKEN_FIELDS = 6
+
 
 JUDGE_PROMPT_VERSION = "c1"
 JUDGE_PROMPT_SHA256 = "8081db409af8bfd63b72396ff30eef56ff38aabca1464bb48338652937bc1bc5"
@@ -157,7 +162,7 @@ def _http_kind(error: urllib.error.HTTPError) -> str:
     code = int(error.code or 0)
     body = ""
     try:
-        if code == 400:
+        if code == HTTPStatus.BAD_REQUEST:
             body = error.read(2048).decode("utf-8", "replace").lower()
     except Exception:  # noqa: BLE001 - 读不到回的那一段就当没说
         body = ""
@@ -166,9 +171,11 @@ def _http_kind(error: urllib.error.HTTPError) -> str:
             error.close()  # 回的那一段不要了，连接放掉
         except Exception:  # noqa: BLE001 - 关不上不碍事
             pass
-    if code == 413 or (code == 400 and any(word in body for word in _TOO_LONG_WORDS)):
+    if code == HTTPStatus.REQUEST_ENTITY_TOO_LARGE or (
+        code == HTTPStatus.BAD_REQUEST and any(word in body for word in _TOO_LONG_WORDS)
+    ):
         return TOO_LONG
-    if code in (408, 429) or code >= 500:
+    if code in (HTTPStatus.REQUEST_TIMEOUT, HTTPStatus.TOO_MANY_REQUESTS) or code >= HTTPStatus.INTERNAL_SERVER_ERROR:
         return TRANSIENT
     return CONFIG
 
@@ -293,12 +300,12 @@ class JudgeSpec:
     def parse(cls, token: str, version: str = JUDGE_PROMPT_VERSION) -> JudgeSpec:
         """token 的反过来。写法不对、版本认不得的报 ValueError。"""
         parts = token.split(",")
-        if len(parts) < 4 or parts[0] != version:
+        if len(parts) < _LOCAL_TOKEN_FIELDS or parts[0] != version:
             raise ValueError("认不得的判断 C 的设置")
         mode, local, low = parts[1], parts[2], float(parts[3])
-        if mode == LOCAL and len(parts) == 4:
+        if mode == LOCAL and len(parts) == _LOCAL_TOKEN_FIELDS:
             return cls(LOCAL, local, low, version=version)
-        if mode == CASCADE and len(parts) == 6:
+        if mode == CASCADE and len(parts) == _CASCADE_TOKEN_FIELDS:
             return cls(CASCADE, local, low, float(parts[4]), parts[5], version=version)
         raise ValueError("认不得的判断 C 的设置")
 

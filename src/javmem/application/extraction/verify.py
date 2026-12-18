@@ -59,7 +59,7 @@ import re
 import unicodedata
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import MAXYEAR, date, datetime, timedelta
 from decimal import Decimal
 from typing import TYPE_CHECKING
 
@@ -75,9 +75,17 @@ from javmem.domain.extraction.window import Window, WindowBlock, WindowLine
 from javmem.domain.governance.redaction import RedactionPattern
 from javmem.domain.language import clock as zh_clock
 from javmem.domain.language import numbers as zh_numbers
+from javmem.domain.language.grams import character_bigrams
 from javmem.domain.language.lexicon import EMPTY as EMPTY_LEXICON
 from javmem.domain.language.lexicon import Lexicon
 from javmem.infrastructure.storage.store import ResultStore
+from javmem.shared.runtime.timeutil import MAX_HOUR, MAX_MINUTE, MAX_MONTH, QUARTERS_PER_YEAR
+
+_MIN_RUN = 2
+_SHORT_YEAR_DIGITS = 2
+_MAX_AMOUNT = 1e21
+_MAX_SHORT_CLAIM_UNITS = 2
+
 
 if TYPE_CHECKING:
     from javmem.application.extraction.relcheck import RelationCheck
@@ -331,14 +339,14 @@ def _run_proofs(run: Sequence[EvidenceRef], needle: _Needle, note: str) -> list[
         if low < high:
             proofs.append(_proof(ref, ref.where[low - offset], ref.where[high - offset - 1] + 1, note))
         offset += len(ref.folded)
-    return proofs if len(proofs) >= 2 else None
+    return proofs if len(proofs) >= _MIN_RUN else None
 
 
 def _across(
     refs: dict[str, EvidenceRef], block_refs: Sequence[EvidenceRef], needle: _Needle, cited: EvidenceRef | None
 ) -> list[Proof] | None:
     """同一块里、连着的几句能当证据的拼起来才对得上。cited 给了的，拼出来的几句要有它引的那一句。"""
-    for size in range(2, _MAX_RUN + 1):
+    for size in range(_MIN_RUN, _MAX_RUN + 1):
         for start in range(0, len(block_refs) - size + 1):
             run = block_refs[start : start + size]
             if cited is not None and cited not in run:
@@ -634,7 +642,7 @@ def _date_matches(text: str, day0: date, spans: list[tuple[int, int]] | None = N
                 invalid = day is None
                 if day is not None:
                     found.append(day)
-                    if groups[3] is not None and int(groups[3]) <= 23 and int(groups[4]) <= 59:
+                    if groups[3] is not None and int(groups[3]) <= MAX_HOUR and int(groups[4]) <= MAX_MINUTE:
                         times.minutes.add((day, int(groups[3]), int(groups[4])))
             elif kind == "dmy":
                 first, second, year = int(groups[0]), int(groups[1]), int(groups[2])
@@ -646,7 +654,7 @@ def _date_matches(text: str, day0: date, spans: list[tuple[int, int]] | None = N
                 invalid = not found
             elif kind == "en_dmy":
                 month = _EN_MONTHS.get(groups[1][:3].title())
-                year = int(groups[2]) + (2000 if len(groups[2]) == 2 else 0)
+                year = int(groups[2]) + (2000 if len(groups[2]) == _SHORT_YEAR_DIGITS else 0)
                 day = valid_day(year, month, int(groups[0])) if month else None
                 invalid = day is None
                 found = [day] if day else []
@@ -661,7 +669,7 @@ def _date_matches(text: str, day0: date, spans: list[tuple[int, int]] | None = N
                     month, day_number, year_text = _EN_MONTHS.get(groups[0][:3].title()), int(groups[1]), groups[2]
                 else:
                     month, day_number, year_text = _EN_MONTHS.get(groups[1][:3].title()), int(groups[0]), groups[2]
-                if not month or not day_number or not 1 <= month <= 12:
+                if not month or not day_number or not 1 <= month <= MAX_MONTH:
                     invalid = kind == "cn_md"
                 else:
                     candidates = {int(year_text)} if year_text else ({anchor.year} if anchor.year else set()) | years
@@ -675,7 +683,7 @@ def _date_matches(text: str, day0: date, spans: list[tuple[int, int]] | None = N
 
             elif kind in ("cn_ym", "ym"):
                 month = _cn_or_int(groups[1])
-                if month and 1 <= month <= 12:
+                if month and 1 <= month <= MAX_MONTH:
                     times.add_month(int(groups[0]), month)
                     explicit = True
                 else:
@@ -692,7 +700,7 @@ def _date_matches(text: str, day0: date, spans: list[tuple[int, int]] | None = N
                 continue
             elif kind in ("cn_m", "en_m"):
                 month = _cn_or_int(groups[0]) if kind == "cn_m" else _EN_MONTHS.get(groups[0][:3].title())
-                if not month or not 1 <= month <= 12:
+                if not month or not 1 <= month <= MAX_MONTH:
                     times.invalid = kind == "cn_m"
                     results.append((kind, times, False))
                     continue
@@ -714,7 +722,7 @@ def _date_matches(text: str, day0: date, spans: list[tuple[int, int]] | None = N
                 invalid = not found
             elif kind == "q":
                 quarter = _cn_or_int(groups[0] or groups[1])
-                if quarter and 1 <= quarter <= 4:
+                if quarter and 1 <= quarter <= QUARTERS_PER_YEAR:
                     for year in {anchor.year} if anchor.year else {day0.year, day0.year + 1}:
                         times.add_quarter(year, quarter)
                     explicit = True
@@ -766,7 +774,7 @@ def _relative_dates(text: str, day0: date, times: Times) -> bool:
             year, month = _add_months(day0.year, day0.month, _MONTH_DELTA[word])
         else:
             year, month = _anchor(text, day0, match.start()).month or (day0.year, day0.month)
-        if not 1 <= year <= 9999:
+        if not 1 <= year <= MAXYEAR:
             continue
         times.add_month(year, month)
         edge = match["alone"] or (f"月{match['edge']}" if match["edge"] else None)
@@ -785,7 +793,7 @@ def _relative_dates(text: str, day0: date, times: Times) -> bool:
             continue
         anchor = _anchor(text, day0, match.start())
         year = anchor.year if anchor.year is not None else day0.year  # “明年年底”是明年的年底
-        if 1 <= year <= 9999:
+        if 1 <= year <= MAXYEAR:
             times.add_month(year, 12 if match.group(2) in ("年底", "年末") else 1)
     for match in _QUARTER_REL.finditer(text):
         explicit = True
@@ -1026,7 +1034,7 @@ def _scaled(number: str, unit: str | None) -> str | None:
         value = float(number.replace(",", "")) * factor
     except ValueError:
         return None
-    if not math.isfinite(value) or value > 1e21:
+    if not math.isfinite(value) or value > _MAX_AMOUNT:
         return None
     return str(int(value)) if value == int(value) else _canonical(f"{value:.6f}")
 
@@ -1403,7 +1411,7 @@ def has_hedge(text: str) -> bool:
 def _grams(text: str) -> set[str]:
     """比较两段话说的是不是一件事：汉字两个一组（一个字的也算一组），英文和数字一个词一个。"""
     cleaned = soft(text)
-    grams = {run[index : index + 2] for run in _CJK_RUN.findall(cleaned) for index in range(max(1, len(run) - 1))}
+    grams = {gram for run in _CJK_RUN.findall(cleaned) for gram in character_bigrams(run)}
     return grams | {word for word in _WORD.findall(cleaned) if word not in _STOPWORDS}
 
 
@@ -1589,7 +1597,7 @@ def _flipped(clause: str, claim: str, quote: str = "") -> str | None:
         content = text[: double.start()] + " " + text[double.end() :]
         if _about(content, fact):
             closest = _closest(content, fact)
-        elif len(_content_units(content)) <= 2 and text in soft(quote):
+        elif len(_content_units(content)) <= _MAX_SHORT_CLAIM_UNITS and text in soft(quote):
             closest = _fact_clauses(fact)  # “他不会不来的”这种很短的：看整条事实
         else:
             return None

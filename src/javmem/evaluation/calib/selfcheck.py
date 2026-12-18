@@ -39,7 +39,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar
 
+from javmem.domain.language.grams import character_bigrams
 from javmem.shared.runtime.config import Settings
+from javmem.shared.runtime.timeutil import MAX_DAY, MAX_MONTH
+
+_MIN_CODE_CHARS = 4
+
 
 EXIT_OK, EXIT_INPUT = 0, 2
 FORMAT = "javmem-selfcheck/1"
@@ -113,7 +118,7 @@ def _numbers(text: object) -> Counter[str]:
 
 def _grams(text: object) -> set[str]:
     folded = _fold(text)
-    return {folded[i : i + 2] for i in range(len(folded) - 1)} or ({folded} if folded else set())
+    return character_bigrams(folded)
 
 
 def _close(first: object, second: object) -> bool:
@@ -414,7 +419,11 @@ def claim_dates(content: object, occurred: object) -> set[tuple[int | None, int 
         for match in pattern.finditer(text):
             found.add(build(match))
         text = pattern.sub(" ", text)  # 认过的去掉，短的写法不再认一遍
-    return {one for one in found if (one[1] is None or 1 <= one[1] <= 12) and (one[2] is None or 1 <= one[2] <= 31)}
+    return {
+        one
+        for one in found
+        if (one[1] is None or 1 <= one[1] <= MAX_MONTH) and (one[2] is None or 1 <= one[2] <= MAX_DAY)
+    }
 
 
 def claim_codes(content: object) -> set[str]:
@@ -422,7 +431,7 @@ def claim_codes(content: object) -> set[str]:
     found = {
         match.group(0).upper().replace("-", "")
         for match in _CODE.finditer(text)
-        if sum(char.isalnum() for char in match.group(0)) >= 4
+        if sum(char.isalnum() for char in match.group(0)) >= _MIN_CODE_CHARS
     }
     found |= set(_LONG_NUMBER.findall(text))
     return found

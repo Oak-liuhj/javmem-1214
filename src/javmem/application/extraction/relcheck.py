@@ -101,6 +101,10 @@ from javmem.domain.extraction.window import Window
 from javmem.domain.intake.packet.model import ROLE_OWNER
 from javmem.domain.language.lexicon import BOT, EMPTY, Lexicon
 
+_MIN_COMPOUND_PARTS = 2
+_MAX_MENTION_GAP = 4
+
+
 RULES: dict[str, str] = {
     "R1": "关系：原句逐字可查（每条证据照事实的 G1 核，没过的证据去掉，一条都不剩才不收）",
     "R2": "关系：两头在原文里出现（证据、窗口别的行、主人、说话人自己、别名表和〔指〕认得、拼起来的每一段都在都算）",
@@ -412,7 +416,7 @@ def _aliases_present(entity: Mapping[str, object], kind: str, ctx: _Window, lexi
 def _pieces_present(name: str, ctx: _Window) -> bool:
     pieces = [fold(piece) for piece in _PIECES.split(name)]
     pieces = [piece for piece in pieces if piece]
-    return len(pieces) >= 2 and all(ctx.anywhere(piece) for piece in pieces)
+    return len(pieces) >= _MIN_COMPOUND_PARTS and all(ctx.anywhere(piece) for piece in pieces)
 
 
 def _end_present(
@@ -820,7 +824,7 @@ def _partial(pieces: Sequence[_Clause], at: int, ctx: _Window, stop: int, attach
     for low, high in clause.remaining:
         if low < after_word:
             continue
-        if mention_at >= 0 and high <= mention_at and mention_at - high <= 4:
+        if mention_at >= 0 and high <= mention_at and mention_at - high <= _MAX_MENTION_GAP:
             continue
         return True
     if at + 1 < len(pieces):

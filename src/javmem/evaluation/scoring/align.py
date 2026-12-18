@@ -22,8 +22,14 @@ from dataclasses import dataclass, field
 
 from javmem.domain.comparison.common import Entity, Side
 from javmem.domain.extraction.merge import name_key
-from javmem.domain.language.lexicon import Lexicon
+from javmem.domain.language.lexicon import GROUPS_VERSION, Lexicon
 from javmem.evaluation.scoring.gold import Gold
+
+_MIN_ALIAS_NAMES = 2
+_MIN_TABLE_COLUMNS = 2
+_MAX_ALIAS_CHARS = 60
+_MAX_INNER_ALIAS_CHARS = 20
+
 
 CANONICAL, TABLE_ALIAS, MENTION, BRIDGE = 0, 1, 2, 3
 _PIECES = re.compile(r"\s*[/／|｜]\s*|[()（）]")
@@ -40,7 +46,7 @@ def _key(text: str) -> str:
 def pieces(name: str) -> list[str]:
     """名字里拼在一起的几段：斜杠、竖线、括号隔开的。一段的不算。"""
     found = [one.strip() for one in _PIECES.split(name) if one and one.strip()]
-    return found if len(found) >= 2 else []
+    return found if len(found) >= _MIN_ALIAS_NAMES else []
 
 
 @dataclass
@@ -112,7 +118,7 @@ def _best(found: Mapping[str, int]) -> tuple[str, ...]:
 def lexicon_groups(lexicon: Lexicon, origin: str) -> list[tuple[str, tuple[str, ...]]]:
     """别名表里“是同一个”的几组：第一版的 aliases，第二版的组和 Bot 名单。"""
     out: list[tuple[str, tuple[str, ...]]] = []
-    if lexicon.version >= 2:
+    if lexicon.version >= GROUPS_VERSION:
         out += [(f"{origin} 第 {number + 1} 组", group.names) for number, group in enumerate(lexicon.groups)]
         out += [(f"{origin} 的 Bot 第 {number + 1} 个", bot.names) for number, bot in enumerate(lexicon.bots)]
     else:
@@ -138,23 +144,27 @@ def table_groups(text: str, origin: str) -> list[tuple[str, tuple[str, ...]]]:
             active = False
             continue
         cells = [cell.strip() for cell in found.group(1).split("|")]
-        if len(cells) >= 2 and cells[0] == "标准名" and "叫法" in cells[1]:
+        if len(cells) >= _MIN_TABLE_COLUMNS and cells[0] == "标准名" and "叫法" in cells[1]:
             active = True
             continue
-        if not active or len(cells) < 2 or set(cells[0]) <= set("-: "):
+        if not active or len(cells) < _MIN_TABLE_COLUMNS or set(cells[0]) <= set("-: "):
             continue
         number += 1
         names: list[str] = []
         for piece in [cells[0], *re.split(r"[、；;]", cells[1])]:
             piece = _PREFIX.sub("", piece.strip().strip("`"))
-            if not piece or re.search(r"[“”\"「」]", piece) or len(piece) > 60:
+            if not piece or re.search(r"[“”\"「」]", piece) or len(piece) > _MAX_ALIAS_CHARS:
                 continue
             names.append(piece)
             outer = _NOTE.sub("", piece).strip()
             if outer and outer != piece:
                 names.append(outer)
             inner = [one.strip("（）() ") for one in _NOTE.findall(piece)]
-            names += [one for one in inner if one and len(one) <= 20 and not re.search(r"[，,。]|\d+ 句", one)]
+            names += [
+                one
+                for one in inner
+                if one and len(one) <= _MAX_INNER_ALIAS_CHARS and not re.search(r"[，,。]|\d+ 句", one)
+            ]
         if names:
             out.append((f"{origin} 第 {number} 行", tuple(dict.fromkeys(names))))
     return out

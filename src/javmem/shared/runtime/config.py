@@ -14,6 +14,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
+from javmem.shared.runtime.timeutil import MAX_MINUTE, MAX_UTC_OFFSET_HOURS
+
+_MIN_QUERY_LOG_PARTS = 2
+
+
 ENV_DATA_DIR = "JAVMEM_DATA_DIR"
 ENV_SOURCES_FILE = "JAVMEM_SOURCES_FILE"
 ENV_ACCESS_FILE = "JAVMEM_ACCESS_FILE"
@@ -50,7 +55,7 @@ def parse_timezone(value: str) -> tzinfo:
     if match is None:
         raise ConfigError(f"{ENV_TIMEZONE} 要写成 +08:00 这样的偏移，或者 UTC")
     sign, hours, minutes = match.groups()
-    if int(hours) > 14 or int(minutes) > 59:
+    if int(hours) > MAX_UTC_OFFSET_HOURS or int(minutes) > MAX_MINUTE:
         raise ConfigError(f"{ENV_TIMEZONE} 的偏移超出范围")
     delta = timedelta(hours=int(hours), minutes=int(minutes))
     return timezone(-delta if sign == "-" else delta)
@@ -99,7 +104,12 @@ def query_log_relative(text: str) -> str:
     ):
         raise ConfigError(f"{ENV_QUERY_LOG} 的哪一段不能用点、空格收尾，也不能是 NUL、CON 这类设备名")
     name = parts[-1] if parts else ""
-    if len(parts) < 2 or parts[0] != QUERY_LOG_DIR or not name.endswith(QUERY_LOG_SUFFIX) or name == QUERY_LOG_SUFFIX:
+    if (
+        len(parts) < _MIN_QUERY_LOG_PARTS
+        or parts[0] != QUERY_LOG_DIR
+        or not name.endswith(QUERY_LOG_SUFFIX)
+        or name == QUERY_LOG_SUFFIX
+    ):
         raise ConfigError(
             f"{ENV_QUERY_LOG} 要写数据目录 logs/ 底下的一个文件（.jsonl），比如 logs/query-log.jsonl"
             "（账本、被拒的日志这些 javmem 自己的文件不行）"

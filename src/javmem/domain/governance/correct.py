@@ -30,6 +30,7 @@ import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 
 from javmem.domain.extraction.soft import words as soft_words
+from javmem.domain.language.names import MIN_NAME_CHARS
 
 WORDS_VERSION = (
     "correct-words-v5"  # v2：第一轮审阅（单独的“不是的”；“不对外”“并不”“not only”不算；带犹豫词的纠正词不算）
@@ -300,7 +301,7 @@ def mentioned(text: str, spellings: Iterable[str]) -> bool:
     folded = fold(text)
     for spelling in spellings:
         key = fold(spelling)
-        if len(key) < 2:
+        if len(key) < MIN_NAME_CHARS:
             continue
         start = folded.find(key)
         while start != -1:

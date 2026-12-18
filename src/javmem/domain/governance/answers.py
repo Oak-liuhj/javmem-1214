@@ -37,6 +37,8 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 
+from javmem.domain.language.names import MIN_NAME_CHARS
+
 RULES_VERSION = (
     "answers-v4"  # v2：第 2 段审阅（否定、条件句、名字和词一起比）；v3：复审（同一小段里有否定的都不算、双重否定）
 )
@@ -220,7 +222,7 @@ def _fold(text: str) -> str:
 
 @lru_cache(maxsize=256)
 def _name_pattern(names: tuple[str, ...]) -> re.Pattern[str] | None:
-    keys = sorted({key for key in (_fold(name) for name in names) if len(key) >= 2}, key=len, reverse=True)
+    keys = sorted({key for key in (_fold(name) for name in names) if len(key) >= MIN_NAME_CHARS}, key=len, reverse=True)
     return re.compile("|".join(re.escape(key) for key in keys)) if keys else None
 
 

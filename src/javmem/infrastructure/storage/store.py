@@ -85,6 +85,9 @@ from pathlib import Path
 from javmem.infrastructure.models.llm import Usage
 from javmem.shared.runtime.config import ConfigError
 
+_MIN_RELATION_HEADER_LINES = 3
+
+
 if os.name == "nt":
     import msvcrt
 else:
@@ -403,7 +406,7 @@ def strip_known_relations(text: str) -> str:
     """去掉放进去的现有关系那一段（第二、三行是空行和 RELATIONS_HEADER，接着的“- ”行）。原文每一行前面都有编号、
     抬头和【】的段名是 render 写的，“- ”开头的行只能是这一段的；没有这一段的原样返回。"""
     rows = text.split("\n")
-    if len(rows) < 3 or rows[1] != "" or rows[2] != RELATIONS_HEADER:
+    if len(rows) < _MIN_RELATION_HEADER_LINES or rows[1] != "" or rows[2] != RELATIONS_HEADER:
         return text
     end = 3
     while end < len(rows) and rows[end].startswith(RELATION_MARK):

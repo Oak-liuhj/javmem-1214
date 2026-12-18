@@ -23,6 +23,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
+_MIN_SOCKET_ADDRESS_FIELDS = 2
+
+
 _LOCAL_NAMES = frozenset({"localhost"})
 
 
@@ -84,7 +87,9 @@ class NetGuard:
         return NetBlocked(host, port, where)
 
     def check_address(self, address: object, where: str) -> None:
-        if not isinstance(address, tuple) or len(address) < 2:  # AF_UNIX 这类：Windows 上不会有，一律拒绝
+        if (
+            not isinstance(address, tuple) or len(address) < _MIN_SOCKET_ADDRESS_FIELDS
+        ):  # AF_UNIX 这类：Windows 上不会有，一律拒绝
             raise self._record(address, None, where)
         host, port = address[0], address[1]
         if not _is_local_host(host) or not isinstance(port, int):

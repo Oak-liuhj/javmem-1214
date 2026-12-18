@@ -165,7 +165,7 @@ TOOL_DEFINITIONS = [
 ]
 
 
-class _Reply(Exception):
+class _RpcReplyError(Exception):
     """JSON-RPC 的出错回答。"""
 
     def __init__(self, code: int, message: str, data: object = None) -> None:
@@ -226,7 +226,7 @@ class Server:
             return None  # notifications/initialized、notifications/cancelled 这些：一次答一个，取消不了，也不用回
         try:
             result = self._dispatch(method, params)
-        except _Reply as reply:
+        except _RpcReplyError as reply:
             return _error(message_id, reply.code, reply.message, reply.data)
         except Exception as error:  # 想不到的出错：只回种类，不带内容
             print(f"javmem 查询服务：{method} 出错（{type(error).__name__}）", file=sys.stderr, flush=True)
@@ -250,14 +250,14 @@ class Server:
         elif method == "tools/call":
             result = self._call(params)
         else:
-            raise _Reply(METHOD_NOT_FOUND, f"没有这个方法：{method[:100]}")
+            raise _RpcReplyError(METHOD_NOT_FOUND, f"没有这个方法：{method[:100]}")
         return {"resultType": "complete", **result} if modern else result
 
     def _check_version(self, params: dict[str, Any]) -> None:
         meta = params.get("_meta")
         requested = meta.get(META_VERSION) if isinstance(meta, dict) else None
         if requested != MODERN:
-            raise _Reply(
+            raise _RpcReplyError(
                 UNSUPPORTED_VERSION,
                 "Unsupported protocol version",
                 {"supported": list(SUPPORTED), "requested": requested if isinstance(requested, str) else None},
@@ -287,12 +287,12 @@ class Server:
     def _call(self, params: dict[str, Any]) -> dict[str, Any]:
         name = params.get("name")
         if not isinstance(name, str) or name not in self.tools:
-            raise _Reply(INVALID_PARAMS, f"没有这个工具：{str(name)[:100]}")
+            raise _RpcReplyError(INVALID_PARAMS, f"没有这个工具：{str(name)[:100]}")
         arguments = params.get("arguments")
         if arguments is None:
             arguments = {}
         if not isinstance(arguments, dict):
-            raise _Reply(INVALID_PARAMS, "arguments 要是一个对象。")
+            raise _RpcReplyError(INVALID_PARAMS, "arguments 要是一个对象。")
         answer = self.tools[name](arguments, settings=self.settings)
         return {
             "content": [{"type": "text", "text": _dumps(answer)}],

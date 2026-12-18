@@ -30,7 +30,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from javmem.domain.extraction.preb_keys import EVENT, spans
+from javmem.domain.language.names import MIN_NAME_CHARS
 from javmem.infrastructure.models.embedding import TRANSPORT, Embedder, EmbeddingError, embed_all, unpack_vector
+
+_CASE_INSENSITIVE_NAME_LENGTH = 4
+_MIN_PLURAL_COMPONENTS = 2
+_LOGPROB_TOLERANCE = 1e-6
+
 
 TOP_K = 5  # 最多挑几项给 Qwen 选
 NONE_LABEL = "X"  # “都不是”
@@ -178,7 +184,7 @@ class DealPhrase:
 
 def _names_pattern(names: Iterable[str], ignore_case: bool) -> re.Pattern[str] | None:
     parts = []
-    for name in sorted({n for n in names if len(n.strip()) >= 2}, key=len, reverse=True):
+    for name in sorted({n for n in names if len(n.strip()) >= MIN_NAME_CHARS}, key=len, reverse=True):
         body = re.escape(name.strip())
         head = r"(?<![A-Za-z0-9])" if name.strip()[0].isascii() and name.strip()[0].isalnum() else ""
         tail = r"(?![A-Za-z0-9])" if name.strip()[-1].isascii() and name.strip()[-1].isalnum() else ""
@@ -197,8 +203,12 @@ class DealFinder:
         self._kinds.update({name.strip().casefold(): "stock" for name in stock_names})  # 两边都有的算股票
         names = [*stock_names, *company_names]
         # 四个字以上的不分大小写（jiake 这种小写的也认）；短的（YSJ、DX 这种）分大小写，免得认成普通的英文词
-        self._long = _names_pattern([n for n in names if len(n.strip()) >= 4], ignore_case=True)
-        self._short = _names_pattern([n for n in names if len(n.strip()) < 4], ignore_case=False)
+        self._long = _names_pattern(
+            [n for n in names if len(n.strip()) >= _CASE_INSENSITIVE_NAME_LENGTH], ignore_case=True
+        )
+        self._short = _names_pattern(
+            [n for n in names if len(n.strip()) < _CASE_INSENSITIVE_NAME_LENGTH], ignore_case=False
+        )
 
     def _units(self, text: str) -> list[tuple[int, int, str]]:
         """一行里拼单子名字用得上的字块 (起, 止, 哪种)：股票、公司的叫法，股票代号样子的，大写开头的英文词，
@@ -279,9 +289,9 @@ class DealFinder:
         stocks = {text[s:e].casefold() for s, e, kind in chain if kind in _LISTED_STOCK}
         products = {_product(text[s:e]) for s, e, kind in chain if kind == "marker"} - {None}
         plural = plural_at(text, start, end)
-        if _AQ_MARKER.search(phrase) and not _NOTE_MARKER.search(phrase) and len(stocks) >= 2:
+        if _AQ_MARKER.search(phrase) and not _NOTE_MARKER.search(phrase) and len(stocks) >= _MIN_PLURAL_COMPONENTS:
             plural = True  # 累购一张只有一只股票：“JKJ/YSJ 累购”是两张
-        if len(products) >= 2:
+        if len(products) >= _MIN_PLURAL_COMPONENTS:
             plural = True  # “东岸 AQ/FCN 的条款”：说的是几种单子
         return DealPhrase(start, end, phrase, plural)
 
@@ -433,7 +443,7 @@ def choice_probs(out: Mapping[str, object], labels: Sequence[str]) -> dict[str, 
         if not isinstance(top, Mapping) or not isinstance(top.get("logprob"), (int, float)):
             continue
         logprob = float(top["logprob"])
-        if not math.isfinite(logprob) or logprob > 1e-6:
+        if not math.isfinite(logprob) or logprob > _LOGPROB_TOLERANCE:
             continue
         p = math.exp(min(logprob, 0.0))
         total += p

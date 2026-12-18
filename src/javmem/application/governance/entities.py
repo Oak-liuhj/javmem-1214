@@ -31,6 +31,12 @@ from dataclasses import asdict, dataclass, field
 from javmem.domain.extraction.merge import OWNER_NAME, entity_id_of, name_key
 from javmem.domain.language.lexicon import BOT, AliasGroup, Lexicon
 
+_MIN_DISTINCT_TYPES = 2
+_MIN_MERGE_CANDIDATES = 2
+_MIN_AMBIGUOUS_MATCHES = 2
+_MIN_SIMILAR_CJK_NAME_CHARS = 3
+
+
 LEXICON = "lexicon"
 AMBIGUOUS = "ambiguous"
 LEDGER = "ledger"
@@ -222,7 +228,7 @@ class _Finder:
         flags: Sequence[str] = (),
     ) -> Proposal | None:
         every = [entity_id for entity_id in dict.fromkeys(entity_ids) if entity_id in self.entities]
-        if len(every) < 2 or (kind == MERGE and self._apart(every)):
+        if len(every) < _MIN_MERGE_CANDIDATES or (kind == MERGE and self._apart(every)):
             return None
         ticked = list(dict.fromkeys(default if default is not None else every))
         ordered = [*ticked, *(entity_id for entity_id in every if entity_id not in ticked)]
@@ -282,7 +288,7 @@ class _Finder:
                 and one.entity_id not in named
                 and self.aliases.get(one.entity_id, set()) & keys
             ]
-            if len(named) + len(hung) < 2:
+            if len(named) + len(hung) < _MIN_MERGE_CANDIDATES:
                 continue
             reasons = [f"别名表里的一组（{group.origin}），账本里现在分成 {len(named) + len(hung)} 个"]
             if hung:
@@ -325,7 +331,7 @@ class _Finder:
             for key in keys:
                 shared.setdefault((self.entities[entity_id].type, key), []).append(entity_id)
         for (_, key), entity_ids in sorted(shared.items()):
-            if len(entity_ids) >= 2:
+            if len(entity_ids) >= _MIN_MERGE_CANDIDATES:
                 proposal = self.proposal(LEDGER, entity_ids, ["同一类型里共用一个别名"])
                 if proposal is not None:
                     add(proposal)
@@ -334,7 +340,7 @@ class _Finder:
         for one in self.entities.values():
             same_key.setdefault(one.key, []).append(one.entity_id)
         for key, entity_ids in sorted(same_key.items()):
-            if len({self.entities[entity_id].type for entity_id in entity_ids}) >= 2:
+            if len({self.entities[entity_id].type for entity_id in entity_ids}) >= _MIN_DISTINCT_TYPES:
                 proposal = self.proposal(LEDGER, entity_ids, ["写法一样、类型不一样"])
                 if proposal is not None:
                     add(proposal)
@@ -345,7 +351,7 @@ class _Finder:
             for code in {code for text in texts for code in _codes_in(text)}:
                 codes.setdefault(code, set()).add(one.entity_id)
         for code, entity_ids in sorted(codes.items()):
-            if len(entity_ids) >= 2:
+            if len(entity_ids) >= _MIN_MERGE_CANDIDATES:
                 proposal = self.proposal(LEDGER, sorted(entity_ids), ["名字里带同一个编号"])
                 if proposal is not None:
                     add(proposal)
@@ -386,7 +392,7 @@ class _Finder:
                 proposal = self.proposal(
                     LEDGER, [short.entity_id, longer[0].entity_id], ["一个的名字是另一个整词的开头"]
                 )
-            elif len(longer) >= 2:
+            elif len(longer) >= _MIN_AMBIGUOUS_MATCHES:
                 proposal = self.proposal(
                     LEDGER,
                     [one.entity_id for one in longer],
@@ -403,7 +409,11 @@ class _Finder:
     def _typos(self, items: Sequence[_Entity]) -> list[Proposal]:
         """中文名只差一个字（三个字以上、一样长、头一个字一样）。读音没核，只当提议。"""
         found = []
-        cjk = [one for one in items if len(one.key) >= 3 and all(_is_cjk(char) for char in one.key)]
+        cjk = [
+            one
+            for one in items
+            if len(one.key) >= _MIN_SIMILAR_CJK_NAME_CHARS and all(_is_cjk(char) for char in one.key)
+        ]
         for index, one in enumerate(cjk):
             for other in cjk[index + 1 :]:
                 if len(one.key) != len(other.key) or one.key[0] != other.key[0]:

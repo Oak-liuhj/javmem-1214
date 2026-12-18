@@ -18,6 +18,11 @@ from javmem.shared.runtime.config import ConfigError
 from javmem.shared.runtime.timeutil import iso
 from javmem.shared.runtime.yamlio import load_yaml
 
+_C0_LIMIT = 0x20
+_DELETE_CONTROL = 0x7F
+_C1_LAST = 0x9F
+
+
 MAX_RAW_CHARS = 20_000  # 规范第 2 节：原话超过 2 万字就拆
 TMP_DIR = ".tmp"
 
@@ -37,7 +42,7 @@ def _yaml_escape(char: str) -> str:
         return _YAML_ESCAPES[char]
     code = ord(char)
     # YAML 不收这些字符的原样写法，U+0085、U+2028、U+2029 还会被当成换行
-    if code < 0x20 or 0x7F <= code <= 0x9F:
+    if code < _C0_LIMIT or _DELETE_CONTROL <= code <= _C1_LAST:
         return f"\\x{code:02X}"
     if char in "  ﻿￾￿":
         return f"\\u{code:04X}"

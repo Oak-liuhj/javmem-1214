@@ -17,6 +17,8 @@ import sqlite3
 from collections.abc import Iterable, Sequence
 from typing import Any
 
+_CLAIM_ID_FIELDS = 3
+
 
 class AuditError(Exception):
     """点名的编号在这本账里一样都找不到。"""
@@ -29,7 +31,7 @@ def _has_table(conn: sqlite3.Connection, name: str) -> bool:
 def _split_claim(claim_id: str) -> tuple[str, str, str] | None:
     """说法编号 → (窗口编号, L3 键前 12 位, 第几条)。窗口编号里本来就有 #：从右边拆。"""
     parts = claim_id.rsplit("#", 2)
-    if len(parts) != 3 or not parts[2]:
+    if len(parts) != _CLAIM_ID_FIELDS or not parts[2]:
         return None
     return parts[0], parts[1], parts[2]
 

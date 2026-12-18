@@ -14,6 +14,10 @@ from __future__ import annotations
 import re
 
 from javmem.domain.language.numbers import cn_number
+from javmem.shared.runtime.timeutil import MAX_HOUR, MAX_MINUTE
+
+_NOON = 12
+
 
 HHMM = re.compile(r"(?<![\d:.+\-])([01]?\d|2[0-3])\s?:\s?([0-5]\d)(?![\d.]|:\d)")
 RANGE_TAIL = re.compile(r"\s?[-–~～至到]\s?([01]?\d|2[0-3])\s?:\s?([0-5]\d)(?![\d.]|:\d)")
@@ -34,7 +38,7 @@ _CN_CLOCK = re.compile(
 
 def _hour(text: str) -> int | None:
     hour = int(text) if text.isdigit() else cn_number(text)
-    return hour if hour is not None and 0 <= hour <= 23 else None
+    return hour if hour is not None and 0 <= hour <= MAX_HOUR else None
 
 
 def hhmm(text: str) -> set[tuple[int, int]]:
@@ -64,9 +68,9 @@ def clocks(text: str) -> set[tuple[int, int]]:
         morning = bool(_AM_AFTER.match(text, end))
         for hour, minute in pairs:
             found.add((hour, minute))
-            if afternoon and 1 <= hour <= 11:
-                found.add((hour + 12, minute))
-            if morning and hour == 12:
+            if afternoon and 1 <= hour < _NOON:
+                found.add((hour + _NOON, minute))
+            if morning and hour == _NOON:
                 found.add((0, minute))
     for match in _CN_CLOCK.finditer(text):
         hour = _hour(match.group(1))
@@ -93,11 +97,11 @@ def clocks(text: str) -> set[tuple[int, int]]:
             )
         else:
             minute = 0
-        if minute is None or not 0 <= minute <= 59:
+        if minute is None or not 0 <= minute <= MAX_MINUTE:
             continue
         afternoon, morning = bool(_PM_BEFORE.search(before)), bool(_AM_BEFORE.search(before))
-        if not afternoon or hour >= 12:
+        if not afternoon or hour >= _NOON:
             found.add((hour, minute))  # “早上 8 点”只是 8 点
-        if hour < 12 and not morning:
-            found.add((hour + 12, minute))  # “下午 3 点”“晚上 8 点”；没写上午下午的，两个都算
+        if hour < _NOON and not morning:
+            found.add((hour + _NOON, minute))  # “下午 3 点”“晚上 8 点”；没写上午下午的，两个都算
     return found

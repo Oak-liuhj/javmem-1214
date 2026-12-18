@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from javmem.application.query.view import LedgerView, period, said_epoch
-from javmem.shared.runtime.timeutil import epoch
+from javmem.shared.runtime.timeutil import SECONDS_PER_DAY, epoch
 
 NEVER = 2**62  # 没有结束：比哪个时间都晚
 FOREVER_AGO = -(2**62)
@@ -34,7 +34,7 @@ def end_said(view: LedgerView, row: sqlite3.Row) -> tuple[int, str] | None:
 
 def _day_of(span: tuple[int, int], view: LedgerView) -> tuple[int, int]:
     """按那一天比（5.4）：比一天还细的时间换成它所在的那一天（服务配置的时区）。"""
-    if span[1] - span[0] >= 86400:
+    if span[1] - span[0] >= SECONDS_PER_DAY:
         return span
     moment = datetime.fromtimestamp(span[0], view.settings.timezone)
     start = moment.replace(hour=0, minute=0, second=0, microsecond=0)

@@ -144,6 +144,7 @@ Bot 的 MCP 客户端起 `javmem serve`（stdio，不开端口），身份写在
 - [docs/definitions.md](docs/definitions.md)：定义卡：事实、关系、变化、别名和七类实体，各算什么、不算什么。
 - [docs/gold-format.md](docs/gold-format.md)：金标准的格式。
 - [docs/questions.md](docs/questions.md)：自己的题怎么写、怎么拿 `javmem regress` 量证据命中率。
+- [架构与开发规范](docs/architecture.md) 包含分层规则、模块迁移对照和本地检查命令。
 - [docs/development.md](docs/development.md)：开发说明：配置、命令、处理线每一层怎么做的、测试。
 
 ## 许可证

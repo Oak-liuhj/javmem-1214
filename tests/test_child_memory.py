@@ -15,7 +15,7 @@ import sys
 import pytest
 from pdfgen import make_pdf
 
-from javmem import attachments
+from javmem.infrastructure.intake import attachments
 
 ALLOCATE = "import sys; data = bytearray(200 * 1024 * 1024); sys.stdout.write(str(len(data)))"
 

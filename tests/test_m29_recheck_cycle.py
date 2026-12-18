@@ -22,11 +22,11 @@ from test_cycle_review import summary
 from test_m29_cycle import EVENING, NIGHT, UNCLOSED, Killed, budget_of, killed_after, normal, opened, spend, tag_of
 from test_m29_schedule import FakeClock, busy_args
 
-from javmem import cycle
-from javmem.cycle import run_cycle
-from javmem.schedule import runlog
-from javmem.timeutil import parse_aware
-from javmem.usage import TokenLedger
+from javmem.application.operations import cycle
+from javmem.application.operations.cycle import run_cycle
+from javmem.application.operations.schedule import runlog
+from javmem.shared.runtime.timeutil import parse_aware
+from javmem.shared.runtime.usage import TokenLedger
 
 LATE = datetime(2031, 3, 3, 23, 50, tzinfo=SHANGHAI)  # 3 号晚上手动跑的一轮（补跑、忙了往后推的也会到这时候）
 MORNING_AFTER = datetime(2031, 3, 5, 6, 30, tzinfo=SHANGHAI)

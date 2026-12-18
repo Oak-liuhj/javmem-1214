@@ -1,4 +1,4 @@
-"""查询服务的 MCP 这一层（J5.5，javmem.query.mcp）和两个命令（javmem serve、javmem query）。
+"""查询服务的 MCP 这一层（J5.5，javmem.interfaces.query.mcp）和两个命令（javmem serve、javmem query）。
 
 两代协议都测：现行的 2026-07-28（没有握手，每个请求的 _meta 写版本，server/discover）和握手版（2025-11-25、
 2025-06-18，先 initialize）。另起一个子进程从头跑一遍，看标准输出里只有协议的消息。样例都是编的。
@@ -17,9 +17,9 @@ import pytest
 from helpers import World
 from query_world import build_world
 
-from javmem.cli import main
-from javmem.query.mcp import MODERN, SUPPORTED, TOOL_DEFINITIONS, Server, encode
-from javmem.query.tools import TOOLS, memory_search
+from javmem.application.query.tools import TOOLS, memory_search
+from javmem.interfaces.commands.cli import main
+from javmem.interfaces.query.mcp import MODERN, SUPPORTED, TOOL_DEFINITIONS, Server, encode
 
 META = {"io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientInfo": {"name": "t", "version": "1"},
         "io.modelcontextprotocol/clientCapabilities": {}}

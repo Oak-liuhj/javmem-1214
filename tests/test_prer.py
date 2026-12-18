@@ -1,4 +1,4 @@
-"""J4.2 后一半：L3 抽之前放进账本里的现有关系（javmem.pipeline.prer，版本 r1，提示词 l3-v22、l3-v23）。例子都是编的。"""
+"""J4.2 后一半：L3 抽之前放进账本里的现有关系（javmem.application.extraction.prer，版本 r1，提示词 l3-v22、l3-v23）。例子都是编的。"""
 
 from __future__ import annotations
 
@@ -8,16 +8,13 @@ from pathlib import Path
 
 import pytest
 from helpers import World, file_name
-from test_relcheck import BANK, OWNER, STOCK, relation
 from test_relations_write import bank_extract, resent
+from test_relcheck import BANK, OWNER, STOCK, relation
 from test_write import day_packet, deliver, write
 
-from javmem.cli import main
-from javmem.llm import FakeModel
-from javmem.packet import parse_packet
-from javmem.pipeline import prer, recheck, relcheck
-from javmem.pipeline.batch import load_queued, queued_packets
-from javmem.pipeline.extract import (
+from javmem.application.extraction import prer, recheck, relcheck
+from javmem.application.extraction.batch import load_queued, queued_packets
+from javmem.application.extraction.extract import (
     PRE_A_PROMPTS,
     PRE_R_PROMPTS,
     PROMPTS,
@@ -27,15 +24,18 @@ from javmem.pipeline.extract import (
     prompt_fingerprint,
     run_extraction,
 )
-from javmem.pipeline.normalize import normalize
-from javmem.pipeline.preb import PRE_B_VERSION, window_context
-from javmem.pipeline.reljudge import _parse_window
-from javmem.pipeline.render import render_window
-from javmem.pipeline.store import RELATIONS_HEADER, ResultStore, strip_known_relations, strip_pre_notes
-from javmem.pipeline.verify import verify_windows
-from javmem.pipeline.window import Window, build_windows
-from javmem.redaction import default_patterns
-from javmem.withdraw import withdraw
+from javmem.application.extraction.preb import PRE_B_VERSION, window_context
+from javmem.application.extraction.reljudge import parse_rendered_window
+from javmem.application.extraction.render import render_window
+from javmem.application.extraction.verify import verify_windows
+from javmem.application.governance.withdraw import withdraw
+from javmem.domain.extraction.normalize import normalize
+from javmem.domain.extraction.window import Window, build_windows
+from javmem.domain.governance.redaction import default_patterns
+from javmem.domain.intake.packet import parse_packet
+from javmem.infrastructure.models.llm import FakeModel
+from javmem.infrastructure.storage.store import RELATIONS_HEADER, ResultStore, strip_known_relations, strip_pre_notes
+from javmem.interfaces.commands.cli import main
 
 PATTERNS = default_patterns()
 OPTIONS = ExtractOptions(sleep=lambda seconds: None, concurrency=1)
@@ -230,7 +230,7 @@ def test_the_block_goes_after_the_opening_line_and_strips_back(world: World) -> 
     assert strip_known_relations(put.text) == plain.text == strip_pre_notes(put.text)
     assert put.shown == plain.shown and put.sha256 != plain.sha256
     assert prer.apply_block(plain, "") is plain
-    assert _parse_window(put.text) == _parse_window(plain.text)  # 判断 C 取原话时看不到这一段
+    assert parse_rendered_window(put.text) == parse_rendered_window(plain.text)  # 判断 C 取原话时看不到这一段
     assert relcheck.window_notes(put) == relcheck.window_notes(plain) == {}
 
 
@@ -492,7 +492,7 @@ def test_store_context_matches_window_context(world: World) -> None:
         run_extraction(windows, fake, store, patterns=PATTERNS, options=OPTIONS, prompt=SOL_R,
                        pre_r=prer.PreR(world.settings.library("prod").db_path))
         rows = {row["window_id"]: row for row in store.windows()}
-        from javmem.pipeline.store import _row_context
+        from javmem.infrastructure.storage.store import _row_context
 
         for window in windows:
             assert _row_context(rows[window.window_id]) == window_context(window)
@@ -644,7 +644,7 @@ def test_review_one_packet_windows_match_write_packet_windows(world: World) -> N
     from test_quote_only import deliver as deliver_mail
     from test_quote_only import mail
 
-    from javmem.cli import _one_packet
+    from javmem.interfaces.extraction.options import one_packet
 
     def part(day: int, prev: str | None, message: str, reply: str | None, text: str) -> str:
         fields = {"continues": prev} if prev else {}
@@ -659,7 +659,7 @@ def test_review_one_packet_windows_match_write_packet_windows(world: World) -> N
                  part(4, m1, "<m2@example.org>", "<m1@example.org>", "Thanks, noted."),
                  part(5, m2, "<m3@example.org>", "<m2@example.org>", "Arrived today."))
     world.execute("UPDATE packets SET extraction = 'done' WHERE packet_id = ?", m2)
-    one, _ = _one_packet(world.settings, "prod", load_queued(world.settings, "prod"))
+    one, _ = one_packet(world.settings, "prod", load_queued(world.settings, "prod"))
     assert [packet.packet_id for packet in one.packets] == [m1]
     named = load_queued(world.settings, "prod", packet_ids=[m1])
     at_extract = {w.window_id: render_window(w, PATTERNS).text for w in build_windows(one.packets, context_pool=one.context)}

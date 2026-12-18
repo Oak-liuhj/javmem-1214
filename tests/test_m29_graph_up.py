@@ -17,10 +17,10 @@ import pytest
 from helpers import REPO_ROOT, World
 from test_graph_up import COMPOSE, CONTAINER, TARGET, TEST_COMPOSE, Clock, FakeDocker, graph_dir, up  # noqa: F401
 
-from javmem.config import ConfigError, Settings
-from javmem.graph import up as graph_up
-from javmem.graph.config import GraphTarget
-from javmem.graph.up import DockerResult, read_compose, run_up
+from javmem.application.operations import graph_up as graph_up
+from javmem.application.operations.graph_up import DockerResult, read_compose, run_up
+from javmem.infrastructure.graph.config import GraphTarget
+from javmem.shared.runtime.config import ConfigError, Settings
 
 SIDE_COMPOSE = REPO_ROOT / "deploy" / "side-neo4j" / "compose.yaml"
 OTHER_COMPOSE = """\
@@ -147,9 +147,9 @@ def test_real_layers_refuse_inside_pytest(layer: str, world: World, tmp_path: Pa
     """低 6：真跑 docker（real_docker）、打开 Docker Desktop（start_desktop）、连图（check_graph）三处，pytest 正跑着一概
     不跑，抛出来让那条测试当场出错（不归成 2、4 这样的退出码）。先把起子进程、NeoGraph 换成只记账的：没修的代码走到它们
     也碰不到真的。"""
-    from javmem.graph import neo
-    from javmem.graph.sync import enable
-    from javmem.ledger import open_ledger
+    from javmem.application.graph.sync import enable
+    from javmem.infrastructure.graph import neo
+    from javmem.infrastructure.storage.ledger import open_ledger
 
     spawned: list[str] = []
 

@@ -5,8 +5,7 @@ from __future__ import annotations
 import pytest
 from helpers import CHAT_PACKET, MAIL_PACKET, build_mail_packet, build_packet, file_name, mail_header_block
 
-from javmem.packet import parse_packet
-from javmem.pipeline.normalize import (
+from javmem.domain.extraction.normalize import (
     ATTACHMENT_REF,
     FORWARD_HEADER,
     FORWARDED,
@@ -25,7 +24,8 @@ from javmem.pipeline.normalize import (
     classify_mail_body,
     normalize,
 )
-from javmem.raw.sentences import iter_sentences
+from javmem.domain.intake.packet import parse_packet
+from javmem.domain.intake.sentences import iter_sentences
 
 
 def parsed(raw: str):

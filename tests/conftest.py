@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from helpers import ACCESS_YAML, SOURCES_YAML, World
 
-from javmem.config import Settings
+from javmem.shared.runtime.config import Settings
 
 
 @pytest.fixture(autouse=True)

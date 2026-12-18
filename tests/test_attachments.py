@@ -1,6 +1,6 @@
 """附件的正文进记忆（D72，packet-spec 第 3 节“附件小节”）。
 
-读哪些类型、怎么转成文字、太大了怎么办（javmem.attachments）；包里怎么写、怎么解析；原文层、L1、L2、
+读哪些类型、怎么转成文字、太大了怎么办（javmem.infrastructure.intake.attachments）；包里怎么写、怎么解析；原文层、L1、L2、
 写给模型的文字；1.2 转换器和邮件导入；撤回、彻底删除连附件一起清。样例都是编的，模型和向量用假的。
 PDF 现拼（tests/pdfgen.py），不在仓库里放二进制文件。
 """
@@ -17,9 +17,8 @@ import pytest
 from helpers import CHAT_PACKET, MAIL_ID, MAIL_PACKET, SOURCES_YAML, World, build_packet, warnings_of
 from pdfgen import NO_EXTRACT, make_pdf
 
-from javmem import attachments as reader
-from javmem.cli import main
-from javmem.convert12 import (
+from javmem.application.extraction.render import render_window
+from javmem.application.intake.convert12 import (
     NOTE_ATTACHMENT_BAD_PATH,
     NOTE_ATTACHMENT_MISMATCH,
     NOTE_ATTACHMENT_NOT_FOUND,
@@ -27,16 +26,18 @@ from javmem.convert12 import (
     convert_directory,
     load_convert_config,
 )
-from javmem.mailimport import import_mail, load_mail_config
-from javmem.packet import parse_packet, validate_packet
-from javmem.packet.model import BAD_ATTACHMENT, UNRECOGNIZED_LINE
-from javmem.packet.render import attachment_block, attachment_section
-from javmem.pipeline.normalize import ATTACHMENT, WITHDRAWN, normalize
-from javmem.pipeline.render import render_window
-from javmem.pipeline.window import build_windows
-from javmem.raw import iter_sentences, raw_search
-from javmem.redaction import default_patterns
-from javmem.sources import load_registry
+from javmem.application.intake.mailimport import import_mail, load_mail_config
+from javmem.application.query.raw_search import raw_search
+from javmem.domain.extraction.normalize import ATTACHMENT, WITHDRAWN, normalize
+from javmem.domain.extraction.window import build_windows
+from javmem.domain.governance.redaction import default_patterns
+from javmem.domain.intake.packet import parse_packet, validate_packet
+from javmem.domain.intake.packet.model import BAD_ATTACHMENT, UNRECOGNIZED_LINE
+from javmem.domain.intake.packet.render import attachment_block, attachment_section
+from javmem.domain.intake.sentences import iter_sentences
+from javmem.domain.intake.sources import load_registry
+from javmem.infrastructure.intake import attachments as reader
+from javmem.interfaces.commands.cli import main
 
 PATTERNS = default_patterns()
 V12_FIXTURES = Path(__file__).parent / "fixtures" / "v12"
@@ -92,7 +93,7 @@ def ids(result: dict) -> list[str]:
     return [item["id"] for item in result["items"]]
 
 
-# ---------- 读正文（javmem.attachments） ----------
+# ---------- 读正文（javmem.infrastructure.intake.attachments） ----------
 
 
 @pytest.mark.parametrize(
@@ -441,7 +442,7 @@ def test_attachment_lines_join_the_unit_of_their_line() -> None:
 
 
 def windows_of(raw: str, **config: object):
-    from javmem.pipeline.window import WindowConfig
+    from javmem.domain.extraction.window import WindowConfig
 
     return build_windows([normalize(parsed(raw))], config=WindowConfig(**config))
 
@@ -555,7 +556,7 @@ def test_facts_from_an_attachment_point_back_at_it_and_are_secondhand(world: Wor
 
 def everything(world: World) -> str:
     """账本、L3 结果库里存着原文的地方拼起来。"""
-    from javmem.pipeline.store import ResultStore
+    from javmem.infrastructure.storage.store import ResultStore
 
     rows = world.rows("SELECT text FROM raw_sentences WHERE withdrawn_at IS NULL")
     rows += world.rows("SELECT content AS text FROM facts WHERE withdrawn_at IS NULL")
@@ -763,7 +764,7 @@ def test_converter_does_not_follow_a_symlink_out_of_the_package(tmp_path: Path) 
 
 
 def test_converter_does_not_open_files_that_are_too_large(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import javmem.convert12 as convert12
+    import javmem.application.intake.convert12 as convert12
 
     data = b"0123456789abc"
     source = v12_package(tmp_path / "in", [v12_attachment("大.txt", "text/plain", data)])

@@ -19,11 +19,11 @@ import pytest
 from pdfgen import make_fanout_pdf, make_pdf
 from test_attachments import MAIL_FIXTURES, PATTERNS, read
 
-from javmem import attachments as reader
-from javmem.cli import main
-from javmem.mailimport import NOTE_PDF_SKIPPED, import_mail, load_mail_config
-from javmem.packet import parse_packet
-from javmem.sources import load_registry
+from javmem.application.intake.mailimport import NOTE_PDF_SKIPPED, import_mail, load_mail_config
+from javmem.domain.intake.packet import parse_packet
+from javmem.domain.intake.sources import load_registry
+from javmem.infrastructure.intake import attachments as reader
+from javmem.interfaces.commands.cli import main
 
 PLAIN = make_pdf(["Unit price 9.8 USD."])
 ZONE = timezone(timedelta(hours=8))
@@ -192,7 +192,7 @@ def test_a_reader_that_stopped_by_itself_counts_as_timeout(monkeypatch: pytest.M
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Windows 没有 RLIMIT_CPU，靠子进程里看时间的那个线程")
 def test_the_reader_sets_a_cpu_limit_on_itself() -> None:
-    code = "import resource\nfrom javmem.attachments import limit_child\nlimit_child(3)\nprint(resource.getrlimit(resource.RLIMIT_CPU))\n"
+    code = "import resource\nfrom javmem.infrastructure.intake.attachments import limit_child\nlimit_child(3)\nprint(resource.getrlimit(resource.RLIMIT_CPU))\n"
     done = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=30)
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip() == "(3, 4)"

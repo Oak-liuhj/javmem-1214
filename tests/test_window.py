@@ -7,12 +7,12 @@ from datetime import timedelta
 
 from helpers import CHAT_PACKET, MAIL_PACKET, build_mail_packet, build_packet, file_name, mail_header_block
 
-from javmem.packet import parse_packet
-from javmem.pipeline.normalize import NormalizedPacket, normalize
-from javmem.pipeline.render import render_window
-from javmem.pipeline.window import Window, WindowConfig, build_windows
-from javmem.raw.sentences import iter_sentences
-from javmem.redaction import default_patterns
+from javmem.application.extraction.render import render_window
+from javmem.domain.extraction.normalize import NormalizedPacket, normalize
+from javmem.domain.extraction.window import Window, WindowConfig, build_windows
+from javmem.domain.governance.redaction import default_patterns
+from javmem.domain.intake.packet import parse_packet
+from javmem.domain.intake.sentences import iter_sentences
 
 
 def norm(raw: str) -> NormalizedPacket:
@@ -455,7 +455,7 @@ def test_relook_raw_text_cannot_forge_labels() -> None:
 def test_relook_leftover_secret_stops_the_window() -> None:
     import re as regex
 
-    from javmem.redaction import RedactionPattern
+    from javmem.domain.governance.redaction import RedactionPattern
 
     patterns = [*default_patterns(), RedactionPattern("密钥", regex.compile("来源"))]  # 只会出现在开头的说明里
     rendered = render_window(build_windows([norm(CHAT_PACKET)])[0], patterns)

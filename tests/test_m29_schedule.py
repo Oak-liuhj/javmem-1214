@@ -26,12 +26,12 @@ from helpers import SHANGHAI, World
 from test_schedule import USER, FakeScheduler, files, fixed, install, other_task, plan_text, write_plan  # noqa: F401
 from test_schedule import run_args as task_args
 
-from javmem.config import ConfigError, Settings
-from javmem.schedule import cli as schedule_cli
-from javmem.schedule import runlog
-from javmem.schedule.plan import EXAMPLE, parse_plan
-from javmem.schedule.status import describe, gather
-from javmem.schedule.windows import HAS_NOT_RUN, RUNNING, TASK_NS, OsTask, _duration, source_for
+from javmem.application.operations.schedule import runlog
+from javmem.application.operations.schedule.plan import EXAMPLE, parse_plan
+from javmem.application.operations.schedule.status import describe, gather
+from javmem.application.operations.schedule.windows import HAS_NOT_RUN, RUNNING, TASK_NS, OsTask, _duration, source_for
+from javmem.interfaces.operations import schedule_cli as schedule_cli
+from javmem.shared.runtime.config import ConfigError, Settings
 
 NS = {"t": TASK_NS}
 OLD = time.time() - 200 * 86400
@@ -343,8 +343,8 @@ def test_m3_plan_lets_round_wait_out_a_backup_and_backup_wait_out_a_round(files:
 
 
 def test_m3_backup_wait_default_is_the_same_as_backups_own() -> None:
-    from javmem.backup import DEFAULT_WAIT
-    from javmem.schedule import plan
+    from javmem.application.operations.backup import DEFAULT_WAIT
+    from javmem.application.operations.schedule import plan
 
     assert getattr(plan, "DEFAULT_BACKUP_WAIT_SECONDS", None) == DEFAULT_WAIT  # 单子照它算备份要等过一整轮的时间
 
@@ -514,7 +514,7 @@ def test_m2_moved_data_dir_remove_takes_off_its_old_tasks(world: World, tmp_path
 
 def test_m2_same_name_from_an_unknown_javmem_says_where_its_logs_are(world: World, tmp_path: Path,
                                                                     files: dict[str, Path], fixed: Path) -> None:
-    arguments = ('-X utf8 -m javmem.schedule.quiet --log x -- powershell.exe -File Q:\\run.ps1 schedule run --name round '
+    arguments = ('-X utf8 -m javmem.interfaces.operations.quiet --log x -- powershell.exe -File Q:\\run.ps1 schedule run --name round '
                  '--log-dir "Q:\\old place\\data\\logs\\schedule" --keep-days 180 -- cycle')
     fake = FakeScheduler(_foreign("round", arguments))
     code, said = install(world.settings, write_plan(tmp_path, plan_text(files, tasks=TWO)), fake, "--yes")

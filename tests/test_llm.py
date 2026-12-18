@@ -12,8 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from javmem.config import ConfigError
-from javmem.llm import (
+from javmem.infrastructure.models.llm import (
     AUTH,
     BAD_REQUEST,
     DEFAULT_MODEL,
@@ -28,8 +27,9 @@ from javmem.llm import (
     LLMSettings,
     ModelError,
     OpenAIChat,
-    _retry_after,
+    retry_delay,
 )
+from javmem.shared.runtime.config import ConfigError
 
 KEY = "test-key-not-real-0000"
 SCHEMA = {"type": "object", "additionalProperties": False, "required": [], "properties": {}}
@@ -140,11 +140,11 @@ def test_flex_waits_longer_for_the_reply() -> None:
 
 
 def test_retry_after_headers() -> None:
-    assert _retry_after({"retry-after": "3"}) == 3
-    assert _retry_after({"retry-after-ms": "250"}) == 0.25
-    assert _retry_after({"x-ratelimit-reset-requests": "1s", "x-ratelimit-reset-tokens": "6m0s"}) == 360
-    assert _retry_after({"x-ratelimit-reset-tokens": "20ms"}) == pytest.approx(0.02)
-    assert _retry_after({}) is None
+    assert retry_delay({"retry-after": "3"}) == 3
+    assert retry_delay({"retry-after-ms": "250"}) == 0.25
+    assert retry_delay({"x-ratelimit-reset-requests": "1s", "x-ratelimit-reset-tokens": "6m0s"}) == 360
+    assert retry_delay({"x-ratelimit-reset-tokens": "20ms"}) == pytest.approx(0.02)
+    assert retry_delay({}) is None
 
 
 # ---------- 本机的假接口 ----------
@@ -490,7 +490,7 @@ def test_bad_shape_still_carries_usage(api: FakeAPI) -> None:
 
 
 def test_bad_reset_header_does_not_crash() -> None:
-    assert _retry_after({"x-ratelimit-reset-requests": ".s"}) is None
+    assert retry_delay({"x-ratelimit-reset-requests": ".s"}) is None
 
 
 def test_dropped_reply_may_be_billed() -> None:

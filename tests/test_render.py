@@ -7,8 +7,16 @@ from pathlib import Path
 
 import pytest
 
-from javmem.packet.render import clean_text, deliver, front_matter, id_stamp, next_packet_id, yaml_list, yaml_text
-from javmem.yamlio import load_yaml
+from javmem.domain.intake.packet.render import (
+    clean_text,
+    deliver,
+    front_matter,
+    id_stamp,
+    next_packet_id,
+    yaml_list,
+    yaml_text,
+)
+from javmem.shared.runtime.yamlio import load_yaml
 
 
 @pytest.mark.parametrize(

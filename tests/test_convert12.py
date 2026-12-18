@@ -10,9 +10,7 @@ from pathlib import Path
 import pytest
 from helpers import SHANGHAI, SOURCES_YAML, World
 
-from javmem.cli import main
-from javmem.config import ConfigError
-from javmem.convert12 import (
+from javmem.application.intake.convert12 import (
     BAD_JSON,
     BAD_SCHEMA,
     DUPLICATE,
@@ -33,8 +31,10 @@ from javmem.convert12 import (
     convert_directory,
     load_convert_config,
 )
-from javmem.packet import parse_packet, validate_packet
-from javmem.packet.model import (
+from javmem.application.query.raw_search import raw_search
+from javmem.domain.governance.redaction import default_patterns
+from javmem.domain.intake.packet import parse_packet, validate_packet
+from javmem.domain.intake.packet.model import (
     ORIGIN_EXTERNAL,
     ORIGIN_SAID,
     ROLE_BOT,
@@ -44,9 +44,10 @@ from javmem.packet.model import (
     TIME_BACKWARDS,
     ChatSection,
 )
-from javmem.raw import iter_sentences, raw_search
-from javmem.redaction import default_patterns
-from javmem.sources import Registry, load_registry
+from javmem.domain.intake.sentences import iter_sentences
+from javmem.domain.intake.sources import Registry, load_registry
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.config import ConfigError
 
 FIXTURES = Path(__file__).parent / "fixtures" / "v12"
 GOOD = ("desk-daily-001.json", "desk-daily-002.json", "desk-history-003.json", "books-daily-001.json")

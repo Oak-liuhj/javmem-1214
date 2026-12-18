@@ -7,12 +7,12 @@ from dataclasses import replace
 
 import pytest
 from helpers import QUERY_API, World, as_json, fenced
-from query_world import FINANCE_FIRST, FINANCE_SECOND, WHO_IS_ZHOU, build_world, write_all, extract
+from query_world import FINANCE_FIRST, FINANCE_SECOND, WHO_IS_ZHOU, build_world, extract, write_all
 
-from javmem.query.pending import ASK, MAX_PENDING
-from javmem.query.tools import entity_card
-from javmem.review import freeze, open_items
-from javmem.withdraw import withdraw
+from javmem.application.governance.review import freeze, open_items
+from javmem.application.governance.withdraw import withdraw
+from javmem.application.query.pending import ASK, MAX_PENDING
+from javmem.application.query.tools import entity_card
 
 FOUR = ("content", "status", "valid_time", "evidence")
 

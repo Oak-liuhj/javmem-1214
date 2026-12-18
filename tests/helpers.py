@@ -14,9 +14,9 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from javmem.config import Settings
-from javmem.intake import IntakeReport, run_intake
-from javmem.ledger import open_ledger
+from javmem.application.intake.intake import IntakeReport, run_intake
+from javmem.infrastructure.storage.ledger import open_ledger
+from javmem.shared.runtime.config import Settings
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PACKET_SPEC = (REPO_ROOT / "docs" / "packet-spec.md").read_text(encoding="utf-8")

@@ -1,4 +1,4 @@
-"""新 Bot：发现、点一下确认（D256 第 8 件，javmem.newbot）。
+"""新 Bot：发现、点一下确认（D256 第 8 件，javmem.application.operations.newbot）。
 
 - 单子 logs/sources-pending.json：小帮手记（note_pending），巡检报 source_pending，登记了的不报；
 - javmem sources add：照规矩拟好区、来源登记、转换规则、身份、Bot 名单，不加 --yes 什么都不写；加了只往里加，
@@ -21,15 +21,15 @@ from pathlib import Path
 import pytest
 from helpers import SHANGHAI
 
-from javmem import newbot
-from javmem.access import load_identity
-from javmem.cli import main
-from javmem.config import ConfigError, Settings
-from javmem.convert12 import load_convert_config
-from javmem.patrol import patrol_report
-from javmem.pipeline.write import writer_options
-from javmem.sources import load_registry
-from javmem.zh.lexicon import load_lexicon
+from javmem.application.extraction.write import writer_options
+from javmem.application.intake.convert12 import load_convert_config
+from javmem.application.operations import newbot
+from javmem.application.operations.patrol import patrol_report
+from javmem.domain.governance.access import load_identity
+from javmem.domain.intake.sources import load_registry
+from javmem.domain.language.lexicon import load_lexicon
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.config import ConfigError, Settings
 
 SOURCES = """# 编的来源登记表（测试用）
 domains: [business, finance, garden, general]  # 区

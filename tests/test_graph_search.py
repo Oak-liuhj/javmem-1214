@@ -1,4 +1,4 @@
-"""主图检索（J5.4，javmem.graph.search）。名字、句子都是编的（tests/query_world.py 照查询接口文档编的那个小世界）。
+"""主图检索（J5.4，javmem.application.graph.search）。名字、句子都是编的（tests/query_world.py 照查询接口文档编的那个小世界）。
 
 不要 Neo4j 的（CI 两路都跑）在前面：范围编号、Lucene 查询、合起来排、枢纽、向量那一路多取再滤、问话的向量、看不到的叫法
 换掉以后数词、开关。
@@ -24,18 +24,18 @@ from test_relcheck import relation
 from test_write import day_packet, deliver, l3_fact
 from test_write import write as write_ledger
 
-from javmem.config import ConfigError
-from javmem.embedding import EmbeddingReply, FakeEmbeddings, pack_vector
-from javmem.graph import neo
-from javmem.graph import search as gs
-from javmem.graph.config import GraphSettings, GraphTarget, search_switch
-from javmem.graph.project import PROJECTION_VERSION, scope_info
-from javmem.graph.sync import enable, projection_key, read_state
-from javmem.pipeline.window import Window
-from javmem.query import graphhook
-from javmem.query.graphhook import GraphRequest, Hit
-from javmem.query.tools import memory_search
-from javmem.withdraw import withdraw
+from javmem.application.governance.withdraw import withdraw
+from javmem.application.graph import search as gs
+from javmem.application.graph.project import PROJECTION_VERSION, scope_info
+from javmem.application.graph.sync import enable, projection_key, read_state
+from javmem.application.query import graphhook
+from javmem.application.query.graphhook import GraphRequest, Hit
+from javmem.application.query.tools import memory_search
+from javmem.domain.extraction.window import Window
+from javmem.infrastructure.graph import neo
+from javmem.infrastructure.graph.config import GraphSettings, GraphTarget, search_switch
+from javmem.infrastructure.models.embedding import EmbeddingReply, FakeEmbeddings, pack_vector
+from javmem.shared.runtime.config import ConfigError
 
 
 @pytest.fixture(scope="module")
@@ -790,15 +790,15 @@ def add_hidden(world: World) -> None:
 
 
 def live_hidden(world: World, caller: str):  # type: ignore[no-untyped-def]
-    """服务那个 hidden_in（tools._hidden_in），每次另开一个读事务问：记下来的 GraphRequest 事后再查也能用。"""
-    from javmem.query import tools
+    """服务那个 hidden_in（search._hidden_in），每次另开一个读事务问：记下来的 GraphRequest 事后再查也能用。"""
+    from javmem.application.query import search
 
     def check(items):  # type: ignore[no-untyped-def]
         def answer(view, request, out):  # type: ignore[no-untyped-def]
-            return {"found": tools._hidden_in(view, items)}
+            return {"found": search._hidden_in(view, items)}
 
         settings = replace(world.settings, caller=caller)
-        return tools.run_tool("memory_search", {"query": "随便"}, settings, tools._parse_search, answer)["found"]
+        return search.run_tool("memory_search", {"query": "随便"}, settings, search.parse_search, answer)["found"]
 
     return check
 
@@ -1447,22 +1447,22 @@ def test_the_relation_index_for_who_it_is_on_behalf_of_is_there(graphed: Graphed
 
 def ledger_choice(world: World, caller: str, arguments: dict) -> tuple[set[tuple[str, str]], GraphRequest]:
     """账本视图（J5.5）对每一条事实、关系说行不行（看得到、现行、时间段），和它交给检索器的 GraphRequest。"""
-    from javmem.query import tools
+    from javmem.application.query import search
 
     def answer(view, request, out):  # type: ignore[no-untyped-def]
         items = [Hit("fact", row[0], 0.0) for row in view.conn.execute("SELECT fact_id FROM facts")]
         items += [Hit("relation", row[0], 0.0) for row in view.conn.execute("SELECT relation_id FROM relations")]
-        chosen = {(hit.kind, hit.id) for hit in items if tools._valid_row(view, hit, request) is not None}
+        chosen = {(hit.kind, hit.id) for hit in items if search._valid_row(view, hit, request) is not None}
         graph_request = GraphRequest(
-            library="prod", question="", words=(), seeds=(), scopes=tools._visible_scopes(view),
+            library="prod", question="", words=(), seeds=(), scopes=search._visible_scopes(view),
             partitions=None if request.partitions is None else tuple(request.partitions), time_from=request.time_from,
             time_to=request.time_to, include_history=request.include_history, as_of=view.as_of, want=10, ledger_hits=(),
             hidden_in=lambda items: set(),  # 这里只拿它的过滤条件
         )
         return {"chosen": chosen, "request": graph_request}
 
-    out = tools.run_tool("memory_search", {"query": "随便", **arguments}, replace(world.settings, caller=caller),
-                         tools._parse_search, answer)
+    out = search.run_tool("memory_search", {"query": "随便", **arguments}, replace(world.settings, caller=caller),
+                         search.parse_search, answer)
     return out["chosen"], out["request"]
 
 

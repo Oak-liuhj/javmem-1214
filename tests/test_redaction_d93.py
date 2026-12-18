@@ -7,7 +7,7 @@ import time
 
 import pytest
 
-from javmem.redaction import default_patterns, redact
+from javmem.domain.governance.redaction import default_patterns, redact
 
 PATTERNS = default_patterns()
 LETTERS = "KX" + "QZPM"

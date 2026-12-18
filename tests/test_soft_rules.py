@@ -1,10 +1,10 @@
-"""软变化的结论 → L5 的动作（J4.5，javmem.soft.rules）：六种结论各做什么，哪些进待确认。"""
+"""软变化的结论 → L5 的动作（J4.5，javmem.domain.extraction.soft.rules）：六种结论各做什么，哪些进待确认。"""
 
 from __future__ import annotations
 
 import pytest
 
-from javmem.soft import rules
+from javmem.domain.extraction.soft import rules
 
 SAID = "2026-11-07T10:30:00+08:00"
 

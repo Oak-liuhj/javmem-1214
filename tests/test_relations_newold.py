@@ -13,10 +13,10 @@ from helpers import World
 from test_relcheck import BANK, BRANCH, BROKER, DEPT, NOTE, OWNER, STOCK, TRADE, relation
 from test_write import day_packet, deliver, write
 
-from javmem.cli import main
-from javmem.pipeline.window import Window
-from javmem.pipeline.write import LedgerWriter
-from javmem.review import freeze
+from javmem.application.extraction.write import LedgerWriter
+from javmem.application.governance.review import freeze
+from javmem.domain.extraction.window import Window
+from javmem.interfaces.commands.cli import main
 
 LI = {"key": "e11", "mention": "小李", "name": "李一舟", "type": "人"}
 ZHOU = {"key": "e12", "mention": "老周", "name": "周建宇", "type": "人"}
@@ -365,8 +365,8 @@ def test_climbing_stops_after_five_levels_and_on_a_loop(world: World) -> None:
     ids = {row["canonical_name"]: row["entity_id"] for row in conn.execute("SELECT entity_id, canonical_name FROM entities")}
     scope = conn.execute("SELECT scope_partitions, scope_sensitive FROM relations WHERE relation_type = '隶属于' LIMIT 1").fetchone()
     writer = LedgerWriter(conn, extracted_by="l3-v1 fake", embedding_model="fake")
-    assert writer._top_unit(ids["示例层0号"], scope[0], scope[1]) == ids["示例层3号"]
-    assert writer._top_unit(ids["示例层4号"], scope[0], scope[1]) == ids["示例层6号"]
+    assert writer.families.top_unit(ids["示例层0号"], scope[0], scope[1]) == ids["示例层3号"]
+    assert writer.families.top_unit(ids["示例层4号"], scope[0], scope[1]) == ids["示例层6号"]
     conn.close()
     assert len(responsible(world)) == 2
 
@@ -426,7 +426,7 @@ def test_the_pause_day_is_the_written_start_or_the_day_it_is_said(world: World) 
 
 
 def test_scoring_reads_a_real_replacement_as_a_change(world: World) -> None:
-    from javmem.scoring.results import side_from_result
+    from javmem.evaluation.scoring.results import side_from_result
 
     deliver(world, day_packet("2026-11-01", "我：X1 票据在海港银行。"), day_packet("2026-11-07", "我：X1 票据转到东岸证券了。"))
     write(world, moved_extract).close()

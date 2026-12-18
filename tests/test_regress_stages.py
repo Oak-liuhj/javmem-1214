@@ -16,10 +16,10 @@ from pathlib import Path
 import pytest
 from query_world import build_world
 
-from javmem.cli import main
-from javmem.regress import evidence
-from javmem.regress import run as regress
-from javmem.regress.suite import load_suite
+from javmem.evaluation.regress import evidence
+from javmem.evaluation.regress import run as regress
+from javmem.evaluation.regress.suite import load_suite
+from javmem.interfaces.commands.cli import main
 
 QUESTIONS = [
     {"id": "S1", "query": "越南那批订单谁在跟？", "sources": ["2026-09-20_2330_desk-bot ｜ 越南那批订单交给小李跟。"]},
@@ -217,9 +217,9 @@ def children(calls: list[tuple[str, tuple[str, ...]]]):  # noqa: ANN201
             (Path(env["JAVMEM_DATA_DIR"]) / "ledger").mkdir(parents=True, exist_ok=True)
         if "--summary" in args:
             Path(args[args.index("--summary") + 1]).write_text(json.dumps({"this_run": {}, "facts": 3}), encoding="utf-8")
-        if module == "javmem.regress.evidence" and "--dump" in args:
+        if module == "javmem.evaluation.regress.evidence" and "--dump" in args:
             Path(args[args.index("--dump") + 1]).write_text(json.dumps(DUMP), encoding="utf-8")
-        if module == "javmem.regress.evidence" and "--score" in args:
+        if module == "javmem.evaluation.regress.evidence" and "--score" in args:
             Path(args[args.index("--out") + 1]).write_text(json.dumps(MEASURE), encoding="utf-8")
         if module == "javmem" and args[0] == "score":
             out = Path(args[args.index("--out") + 1])
@@ -244,7 +244,7 @@ def test_build_reads_neither_the_gold_nor_the_sources(tmp_path: Path, monkeypatc
     out = tmp_path / "建好的"
     assert main(["regress", "--suite", str(path), "--stage", "build", "--out", str(out)]) == 0, capsys.readouterr().out
     assert [args[0] for module, args in calls if module == "javmem"] == ["init", "intake", "write", "init", "intake", "write"]
-    asked = [args for module, args in calls if module == "javmem.regress.evidence"]
+    asked = [args for module, args in calls if module == "javmem.evaluation.regress.evidence"]
     assert len(asked) == 1 and asked[0][:2] == ("--dump", str(out / "retrieval-a" / regress.CANDIDATES_FILE))
     assert asked[0][asked[0].index("--questions") + 1] == str(tmp_path / "queries.json") and "--out" not in asked[0]
     assert not any(OUTSIDE in " ".join(args) for _, args in calls)
@@ -260,8 +260,8 @@ def test_build_reads_neither_the_gold_nor_the_sources(tmp_path: Path, monkeypatc
     result = tmp_path / "result.json"
     assert main(["regress", "--suite", str(path), "--stage", "score", "--from", str(out), "--work", str(tmp_path / "work"),
                  "--json", str(result)]) == 0
-    assert [(module, args[0]) for module, args in calls] == [("javmem", "score"), ("javmem.regress.evidence", "--score")]
-    scored = [args for module, args in calls if module == "javmem.regress.evidence"][0]
+    assert [(module, args[0]) for module, args in calls] == [("javmem", "score"), ("javmem.evaluation.regress.evidence", "--score")]
+    scored = [args for module, args in calls if module == "javmem.evaluation.regress.evidence"][0]
     assert scored[scored.index("--questions") + 1] == str(tmp_path / OUTSIDE / "全的题.json")
     assert scored[scored.index("--data") + 1] == str(out / "retrieval-a" / "data")
     found = json.loads(result.read_text(encoding="utf-8"))

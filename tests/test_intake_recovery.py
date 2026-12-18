@@ -11,8 +11,8 @@ import stat
 import pytest
 from helpers import CHAT_ID, World, build_packet, warnings_of
 
-import javmem.intake as intake
-from javmem.intake import _LibraryIntake
+import javmem.application.intake.intake as intake
+from javmem.application.intake.intake import _LibraryIntake
 
 
 class PowerCut(BaseException):

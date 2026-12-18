@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from javmem.config import ConfigError, Settings, parse_timezone
+from javmem.shared.runtime.config import ConfigError, Settings, parse_timezone
 
 
 def test_reads_the_four_documented_names(tmp_path: Path) -> None:

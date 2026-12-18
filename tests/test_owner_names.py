@@ -10,15 +10,15 @@ import pytest
 from helpers import World, build_packet, mail_header_block
 from test_write import checked_items, day_packet, deliver, l3_fact
 
-from javmem.cli import main
-from javmem.config import ConfigError
-from javmem.embedding import FakeEmbeddings
-from javmem.ledger import open_ledger
-from javmem.pipeline.batch import load_queued
-from javmem.pipeline.merge import load_owner_names, name_key, owner_by_name
-from javmem.pipeline.store import ResultStore
-from javmem.pipeline.vectors import VectorCache
-from javmem.pipeline.write import LedgerWriter, run_write
+from javmem.application.extraction.batch import load_queued
+from javmem.application.extraction.write import LedgerWriter, run_write
+from javmem.domain.extraction.merge import load_owner_names, name_key, owner_by_name
+from javmem.infrastructure.models.embedding import FakeEmbeddings
+from javmem.infrastructure.storage.ledger import open_ledger
+from javmem.infrastructure.storage.store import ResultStore
+from javmem.infrastructure.storage.vectors import VectorCache
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.config import ConfigError
 
 NAMES = frozenset({name_key("王小明"), name_key("Ming")})
 

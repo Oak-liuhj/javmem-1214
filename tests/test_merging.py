@@ -14,12 +14,12 @@ from helpers import World
 from spotter import SpotModel, extract_into_store
 from test_write import day_packet, dump
 
-from javmem.cli import main
-from javmem.config import Settings
-from javmem.entities import find_proposals
-from javmem.ledger import open_ledger
-from javmem.pipeline.merge import entity_id_of, name_key
-from javmem.zh import lexicon as lex
+from javmem.application.governance.entities import find_proposals
+from javmem.domain.extraction.merge import entity_id_of, name_key
+from javmem.domain.language import lexicon as lex
+from javmem.infrastructure.storage.ledger import open_ledger
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.config import Settings
 
 TABLE = [
     ("柏廷舟", [("柏廷舟", "人", "柏廷舟")]),
@@ -107,7 +107,7 @@ def test_merge_takes_effect_at_once(merged_world, capsys: pytest.CaptureFixture[
     assert proposal not in {item.proposal_id for item in find_proposals(conn, lex.load_lexicon(path))}
     conn.close()
     settings = Settings.from_env()
-    from javmem.patrol import run_patrol
+    from javmem.application.operations.patrol import run_patrol
 
     assert not [item for item in run_patrol(settings) if item.kind == "lexicon_changed"]
 

@@ -19,12 +19,26 @@ import pytest
 from helpers import CHAT_PACKET, MAIL_PACKET, World, build_packet
 from test_speed import full_scans
 
-from javmem import cli, patrol
-from javmem.cli import main
-from javmem.config import ConfigError, PatrolLimits, Settings
-from javmem.embedding import Embedder, EmbeddingError, EmbeddingReply, FakeEmbeddings, FakeEmbeddingServer
-from javmem.ledger import connect, latest_version, load_migrations, migrate, schema_version, transaction
-from javmem.patrol import PatrolItem, WriteTimer, record_write_run, run_patrol
+import javmem.interfaces.extraction.write as cli
+from javmem.application.operations import patrol
+from javmem.application.operations.patrol import PatrolItem, WriteTimer, record_write_run, run_patrol
+from javmem.infrastructure.models.embedding import (
+    Embedder,
+    EmbeddingError,
+    EmbeddingReply,
+    FakeEmbeddings,
+    FakeEmbeddingServer,
+)
+from javmem.infrastructure.storage.ledger import (
+    connect,
+    latest_version,
+    load_migrations,
+    migrate,
+    schema_version,
+    transaction,
+)
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.config import ConfigError, PatrolLimits, Settings
 
 SECRET = "槐荫渡口第七号木箱贴了蓝签"  # 编的：待确认、事实、实体里都放它，巡检的输出里不该出现
 STAMP = "2026-11-16T09:00:00+08:00"

@@ -13,10 +13,11 @@ from test_relcheck import BANK, BROKER, NOTE, OWNER, STOCK, ZHOU, relation
 from test_withdraw_mail import MASK, SENDER, delivered, two_mails
 from test_write import checked_items, day_packet, deliver, dump, l3_fact, write
 
-from javmem.cli import main
-from javmem.decisions import export_decisions, import_decisions
-from javmem.ledger import open_ledger, transaction
-from javmem.pipeline.merge import (
+from javmem.application.extraction.write import LedgerWriter
+from javmem.application.governance.decisions import export_decisions, import_decisions
+from javmem.application.governance.review import freeze
+from javmem.application.governance.withdraw import export_records, withdraw
+from javmem.domain.extraction.merge import (
     L5_VERSION,
     RelationClaimView,
     date_bounds,
@@ -24,11 +25,10 @@ from javmem.pipeline.merge import (
     relation_timeline,
     summarize_segment,
 )
-from javmem.pipeline.vectors import VectorCache
-from javmem.pipeline.window import Window
-from javmem.pipeline.write import LedgerWriter
-from javmem.review import freeze
-from javmem.withdraw import export_records, withdraw
+from javmem.domain.extraction.window import Window
+from javmem.infrastructure.storage.ledger import open_ledger, transaction
+from javmem.infrastructure.storage.vectors import VectorCache
+from javmem.interfaces.commands.cli import main
 
 ME = {"key": "e9", "mention": "我", "name": "我", "type": "人"}
 OTHER = {"key": "e10", "mention": "对方", "name": "对方", "type": "公司或机构"}
@@ -135,7 +135,7 @@ def test_an_end_and_a_new_start_make_two_segments(world: World) -> None:
 
 
 def test_ids_and_rows_do_not_depend_on_the_writing_order(world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from javmem.config import Settings
+    from javmem.shared.runtime.config import Settings
 
     packets = [
         day_packet("2026-11-01", "我：X1 票据在海港银行。"),
@@ -171,7 +171,7 @@ def test_the_kinship_wording_comes_from_the_earliest_claim_whatever_the_writing_
 ) -> None:
     """审阅第 6 条：亲属的具体说法按比对写法认（大小写不同的是同一条），关系那一行存的写法取这一段最早说的那一处，
     和写的先后无关。"""
-    from javmem.config import Settings
+    from javmem.shared.runtime.config import Settings
 
     def extract(window: Window) -> dict[str, object]:
         found = []
@@ -583,7 +583,7 @@ def test_a_hidden_frozen_fact_keeps_the_sender_masked_through_export_and_import(
     """审阅第 2 条（J4.1 留下的另一半）：冻结事实的证据早就全撤回了（藏着、证据行删光），导出冻结标记以后才按事实撤回
     这封信的发件人那一句，整本重建再导回：补回来的这条说话人、说法出自谁不能还是发件人的原名（照导出文件里“证据都撤回了”
     那条待确认记的包号找，和写账那边一样）。"""
-    from javmem.config import Settings
+    from javmem.shared.runtime.config import Settings
 
     delivered(world)
     write(world, hidden_fact_extract).close()
@@ -614,7 +614,7 @@ def test_a_hidden_frozen_fact_keeps_the_sender_masked_through_export_and_import(
 
 
 def test_scoring_reads_relations_from_a_ledger_that_writes_them(world: World) -> None:
-    from javmem.scoring.results import side_from_result
+    from javmem.evaluation.scoring.results import side_from_result
 
     deliver(world, day_packet("2026-11-01", "我：X1 票据在海港银行。"), day_packet("2026-11-03", "我：X1 票据从海港银行转走了。"))
     write(world, bank_extract).close()

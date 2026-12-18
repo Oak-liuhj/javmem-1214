@@ -13,22 +13,24 @@ from test_review import by_value, frozen_and_contradicted, reviews
 from test_withdraw import P1, TWO_DAYS, evidence_of, extract_and_write, facts, freeze, search, stocked, store_text
 from test_write import PATTERNS, day_packet, deliver, l3_fact, write
 
-import javmem.cli as cli
-import javmem.withdraw as withdraw_module
-from javmem.cli import main
-from javmem.config import ConfigError, Settings
-from javmem.export import facts as export_facts
-from javmem.ledger import connect_readonly
-from javmem.llm import FakeModel
-from javmem.pipeline.batch import load_queued
-from javmem.pipeline.render import render_window
-from javmem.pipeline.store import StoreBusy
-from javmem.pipeline.window import build_windows
-from javmem.pipeline.write import LedgerWriter
-from javmem.raw import raw_search, sentence_hash
-from javmem.review import decide
-from javmem.review import freeze as set_frozen
-from javmem.withdraw import export_records, unwithdraw, withdraw
+import javmem.application.governance.withdraw as withdraw_module
+from javmem.application.extraction.batch import load_queued
+from javmem.application.extraction.render import render_window
+from javmem.application.extraction.write import LedgerWriter
+from javmem.application.governance.review import decide
+from javmem.application.governance.review import freeze as set_frozen
+from javmem.application.governance.withdraw import export_records, unwithdraw, withdraw
+from javmem.application.query.export import facts as export_facts
+from javmem.application.query.raw_search import raw_search
+from javmem.domain.extraction.window import build_windows
+from javmem.infrastructure.models.llm import FakeModel
+from javmem.infrastructure.storage.ledger import connect_readonly
+from javmem.infrastructure.storage.raw_index import sentence_hash
+from javmem.infrastructure.storage.store import StoreBusy
+from javmem.interfaces.commands.cli import main
+from javmem.interfaces.extraction import extract as extract_cli
+from javmem.interfaces.extraction import write as write_cli
+from javmem.shared.runtime.config import ConfigError, Settings
 
 P2 = "2026-11-02_2330_desk-bot"
 P3 = "2026-11-03_2330_desk-bot"
@@ -112,7 +114,7 @@ def test_a_reply_subject_carrying_the_withdrawn_subject_is_reported(world: World
 def test_extraction_holds_the_store_lock_before_cutting_windows(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     stocked(world, *TWO_DAYS)
     deliver(world, day_packet("2026-11-03", "我：卡号尾号 6688 的那笔 3 万先别动。"))
-    real = cli.build_windows
+    real = extract_cli.build_windows
     outcome: list[str] = []
 
     def build_then_withdraw(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
@@ -124,7 +126,7 @@ def test_extraction_holds_the_store_lock_before_cutting_windows(world: World, mo
             outcome.append("busy")
         return windows
 
-    monkeypatch.setattr(cli, "build_windows", build_then_withdraw)
+    monkeypatch.setattr(extract_cli, "build_windows", build_then_withdraw)
     assert main(["extract", "--library", "prod", "--fake"]) == 0
     assert outcome == ["busy"] and world.packet_row(P3)["withdrawn_at"] is None
 
@@ -140,11 +142,11 @@ def test_write_takes_its_lock_before_loading(world: World, monkeypatch: pytest.M
     stocked(world, *TWO_DAYS)
     deliver(world, day_packet("2026-11-03", "我：卡号尾号 6688 的那笔 3 万先别动。"))
     assert main(["extract", "--library", "prod", "--fake"]) == 0
-    real = cli.load_queued
+    real = write_cli.load_queued
     order: list[str] = []
 
     def load(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
-        from javmem.pipeline.write import WriteBusy, WriteLock
+        from javmem.infrastructure.storage.write_lock import WriteBusy, WriteLock
 
         try:
             WriteLock(world.data).close()
@@ -153,7 +155,7 @@ def test_write_takes_its_lock_before_loading(world: World, monkeypatch: pytest.M
             order.append("lock held")
         return real(*args, **kwargs)
 
-    monkeypatch.setattr(cli, "load_queued", load)
+    monkeypatch.setattr(write_cli, "load_queued", load)
     assert main(["write", "--library", "prod", "--fake", "--fake-embeddings"]) == 0
     assert order == ["lock held"]
 
@@ -393,7 +395,7 @@ def test_a_cut_after_the_ledger_is_finished_by_running_again_without_targets(
 
 def test_packets_are_queued_before_the_store_forgets_their_windows(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     stocked(world, *TWO_DAYS)
-    from javmem.pipeline.store import ResultStore
+    from javmem.infrastructure.storage.store import ResultStore
 
     def cut(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
         raise PowerCut

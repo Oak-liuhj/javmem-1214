@@ -17,10 +17,8 @@ from pathlib import Path
 import pytest
 from helpers import World, build_packet
 
-from javmem.cli import main
-from javmem.config import ConfigError
-from javmem.pipeline import extract, reljudge
-from javmem.pipeline.extract import (
+from javmem.application.extraction import extract, reljudge
+from javmem.application.extraction.extract import (
     PROMPTS,
     SCHEMA,
     SCHEMA_V5,
@@ -35,6 +33,8 @@ from javmem.pipeline.extract import (
     uses_part_of,
     uses_pre_a,
 )
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.config import ConfigError
 
 BODY = "你是一个编出来的抽取器（只在测试里用）。\n\n## 规矩\n\n- 每一行带数字的话抽一条事实。\n"
 
@@ -136,7 +136,7 @@ def test_a_badly_declared_file_is_a_config_error(tmp_path: Path, text: str, says
 def test_a_misplaced_closing_line_keeps_the_body_out_of_the_error(tmp_path: Path) -> None:
     """收尾的 --- 放错了地方，正文里像“键: 值”的几行被当成了声明：报错、javmem versions 里只说有几个认不得的键，键名
     一个不列（D243 修补，审阅 ②③ 第 11 条：以前列出来的就是正文里的字）。"""
-    from javmem import versions
+    from javmem.application.operations import versions
 
     text = header().removesuffix("---\n") + "编的第一条规矩: 每一行带数字的话抽一条\nOutput: JSON only\n---\n" + BODY
     path = prompt_file(tmp_path, text)
@@ -219,7 +219,7 @@ def test_extract_and_write_with_a_prompt_file(world: World, tmp_path: Path, monk
 
 
 def test_versions_names_the_prompt_file(tmp_path: Path) -> None:
-    from javmem import versions
+    from javmem.application.operations import versions
 
     path = prompt_file(tmp_path, header() + BODY)
     found = extract.read_prompt_file(path)
@@ -233,7 +233,7 @@ def test_versions_names_the_prompt_file(tmp_path: Path) -> None:
 
 
 def test_the_drills_pass_the_prompt_file_on(tmp_path: Path) -> None:
-    from javmem.drill import common, poison
+    from javmem.evaluation.drill import common, poison
 
     base = {"JAVMEM_L3_PROMPT_FILE": str(tmp_path / "候选.md"), "JAVMEM_LLM_API_KEY": "sk-not-real"}
     env = common.drill_env(base, data=tmp_path / "data", token_ledger=tmp_path / "t.csv")
@@ -246,8 +246,8 @@ def test_the_drills_pass_the_prompt_file_on(tmp_path: Path) -> None:
 
 def test_the_merge_tool_wants_the_same_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """合并工具照账本的 extracted_by 重写窗口：当初是文件抽的，现在要配上同一个文件（一个字不差）才合并。"""
-    from javmem import merging
-    from javmem.pipeline.verify import L4_VERSION
+    from javmem.application.extraction.verify import L4_VERSION
+    from javmem.application.governance import merging
 
     path = prompt_file(tmp_path, header() + BODY)
     name = extract.read_prompt_file(path).name

@@ -7,17 +7,33 @@ from datetime import timezone
 
 import pytest
 from helpers import World, build_packet
-from test_graph import PACKET_IDS, PACKETS, TZ, assert_matches_ledger, connect_graph, expected, ledger, rich_extract, run_sync
+from test_graph import (
+    PACKET_IDS,
+    PACKETS,
+    TZ,
+    assert_matches_ledger,
+    connect_graph,
+    expected,
+    ledger,
+    rich_extract,
+    run_sync,
+)
 from test_write import day_packet, deliver, write
 
-from javmem.cli import main
-from javmem.embedding import EmbeddingReply, FakeEmbeddings, _estimate_tokens, fake_vector, pack_vector
-from javmem.graph import dirty, neo
-from javmem.graph.memory import MemoryGraph
-from javmem.graph.project import Projector, scope_info
-from javmem.graph.sync import RelationVectors, compare, expected_lines, export_lines, sync
-from javmem.pipeline.vectors import VectorCache
-from javmem.withdraw import withdraw
+from javmem.application.governance.withdraw import withdraw
+from javmem.application.graph.project import Projector, scope_info
+from javmem.application.graph.sync import RelationVectors, compare, expected_lines, export_lines, sync
+from javmem.evaluation.testing.memory_graph import MemoryGraph
+from javmem.infrastructure.graph import dirty, neo
+from javmem.infrastructure.models.embedding import (
+    EmbeddingReply,
+    FakeEmbeddings,
+    _estimate_tokens,
+    fake_vector,
+    pack_vector,
+)
+from javmem.infrastructure.storage.vectors import VectorCache
+from javmem.interfaces.commands.cli import main
 
 
 def test_an_item_written_before_a_lost_reply_is_still_removed_later(world: World) -> None:
@@ -229,7 +245,7 @@ def test_relation_vectors_come_from_the_cache_without_a_service(world: World) ->
     graph_two = MemoryGraph()
     conn = ledger(world)
     try:
-        from javmem.graph.sync import enable
+        from javmem.application.graph.sync import enable
 
         enable(conn, graph_two.create_marker("prod", "x"))
         with VectorCache(world.data / "vectors") as cache:
@@ -267,7 +283,6 @@ def test_fake_relation_vectors_are_refused_on_a_ledger_with_real_vectors(world: 
 
 
 from test_graph import spot_world  # noqa: E402,F401
-
 
 # ---------- 第二遍审阅（修过的部分） ----------
 

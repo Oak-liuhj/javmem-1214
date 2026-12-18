@@ -1,4 +1,4 @@
-"""接 Graphiti 的那一层（javmem.side.graph）：没装 graphiti-core（CI 就没装）整个跳过。在 .venv-side 里跑。
+"""接 Graphiti 的那一层（javmem.application.comparison.graph）：没装 graphiti-core（CI 就没装）整个跳过。在 .venv-side 里跑。
 
 本机 Qwen 用测试自己在本机随机端口起的假服务，体检库不连。"""
 
@@ -18,11 +18,11 @@ import pytest
 if importlib.util.find_spec("graphiti_core") is None:  # 不 import：import 之前要先关上报统计
     pytest.skip("没装 graphiti-core（pip install -e .[side]）", allow_module_level=True)
 
-from javmem.pipeline.relcheck import ALLOWED
-from javmem.side import graph
-from javmem.side.config import SideSettings
-from javmem.side.store import SideStore
-from javmem.usage import TokenLedger
+from javmem.application.comparison import graph
+from javmem.application.comparison.config import SideSettings
+from javmem.application.comparison.store import SideStore
+from javmem.application.extraction.relcheck import ALLOWED
+from javmem.shared.runtime.usage import TokenLedger
 
 
 def test_kit_turns_off_telemetry_and_dotenv_and_builds_types() -> None:

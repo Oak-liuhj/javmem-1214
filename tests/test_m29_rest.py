@@ -27,14 +27,15 @@ from test_graph_up import COMPOSE, TEST_COMPOSE
 from test_m29_graph_up import OTHER_COMPOSE, SIDE_COMPOSE
 from test_schedule import FakeScheduler, files, fixed, install, other_task, plan_text, write_plan  # noqa: F401
 
-from javmem import cycle
-from javmem.config import ConfigError
-from javmem.graph import up as graph_up
-from javmem.schedule import cli as schedule_cli
-from javmem.schedule import proc, windows
-from javmem.schedule.plan import parse_plan
-from javmem.schedule.status import gather
-from javmem.schedule.windows import Done, WindowsScheduler
+from javmem.application.operations import cycle
+from javmem.application.operations import graph_up as graph_up
+from javmem.application.operations.schedule import windows
+from javmem.application.operations.schedule.plan import parse_plan
+from javmem.application.operations.schedule.status import gather
+from javmem.application.operations.schedule.windows import Done, WindowsScheduler
+from javmem.infrastructure.operations import proc
+from javmem.interfaces.operations import schedule_cli as schedule_cli
+from javmem.shared.runtime.config import ConfigError
 
 TWO = "\n  round: {at: '06:30', budget: 300000}\n  patrol: {at: '08:45'}\n"
 QUOTES = "'\u2018\u2019\u201a\u201b"  # PowerShell 都当单引号读：ASCII 那一个，加 U+2018 到 U+201B

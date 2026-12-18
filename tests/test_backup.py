@@ -21,14 +21,14 @@ from helpers import CHAT_ID, REPO_ROOT, SHANGHAI, World, build_packet
 from test_admin_graph import graphed  # noqa: F401  夹具：接着内存里的图、整张同步过的账本（撤回清向量那几条测试的那一份）
 from test_write import day_packet, deliver
 
-from javmem.backup import MANIFEST, STATUS_FILE
-from javmem.cli import main
-from javmem.graph.sync import enable
-from javmem.intake import intake_lock
-from javmem.ledger import open_ledger
-from javmem.patrol import run_patrol
-from javmem.pipeline.store import ResultStore
-from javmem.pipeline.write import WriteLock
+from javmem.application.graph.sync import enable
+from javmem.application.intake.intake import intake_lock
+from javmem.application.operations.backup import MANIFEST, STATUS_FILE
+from javmem.application.operations.patrol import run_patrol
+from javmem.infrastructure.storage.ledger import open_ledger
+from javmem.infrastructure.storage.store import ResultStore
+from javmem.infrastructure.storage.write_lock import WriteLock
+from javmem.interfaces.commands.cli import main
 
 P1 = "2026-11-01_2330_desk-bot"
 P2 = "2026-11-02_2330_desk-bot"
@@ -190,8 +190,8 @@ def test_waits_for_a_lock_that_is_let_go(stocked: World, tmp_path: Path) -> None
 
 def test_the_backup_lock_is_the_same_one_extraction_takes(stocked: World, tmp_path: Path) -> None:
     """结果库的锁：备份拿着的时候，抽取（ResultStore(exclusive=True)）拿不到。"""
-    from javmem.backup import store_lock
-    from javmem.pipeline.store import StoreBusy
+    from javmem.application.operations.backup import store_lock
+    from javmem.infrastructure.storage.store import StoreBusy
 
     with store_lock(stocked.data / "l3"):
         with pytest.raises(StoreBusy):
@@ -269,7 +269,7 @@ def test_a_backup_cut_off_halfway_leaves_no_manifest(
     stocked: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """清单写到一半、拷到一半断了的暂存没有清单：推异地、恢复都认得出来，下一次备份照常补好。"""
-    import javmem.backup as backup_module
+    import javmem.application.operations.backup as backup_module
 
     staging = tmp_path / "staging"
     assert backup(staging) == 0
@@ -659,7 +659,7 @@ def test_the_side_store_is_swept_and_forgets_the_checkup_db_after_restore(world:
     from test_side import PACKET_ID as SIDE_PACKET
     from test_side import FakeGraph, _packet, _ran
 
-    from javmem.side.store import SideStore
+    from javmem.application.comparison.store import SideStore
 
     _packet(world)
     with SideStore.open(world.data, "prod") as store:
@@ -744,7 +744,7 @@ def test_a_file_that_cannot_be_copied_is_not_taken_as_gone(
     stocked: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """拷不过去（比如暂存那边的路径太长，Windows 报的错和“文件没了”是同一种）：源文件还在就不能当成打包方拿走了。"""
-    import javmem.backup as backup_module
+    import javmem.application.operations.backup as backup_module
 
     real = backup_module.shutil.copyfile
 
@@ -797,7 +797,7 @@ def test_a_staged_copy_that_went_bad_is_copied_again(stocked: World, tmp_path: P
 
 
 def test_two_backups_into_one_staging_at_the_same_time(stocked: World, tmp_path: Path) -> None:
-    from javmem.backup import staging_lock
+    from javmem.application.operations.backup import staging_lock
 
     staging = tmp_path / "staging"
     assert backup(staging) == 0
@@ -808,8 +808,8 @@ def test_two_backups_into_one_staging_at_the_same_time(stocked: World, tmp_path:
 def test_files_are_copied_while_the_three_locks_are_held(
     stocked: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import javmem.backup as backup_module
-    from javmem.pipeline.write import WriteBusy
+    import javmem.application.operations.backup as backup_module
+    from javmem.infrastructure.storage.write_lock import WriteBusy
 
     real = backup_module._copy_plain
     seen: list[str] = []
@@ -858,7 +858,7 @@ def test_a_staging_whose_data_folder_is_a_link_is_refused(stocked: World, tmp_pa
 def test_a_full_disk_while_copying_a_database_is_not_called_a_broken_database(
     stocked: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import javmem.backup as backup_module
+    import javmem.application.operations.backup as backup_module
 
     def full(source: Path, target: Path) -> None:
         raise sqlite3.OperationalError("database or disk is full")
@@ -884,7 +884,7 @@ def test_withdrawal_lists_must_say_which_library(stocked: World, tmp_path: Path)
 def test_the_restored_copy_forgets_the_graph_even_when_the_restore_stops_halfway(
     stocked: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import javmem.backup as backup_module
+    import javmem.application.operations.backup as backup_module
 
     conn = open_ledger(stocked.settings.library("prod"))
     try:
@@ -925,7 +925,7 @@ def test_a_file_that_became_a_folder_does_not_break_later_backups(stocked: World
 
 def test_patrol_flags_a_backup_that_stopped_being_pushed(stocked: World, tmp_path: Path) -> None:
     """推过异地的数据目录，后来的备份都没推（比如按时跑的那一行漏了 --push）：照样报。"""
-    from javmem.backup import backup as run_backup
+    from javmem.application.operations.backup import backup as run_backup
 
     script = tmp_path / "push.py"
     script.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
@@ -942,8 +942,8 @@ def test_patrol_flags_a_backup_that_stopped_being_pushed(stocked: World, tmp_pat
 def test_checks_skipped_is_not_compared_after_restore(stocked: World, tmp_path: Path) -> None:
     """巡检“这一回没看的那几种”（checks_skipped）不比：备份拿着收件锁跑巡检，对账那几样一定是“没看”的（intake_busy），
     恢复出来的那一份没人拿着锁、照常看，两边这一条一定对不上。清单里记着它也不算巡检多了少了。"""
-    from javmem.backup import PATROL_NOT_COMPARED
-    from javmem.patrol import CHECKS_SKIPPED
+    from javmem.application.operations.backup import PATROL_NOT_COMPARED
+    from javmem.application.operations.patrol import CHECKS_SKIPPED
 
     assert CHECKS_SKIPPED in PATROL_NOT_COMPARED
     staging = tmp_path / "staging"
@@ -1041,10 +1041,10 @@ def test_an_inbox_packet_written_with_a_bom_is_recognised(stocked: World, tmp_pa
 def test_a_restore_that_stops_while_copying_still_forgets_the_graphs(
     stocked: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import javmem.backup as backup_module
     from test_side import FakeGraph, _packet, _ran
 
-    from javmem.side.store import SideStore
+    import javmem.application.operations.backup as backup_module
+    from javmem.application.comparison.store import SideStore
 
     _packet(stocked)
     with SideStore.open(stocked.data, "prod") as store:
@@ -1133,7 +1133,7 @@ def test_the_staging_owner_is_checked_again_once_the_lock_is_held(
     stocked: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """拿到暂存目录的锁以后再核一遍是谁的：两个数据目录同时往一个新的暂存目录备份，后拿到锁的那个不能把前一个的删了。"""
-    import javmem.backup as backup_module
+    import javmem.application.operations.backup as backup_module
 
     staging = tmp_path / "staging"
     staging.mkdir()
@@ -1149,7 +1149,7 @@ def test_wait_is_one_deadline_for_all_the_locks(stocked: World, tmp_path: Path) 
     """--wait 是一共等多久：暂存目录的锁等了一阵，剩下的三把只等剩下的那些。"""
     import time
 
-    from javmem.backup import staging_lock
+    from javmem.application.operations.backup import staging_lock
 
     staging = tmp_path / "staging"
     assert backup(staging) == 0

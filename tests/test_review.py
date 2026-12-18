@@ -10,11 +10,11 @@ import pytest
 from helpers import CHAT_ID, World, build_packet, warnings_of
 from test_write import day_packet, deliver, facts, l3_fact, ship_extract, write
 
-from javmem.cli import main
-from javmem.intake import intake_lock
-from javmem.patrol import AckError, acknowledge, run_patrol
-from javmem.review import EXPIRE_DAYS, ReviewError, decide, freeze, remind
-from javmem.withdraw import withdraw
+from javmem.application.governance.review import EXPIRE_DAYS, ReviewError, decide, freeze, remind
+from javmem.application.governance.withdraw import withdraw
+from javmem.application.intake.intake import intake_lock
+from javmem.application.operations.patrol import AckError, acknowledge, run_patrol
+from javmem.interfaces.commands.cli import main
 
 SHANGHAI = timezone(timedelta(hours=8))
 NOW = datetime(2026, 11, 9, 8, 30, tzinfo=SHANGHAI)
@@ -108,7 +108,7 @@ def test_freeze_refuses_unknown_and_hidden_facts(world: World) -> None:
 
 
 def test_freeze_is_busy_while_writing(world: World) -> None:
-    from javmem.pipeline.write import WriteLock
+    from javmem.infrastructure.storage.write_lock import WriteLock
 
     deliver(world, day_packet("2026-11-01", "我：越南那批订单 11-15 出货。"))
     write(world, ship_extract).close()
@@ -241,7 +241,7 @@ def test_open_items_older_than_30_days_keep_both(world: World, capsys: pytest.Ca
 
 
 def test_reminder_counts_but_does_not_expire_while_writing(world: World) -> None:
-    from javmem.pipeline.write import WriteLock
+    from javmem.infrastructure.storage.write_lock import WriteLock
 
     frozen_and_contradicted(world)
     created = datetime.fromisoformat(str(world.rows("SELECT created_at FROM review_queue")[0]["created_at"]))

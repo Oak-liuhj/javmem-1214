@@ -1,4 +1,4 @@
-"""软变化判定的那一次调用（J4.5，javmem.soft.judge）：发什么、回复的校验、存法、一批怎么调。假模型，例子都是编的。"""
+"""软变化判定的那一次调用（J4.5，javmem.application.extraction.soft.judge）：发什么、回复的校验、存法、一批怎么调。假模型，例子都是编的。"""
 
 from __future__ import annotations
 
@@ -11,13 +11,8 @@ from pathlib import Path
 
 import pytest
 
-from javmem.llm import ModelReply, Usage
-from javmem.pipeline.extract import CACHED, DONE, FAILED, ExtractOptions, FormatError
-from javmem.redaction import RedactionPattern, default_patterns
-from javmem.soft import rules
-from javmem.soft.cases import Case, Line, OldItem
-from javmem.soft.claude import FakeSoftModel, fake_soft
-from javmem.soft.judge import (
+from javmem.application.extraction.extract import CACHED, DONE, FAILED, ExtractOptions, FormatError
+from javmem.application.extraction.soft.judge import (
     PROMPT_SHA256,
     PROMPT_VERSION,
     PURPOSE,
@@ -34,7 +29,12 @@ from javmem.soft.judge import (
     run_judge,
     verdict_records,
 )
-from javmem.usage import TokenLedger
+from javmem.domain.extraction.soft import rules
+from javmem.domain.extraction.soft.cases import Case, Line, OldItem
+from javmem.domain.governance.redaction import RedactionPattern, default_patterns
+from javmem.infrastructure.models.claude import FakeSoftModel, fake_soft
+from javmem.infrastructure.models.llm import ModelReply, Usage
+from javmem.shared.runtime.usage import TokenLedger
 
 QUICK = ExtractOptions(tag="soft-test", sleep=lambda _: None, backoff_base=0.0)
 
@@ -302,7 +302,7 @@ def test_limit_leaves_the_rest_for_later(tmp_path: Path) -> None:
 
 
 def test_only_one_judge_per_store(tmp_path: Path) -> None:
-    from javmem.soft.judge import StoreBusy
+    from javmem.application.extraction.soft.judge import StoreBusy
 
     with SoftStore(tmp_path, exclusive=True):
         with pytest.raises(StoreBusy):

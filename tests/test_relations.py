@@ -15,10 +15,17 @@ import pytest
 from helpers import World
 from test_write import day_packet, deliver, l3_fact, write
 
-from javmem.ledger import connect, load_migrations, migrate, schema_version, table_names, transaction
-from javmem.pipeline.window import Window
-from javmem.review import freeze
-from javmem.withdraw import withdraw
+from javmem.application.governance.review import freeze
+from javmem.application.governance.withdraw import withdraw
+from javmem.domain.extraction.window import Window
+from javmem.infrastructure.storage.ledger import (
+    connect,
+    load_migrations,
+    migrate,
+    schema_version,
+    table_names,
+    transaction,
+)
 
 J41 = next(m.version for m in load_migrations() if m.name == "0020_relations.sql")
 PACKET = "2026-11-08_2330_demo-bot"

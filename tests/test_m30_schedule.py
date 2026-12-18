@@ -24,9 +24,9 @@ import pytest
 from helpers import World
 from test_schedule import FakeScheduler, files, fixed, install, other_task, plan_text, write_plan  # noqa: F401
 
-from javmem.config import Settings
-from javmem.schedule import cli as schedule_cli
-from javmem.schedule.windows import HAS_NOT_RUN, OsTask, source_for
+from javmem.application.operations.schedule.windows import HAS_NOT_RUN, OsTask, source_for
+from javmem.interfaces.operations import schedule_cli as schedule_cli
+from javmem.shared.runtime.config import Settings
 
 TWO = "\n  round: {at: '06:30', budget: 300000}\n  patrol: {at: '08:45'}\n"
 ANOTHER = "javmem-schedule 0123456789ab"  # 另一个数据目录装的（编的指纹）

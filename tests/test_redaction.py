@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 from helpers import CHAT_PACKET, MAIL_PACKET
 
-from javmem.config import ConfigError
-from javmem.redaction import default_patterns, load_patterns, redact, scan_types
+from javmem.domain.governance.redaction import default_patterns, load_patterns, redact, scan_types
+from javmem.shared.runtime.config import ConfigError
 
 PATTERNS = default_patterns()
 

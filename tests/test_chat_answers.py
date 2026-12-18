@@ -2,7 +2,7 @@
 
 Bot 问的那句话里写着这一条的编号“（待确认 Q……）”，问法是“要不要照新说的改”。问完以后主人的第一条消息（同一包或者
 接着的下一包、30 分钟以内、中间 Bot 没问别的待确认），或者主人引用了那句问话回的（隔多久都算），就是回答。照
-javmem.pipeline.answers 的死规矩认：认得出就照答案定（谁定的是主人，记着问话、回答是哪一句），认不出不猜。
+javmem.domain.governance.answers 的死规矩认：认得出就照答案定（谁定的是主人，记着问话、回答是哪一句），认不出不猜。
 """
 
 from __future__ import annotations
@@ -13,7 +13,23 @@ from pathlib import Path
 import pytest
 from helpers import World
 from test_corrections import (
-    ASKED, BEIYU, CHENG, GAO_RULES, JOB_RULES, K7, K7_RULES, KAN, MI, TEA, current, new_job, one, rel_rows, reviews, rules, sid,
+    ASKED,
+    BEIYU,
+    CHENG,
+    GAO_RULES,
+    JOB_RULES,
+    K7,
+    K7_RULES,
+    KAN,
+    MI,
+    TEA,
+    current,
+    new_job,
+    one,
+    rel_rows,
+    reviews,
+    rules,
+    sid,
     together,
 )
 from test_relations_frozen import frozen_bank
@@ -24,11 +40,11 @@ from test_relcheck import BANK, BROKER, NOTE, OWNER
 from test_withdraw_review import rebuilt_world
 from test_write import day_packet, deliver, l3_fact, write
 
-from javmem.cli import main
-from javmem.decisions import SCHEMA, export_decisions, import_decisions
-from javmem.ledger import open_ledger
-from javmem.pipeline import answers
-from javmem.review import ReviewError, freeze, open_items, remind
+from javmem.application.governance.decisions import SCHEMA, export_decisions, import_decisions
+from javmem.application.governance.review import ReviewError, freeze, open_items, remind
+from javmem.domain.governance import answers
+from javmem.infrastructure.storage.ledger import open_ledger
+from javmem.interfaces.commands.cli import main
 
 FROZEN_RULES = rules(
     ("交给宓春生负责", MI, "负责", TEA, {}),

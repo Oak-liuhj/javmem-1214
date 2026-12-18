@@ -20,15 +20,15 @@ from test_relcheck import BANK, BROKER, OWNER, relation
 from test_withdraw_review import rebuilt_world
 from test_write import day_packet, deliver, write
 
-from javmem.cli import main
-from javmem.decisions import export_decisions, import_decisions
-from javmem.ledger import open_ledger
-from javmem.pipeline import correct
-from javmem.pipeline.verify import Finding
-from javmem.pipeline.window import Window
-from javmem.pipeline.write import LedgerWriter
-from javmem.review import freeze, open_items, remind
-from javmem.withdraw import requeue_packets
+from javmem.application.extraction.verify import Finding
+from javmem.application.extraction.write import LedgerWriter
+from javmem.application.governance.decisions import export_decisions, import_decisions
+from javmem.application.governance.review import freeze, open_items, remind
+from javmem.application.governance.withdraw import requeue_packets
+from javmem.domain.extraction.window import Window
+from javmem.domain.governance import correct
+from javmem.infrastructure.storage.ledger import open_ledger
+from javmem.interfaces.commands.cli import main
 
 MI = {"key": "e21", "mention": "宓春生", "name": "宓春生", "type": "人"}
 KAN = {"key": "e22", "mention": "阚星野", "name": "阚星野", "type": "人"}

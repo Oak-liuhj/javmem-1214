@@ -3,6 +3,8 @@ name: CI
 # 在两条长期分支上跑；合进 dev 之前想先看 CI 的（改了 ci.yml、锁文件、要真 Neo4j 的测试这类），
 # 把分支另推一份到 ci/ 开头的名字（比如 ci/u2-a），也跑（U2 甲）。别的分支推上去不跑，省 CI 的分钟
 on:
+  pull_request:
+    branches: [main, dev]
   push:
     branches: [main, dev, "ci/**"]
 
@@ -37,6 +39,17 @@ jobs:
         run: |
           python -m pip install --require-hashes --no-deps -r requirements/dev.txt
           python -m pip install --no-deps --no-build-isolation -e .
+      - name: 代码规范、分层和历史问题基线
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          python -m pip install --require-hashes --no-deps -r requirements/quality.txt
+          python -m ruff format --check src tools
+          python -m ruff check src tools
+          python -m ruff check tests --select I
+          python -m mypy --strict tools/check_quality.py
+          lint-imports --no-cache
+          python tools/check_quality.py
       # 照 README 跑一遍不要密钥的演示（U3 戊，11-20）：两种机器都跑，空的 Windows 上 README 那一圈也走一遍；
       # 以后 Windows 上的演示坏了也有东西拦着。输出放 runner 的临时目录；不给任何密钥（演示自己也去掉所有 JAVMEM_*）
       - name: 演示

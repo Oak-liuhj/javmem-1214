@@ -12,13 +12,13 @@ import pytest
 from helpers import World
 from test_schedule import USER, FakeScheduler, files, fixed, install, other_task, plan_text, write_plan  # noqa: F401
 
-from javmem.config import ConfigError
-from javmem.schedule import cli as schedule_cli
-from javmem.schedule import proc
-from javmem.schedule.cron import crontab_lines
-from javmem.schedule.plan import parse_plan
-from javmem.schedule.status import gather
-from javmem.schedule.windows import HAS_NOT_RUN, OsTask, install_id
+from javmem.application.operations.schedule.cron import crontab_lines
+from javmem.application.operations.schedule.plan import parse_plan
+from javmem.application.operations.schedule.status import gather
+from javmem.application.operations.schedule.windows import HAS_NOT_RUN, OsTask, install_id
+from javmem.infrastructure.operations import proc
+from javmem.interfaces.operations import schedule_cli as schedule_cli
+from javmem.shared.runtime.config import ConfigError
 
 ROUND_ONLY = "\n  round: {at: '06:30', budget: 300000}\n"
 
@@ -118,7 +118,7 @@ def test_status_from_another_account_reads_only_our_half(world: World, tmp_path:
                                                          fixed: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake = FakeScheduler()
     install(world.settings, write_plan(tmp_path, plan_text(files)), fake, "--yes")
-    monkeypatch.setattr("javmem.schedule.windows.current_user", lambda: "TESTPC\\somebody-else")
+    monkeypatch.setattr("javmem.application.operations.schedule.windows.current_user", lambda: "TESTPC\\somebody-else")
 
     def refuse(folder: str) -> list[OsTask]:
         raise AssertionError("别的账户看不到这个账户的任务：不该去问")

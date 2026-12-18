@@ -30,7 +30,7 @@ from officegen import (
 )
 from test_attachments import PATTERNS
 
-from javmem import attachments as reader
+from javmem.infrastructure.intake import attachments as reader
 
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 XLS = "application/vnd.ms-excel"

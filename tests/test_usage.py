@@ -1,4 +1,4 @@
-"""token 账（javmem.usage）：U2 甲（D205 ⑪）加的一列 response_model，记接口说它实际用的是哪个模型。
+"""token 账（javmem.shared.runtime.usage）：U2 甲（D205 ⑪）加的一列 response_model，记接口说它实际用的是哪个模型。
 
 - 新的账文件，表头最后多一列 response_model；
 - 11-19 以前的账文件表头没有这一列：表头不改（几个进程同时往里记，改表头要整个重写），新记的行照样在最后多一格，
@@ -15,14 +15,14 @@ from pathlib import Path
 import pytest
 from helpers import build_packet, file_name
 
-from javmem.llm import FakeModel, ModelError, ModelReply, Usage, fake_extract
-from javmem.packet import parse_packet
-from javmem.pipeline.extract import DONE, ExtractOptions, run_extraction
-from javmem.pipeline.normalize import normalize
-from javmem.pipeline.store import ResultStore
-from javmem.pipeline.window import build_windows
-from javmem.redaction import default_patterns
-from javmem.usage import FIELDS, OLD_FIELDS, TokenLedger, clean_model
+from javmem.application.extraction.extract import DONE, ExtractOptions, run_extraction
+from javmem.domain.extraction.normalize import normalize
+from javmem.domain.extraction.window import build_windows
+from javmem.domain.governance.redaction import default_patterns
+from javmem.domain.intake.packet import parse_packet
+from javmem.infrastructure.models.llm import FakeModel, ModelError, ModelReply, Usage, fake_extract
+from javmem.infrastructure.storage.store import ResultStore
+from javmem.shared.runtime.usage import FIELDS, OLD_FIELDS, TokenLedger, clean_model
 
 OPTIONS = ExtractOptions(sleep=lambda seconds: None, concurrency=1)
 
@@ -135,7 +135,7 @@ def test_failed_calls_book_the_name_when_the_reply_had_one(tmp_path: Path) -> No
 
 def test_the_real_client_passes_the_name_on_errors() -> None:
     """OpenAIChat：回了 200、拒答或者结构认不出的，ModelError 带着回复里的模型名（照 service_tier 那样）。"""
-    import javmem.llm as llm
+    import javmem.infrastructure.models.llm as llm
 
     chat = llm.OpenAIChat(llm.LLMSettings(api_key="k" * 20))
     body = {"model": "model-x-2026-11-01", "usage": {"prompt_tokens": 3, "completion_tokens": 1},

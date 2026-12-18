@@ -14,31 +14,31 @@ from pathlib import Path
 import pytest
 from helpers import build_packet, file_name
 
-from javmem.config import ConfigError
-from javmem.llm import FakeModel, ModelReply, Usage
-from javmem.packet import parse_packet
-from javmem.pipeline.extract import DONE, ExtractOptions, map_output, prepare, run_extraction, window_row
-from javmem.pipeline.normalize import Scope, normalize
-from javmem.pipeline.preb import (
+from javmem.application.extraction.extract import DONE, ExtractOptions, map_output, prepare, run_extraction, window_row
+from javmem.application.extraction.preb import (
     PRE_B_VERSION,
-    Rosters,
     Item,
     LocalModel,
     PreB,
     PreBSettings,
     Roster,
+    Rosters,
     apply_notes,
     looks_like_account,
     packet_groups,
     window_context,
 )
-from javmem.pipeline.render import RenderedWindow, render_window
-from javmem.pipeline.store import ResultStore
-from javmem.pipeline.verify import verify_windows
-from javmem.pipeline.window import Window, build_windows
-from javmem.redaction import default_patterns
-from javmem.usage import TokenLedger
-from javmem.zh.lexicon import Lexicon, load_lexicon
+from javmem.application.extraction.render import RenderedWindow, render_window
+from javmem.application.extraction.verify import verify_windows
+from javmem.domain.extraction.normalize import Scope, normalize
+from javmem.domain.extraction.window import Window, build_windows
+from javmem.domain.governance.redaction import default_patterns
+from javmem.domain.intake.packet import parse_packet
+from javmem.domain.language.lexicon import Lexicon, load_lexicon
+from javmem.infrastructure.models.llm import FakeModel, ModelReply, Usage
+from javmem.infrastructure.storage.store import ResultStore
+from javmem.shared.runtime.config import ConfigError
+from javmem.shared.runtime.usage import TokenLedger
 
 PATTERNS = default_patterns()
 OPTIONS = ExtractOptions(sleep=lambda seconds: None, concurrency=1)
@@ -319,7 +319,7 @@ def checked_one(tmp_path: Path, text: str, proposed: list[dict[str, str]]):
 
 
 def test_values_read_dates_codes_amounts_the_same_way() -> None:
-    from javmem.pipeline.preb_keys import values_of
+    from javmem.domain.extraction.preb_keys import values_of
 
     for text in ("7/14", "07-14", "7月14日", "2026-07-14", "2026年7月14日", "14 Jul", "Jul 14"):
         assert values_of(f"X3 累购 {text}")["日子"] == {"07-14"}, text
@@ -329,7 +329,7 @@ def test_values_read_dates_codes_amounts_the_same_way() -> None:
 
 
 def test_only_values_stuck_to_the_mention_count() -> None:
-    from javmem.pipeline.preb_keys import values_near
+    from javmem.domain.extraction.preb_keys import values_near
 
     assert values_near("那张 7/19 的 X3 累购今天敲出了。", "X3 累购")["日子"] == {"07-19"}
     assert not any(values_near("X3 累购 9/15 到期，付 1.2 万。", "X3 累购").values())  # 事件的日子、金额不算
@@ -390,7 +390,7 @@ def test_blocked_rows_land_in_the_store(tmp_path: Path, store: ResultStore) -> N
 
 def test_short_whole_number_with_m_is_not_an_amount(tmp_path: Path) -> None:
     """“6M”“12m”多半是期限（6 个月）或者 3M 这家公司，不算金额；1.2M、USD 5M、5 million、500k、470 万照旧算。"""
-    from javmem.pipeline.preb_keys import values_of
+    from javmem.domain.extraction.preb_keys import values_of
 
     for text in ("X1 FCN 6M", "12m 期限", "3M 公司"):
         assert not values_of(text)["金额"], text
@@ -472,7 +472,7 @@ class BagEmbeddings:
     def embed(self, texts):
         import hashlib
 
-        from javmem.embedding import EMBEDDING_DIM, EmbeddingReply, pack_vector
+        from javmem.infrastructure.models.embedding import EMBEDDING_DIM, EmbeddingReply, pack_vector
 
         self.calls.append(list(texts))
         vectors = []
@@ -568,7 +568,7 @@ def test_candidates_are_the_most_alike_of_the_same_class(tmp_path: Path) -> None
 
 
 def test_choice_probs_keep_room_for_other_answers() -> None:
-    from javmem.pipeline.preb_pick import choice_probs
+    from javmem.application.extraction.preb_pick import choice_probs
 
     def out(*tops: tuple[str, float]):
         return {"choices": [{"logprobs": {"content": [{"token": tops[0][0], "top_logprobs": [
@@ -665,7 +665,7 @@ def test_a_deal_phrase_written_twice_in_a_line_is_not_marked(tmp_path: Path) -> 
 
 def test_embedding_outage_leaves_the_window_unmarked(tmp_path: Path, store: ResultStore) -> None:
     """向量服务出错：不悄悄换成名单的先后挑，这个窗口不标、不存，照原样交给 L3（下回还会标）。"""
-    from javmem.embedding import FakeEmbeddings
+    from javmem.infrastructure.models.embedding import FakeEmbeddings
 
     windows = windows_of(chat_packet("2026-11-08_2330", "我在看 JKJ+BNY 那张。"))
     ref = windows[0].targets[0].ref
@@ -680,7 +680,7 @@ def test_embedding_outage_leaves_the_window_unmarked(tmp_path: Path, store: Resu
 
 
 def test_odd_logprobs_never_pass() -> None:
-    from javmem.pipeline.preb_pick import choice_probs
+    from javmem.application.extraction.preb_pick import choice_probs
 
     def out(*tops: tuple[str, float]):
         return {"choices": [{"logprobs": {"content": [{"token": tops[0][0], "top_logprobs": [
@@ -703,8 +703,8 @@ def test_a_bare_stock_name_is_never_marked_as_a_deal(tmp_path: Path) -> None:
 def test_two_runs_never_send_the_embedding_service_two_requests_at_once(tmp_path: Path) -> None:
     import time
 
-    from javmem.embedding import EMBEDDING_DIM, EmbeddingReply, pack_vector
-    from javmem.pipeline.preb_pick import Picker
+    from javmem.application.extraction.preb_pick import Picker
+    from javmem.infrastructure.models.embedding import EMBEDDING_DIM, EmbeddingReply, pack_vector
 
     busy = [0, 0]  # 正在调的、最多的时候同时调的
     guard = threading.Lock()
@@ -1150,7 +1150,7 @@ def test_purge_and_private_resends_requeue_the_packets_that_used_old_names(tmp_p
     改不回排队的（写账正在跑），这一次先不动它们，下次再来。"""
     import sqlite3
 
-    from javmem.pipeline.extract import forget_private_revisions
+    from javmem.application.extraction.extract import forget_private_revisions
 
     first, second = windows_of(chat_packet("2026-11-07_2330", "韦明下午到。"), chat_packet("2026-11-08_2330", "他说定价了。"))
     run_extraction([first, second], FakeModel(), store, patterns=PATTERNS, options=OPTIONS,
@@ -1373,7 +1373,7 @@ def test_extract_refuses_a_pre_b_model_off_this_machine(world, capsys: pytest.Ca
                                                        monkeypatch: pytest.MonkeyPatch) -> None:
     from helpers import CHAT_PACKET
 
-    from javmem.cli import main
+    from javmem.interfaces.commands.cli import main
 
     world.drop("inbox/desk-bot", CHAT_PACKET)
     world.intake()
@@ -1391,7 +1391,7 @@ def test_the_l3_prompt_is_part_of_the_key_and_of_extracted_by(world, monkeypatch
     """JAVMEM_L3_PROMPT：抽、核对、写账都照它算键；账本的 extracted_by 写它。写错了的报配置错误。"""
     from helpers import CHAT_PACKET
 
-    from javmem.cli import main
+    from javmem.interfaces.commands.cli import main
 
     world.drop("inbox/desk-bot", CHAT_PACKET)
     world.intake()

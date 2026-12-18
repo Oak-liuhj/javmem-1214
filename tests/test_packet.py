@@ -19,9 +19,9 @@ from helpers import (
     mail_header_block,
 )
 
-from javmem.packet import Rejected, parse_packet, validate_packet
-from javmem.packet.body import origin_of
-from javmem.packet.errors import (
+from javmem.domain.intake.packet import Rejected, parse_packet, validate_packet
+from javmem.domain.intake.packet.body import origin_of
+from javmem.domain.intake.packet.errors import (
     BAD_HEADER,
     ENV_MISMATCH,
     NO_RAW_SECTION,
@@ -29,7 +29,7 @@ from javmem.packet.errors import (
     TIME_OUT_OF_RANGE,
     UNKNOWN_SOURCE,
 )
-from javmem.packet.model import (
+from javmem.domain.intake.packet.model import (
     BAD_LINE,
     ID_TIME_MISMATCH,
     ODD_SPEAKER,
@@ -39,8 +39,8 @@ from javmem.packet.model import (
     UNKNOWN_HEADING,
     UNRECOGNIZED_LINE,
 )
-from javmem.raw import iter_sentences
-from javmem.sources import load_registry
+from javmem.domain.intake.sentences import iter_sentences
+from javmem.domain.intake.sources import load_registry
 
 
 @pytest.fixture(scope="module")

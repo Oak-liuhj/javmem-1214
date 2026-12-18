@@ -28,14 +28,19 @@ from test_withdraw import extract_and_write, stocked
 from test_write import day_packet, deliver, l3_fact
 from test_write import write as write_ledger
 
-from javmem import cli, intake, withdraw
-from javmem.ledger import connect, load_migrations, migrate
-from javmem.packet import Packet
-from javmem.pipeline.merge import GroupFact, Succession, succession
-from javmem.review import decide, freeze
-from javmem.pipeline.vectors import text_sha256
-from javmem.pipeline.window import Window
-from javmem.pipeline.write import KEEP_FROZEN, LedgerWriter, _json, _scope_of_row, missing_vectors
+from javmem.application.extraction.write import LedgerWriter, missing_vectors
+from javmem.application.extraction.writing.records import ledger_json, scope_from_row
+from javmem.application.governance import withdraw
+from javmem.application.governance.review import decide, freeze
+from javmem.application.intake import intake
+from javmem.domain.extraction.merge import GroupFact, Succession, succession
+from javmem.domain.extraction.window import Window
+from javmem.domain.governance.review_policy import KEEP_FROZEN
+from javmem.domain.intake.packet import Packet
+from javmem.infrastructure.storage.ledger import connect, load_migrations, migrate
+from javmem.infrastructure.storage.vectors import text_sha256
+from javmem.interfaces.commands.cli import main
+from javmem.interfaces.extraction import write as write_cli
 
 FIRST = "2026-11-01_2330_desk-bot"
 WITHDRAWN_LINE = "紫藤路仓库那排旧货架周四一早拆掉。"  # FIRST 的第一句，后来单条撤回了
@@ -320,7 +325,7 @@ def test_an_old_ledger_gets_the_small_indexes(tmp_path: Path) -> None:
 @pytest.mark.parametrize("packet_id", ["P", "P2", "2026-11-01_2330_desk-bot", "中文包", "Q"])
 def test_window_range_picks_the_same_windows_as_the_prefix(packet_id: str) -> None:
     """窗口编号以“包号#”开头的，区间写法和 substr 找出来的一样：包号是别的包号的开头的、带中文的、紧挨着 # 和 $ 的。"""
-    from javmem.pipeline.write import window_range  # 这一段加的
+    from javmem.application.extraction.write import window_range  # 这一段加的
 
     windows = [
         "P#w1", "P#w10", "P#", "P", "P$w1", "P\"#w1", "P2#w1", "P-x#w1", "PP#w1", "O#w9", "Q#w1", "Q#", "P#中文",
@@ -478,18 +483,18 @@ def test_write_never_reads_the_whole_vector_table(world: World, monkeypatch: pyt
     """写账（连同补向量、出汇总、--fake-embeddings 先查真向量）不整张扫向量表的行：要扫也只扫小索引。"""
     stocked(world, day_packet("2026-11-01", *FOUR_LINES))
     deliver(world, day_packet("2026-11-02", "我：西门的灯泡下午换 3 个暖光的。"))
-    assert cli.main(["extract", "--library", "prod", "--fake"]) == 0
+    assert main(["extract", "--library", "prod", "--fake"]) == 0
 
     seen: list[str] = []
-    original = cli.open_ledger
+    original = write_cli.open_ledger
 
     def traced(library):  # noqa: ANN001, ANN202
         conn = original(library)
         conn.set_trace_callback(seen.append)
         return conn
 
-    monkeypatch.setattr(cli, "open_ledger", traced)
-    assert cli.main(["write", "--library", "prod", "--fake", "--fake-embeddings"]) == 0
+    monkeypatch.setattr(write_cli, "open_ledger", traced)
+    assert main(["write", "--library", "prod", "--fake", "--fake-embeddings"]) == 0
     conn = world.ledger()
     try:
         assert any("fact_vectors" in sql for sql in seen)  # 真的记下了
@@ -507,7 +512,7 @@ def test_missing_vectors_keeps_the_original_error(world: World, monkeypatch: pyt
             conn.execute("ROLLBACK")  # 冒充 SQLite 自己回滚
             raise ValueError("原来的错")
 
-        monkeypatch.setattr("javmem.pipeline.write.text_sha256", broken)
+        monkeypatch.setattr("javmem.application.extraction.writing.embeddings.text_sha256", broken)
         with pytest.raises(ValueError, match="原来的错"):
             missing_vectors(conn, "fake-embedding")
         assert not conn.in_transaction
@@ -681,7 +686,7 @@ def test_superseding_a_long_group_reads_and_writes_little(world: World, monkeypa
     write_ledger(world, handover_extract).close()
     seen: list[str] = []
     calls: list[str] = []
-    original = LedgerWriter._supersede
+    original = LedgerWriter.recompute_succession
 
     def traced(self: LedgerWriter, group: str, now: str) -> None:
         calls.append(group)
@@ -691,7 +696,7 @@ def test_superseding_a_long_group_reads_and_writes_little(world: World, monkeypa
         finally:
             self.conn.set_trace_callback(None)
 
-    monkeypatch.setattr(LedgerWriter, "_supersede", traced)
+    monkeypatch.setattr(LedgerWriter, "recompute_succession", traced)
     deliver(world, *handover_packets([31]))
     conn = write_ledger(world, handover_extract)
     try:
@@ -707,7 +712,7 @@ def test_superseding_a_long_group_reads_and_writes_little(world: World, monkeypa
 
 
 def old_supersede(writer: LedgerWriter, group: str, now: str) -> None:
-    """改以前的 LedgerWriter._supersede（连同 old_succession），拿来比。"""
+    """改以前的 LedgerWriter.recompute_succession（连同 old_succession），拿来比。"""
     conn = writer.conn
     rows = conn.execute(
         "SELECT fact_id, frozen, subject_entity_id, as_of_epoch, as_of, status, pending_reason, scope_partitions,"
@@ -738,7 +743,7 @@ def old_supersede(writer: LedgerWriter, group: str, now: str) -> None:
         fact_id = row["fact_id"]
         claims = [writer._view(claim) for claim in writer._claims_of(fact_id)]
         if claims:
-            scope = _scope_of_row(row["scope_partitions"], row["scope_sensitive"])
+            scope = scope_from_row(row["scope_partitions"], row["scope_sensitive"])
             status, reason = writer._status(claims, row["subject_entity_id"], set(), scope)
         else:
             status, reason = row["status"], row["pending_reason"]
@@ -761,7 +766,7 @@ def old_supersede(writer: LedgerWriter, group: str, now: str) -> None:
         quotes = [row["sentence_id"] for row in conn.execute("SELECT sentence_id FROM evidence WHERE fact_id = ?", (newer,))]
         conn.execute(
             "INSERT INTO review_queue (kind, claims, quotes, created_at) VALUES ('frozen_conflict', ?, ?, ?)",
-            (_json({"frozen": frozen, "new": newer}), _json(quotes), now),
+            (ledger_json({"frozen": frozen, "new": newer}), ledger_json(quotes), now),
         )
         writer.stats.frozen_conflicts += 1
 

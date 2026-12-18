@@ -10,9 +10,10 @@ from pathlib import Path
 
 import pytest
 
-from javmem.regress import graph as regress_graph
-from javmem.regress import run as regress
-from javmem.regress.suite import GraphSpec, RetrievalLine, Suite
+from javmem.evaluation.regress import graph as regress_graph
+from javmem.evaluation.regress import run as regress
+from javmem.evaluation.regress.suite import GraphSpec, RetrievalLine, Suite
+from javmem.infrastructure.graph import mounts
 
 SOMEONE = ["/run/desktop/mnt/host/q/someone/big/data", "/run/desktop/mnt/host/q/someone/big/logs"]
 
@@ -90,9 +91,9 @@ def test_the_lock_is_released_only_by_its_own_holder(tmp_path: Path) -> None:
 
 def test_wsl_mounts_are_not_taken_for_a_drive() -> None:
     """Docker Desktop 的 WSL 挂载（/run/desktop/mnt/host/wsl/…）不是盘符：认不出原来的目录，就不去还原。"""
-    assert regress_graph._host_dir("/run/desktop/mnt/host/wsl/docker-desktop-bind-mounts/Ubuntu/abc") is None
-    assert regress_graph._host_dir("/run/desktop/mnt/host/q/x/data") == Path("Q:/x/data")
-    assert not regress_graph._same_dir("/run/desktop/mnt/host/wsl/x/data", Path("w:sl/x/data"))
+    assert mounts.host_dir("/run/desktop/mnt/host/wsl/docker-desktop-bind-mounts/Ubuntu/abc") is None
+    assert mounts.host_dir("/run/desktop/mnt/host/q/x/data") == Path("Q:/x/data")
+    assert not mounts.same_dir("/run/desktop/mnt/host/wsl/x/data", Path("w:sl/x/data"))
 
 
 def test_restoring_says_so_when_it_did_not_work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -124,7 +125,7 @@ def test_docker_and_git_never_get_javmem_secrets(tmp_path: Path, monkeypatch: py
     graph.mounts()
     graph.running()
     assert seen and all(not any(key.startswith("JAVMEM_") and key != regress_graph.DATA_ENV for key in env) for env in seen)
-    from javmem import versions
+    from javmem.application.operations import versions
 
     monkeypatch.setattr(versions.subprocess, "run", fake_run)
     seen.clear()

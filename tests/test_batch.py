@@ -10,14 +10,14 @@ from pathlib import Path
 import pytest
 from helpers import CHAT_ID, CHAT_PACKET, MAIL_ID, MAIL_PACKET, World, build_packet
 
-from javmem.cli import main
-from javmem.config import Settings
-from javmem.ledger import transaction
-from javmem.pipeline.batch import load_queued
-from javmem.pipeline.normalize import WITHDRAWN
-from javmem.pipeline.render import render_window
-from javmem.pipeline.window import build_windows
-from javmem.raw import withdraw_sentence
+from javmem.application.extraction.batch import load_queued
+from javmem.application.extraction.render import render_window
+from javmem.domain.extraction.normalize import WITHDRAWN
+from javmem.domain.extraction.window import build_windows
+from javmem.infrastructure.storage.ledger import transaction
+from javmem.infrastructure.storage.raw_index import withdraw_sentence
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.config import Settings
 
 
 @pytest.fixture

@@ -2,6 +2,6 @@
 
 import sys
 
-from javmem.cli import main
+from javmem.interfaces.commands.cli import main
 
 sys.exit(main())

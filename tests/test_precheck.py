@@ -1,4 +1,4 @@
-"""J5.3 进图前检查（javmem.pipeline.precheck，D178、D22）：设置、事实问什么、两档怎么判、财务投资判不了的转人工、写账（挡下的进
+"""J5.3 进图前检查（javmem.application.extraction.precheck，D178、D22）：设置、事实问什么、两档怎么判、财务投资判不了的转人工、写账（挡下的进
 隔离表、转人工的写成待确认、不参加新旧、谁认的）、主人在待确认里定、留痕和 javmem audit、进图的口子、账本视图、打分、命令行。
 例子都是编的；写账那几条把判的结论直接写在 FactCheck 上（和 precheck.apply 填的一样的样子），不调模型。"""
 
@@ -14,29 +14,29 @@ import pytest
 from helpers import World, build_mail_packet, build_packet, file_name
 from test_attachments import FILE_PACKET
 from test_graph import assert_matches_ledger, connect_graph, run_sync
-from test_reljudge import FAKE_LLM, OPTIONS, llm_answer, scripted, two_relations
 from test_relcheck import BANK, NOTE, relation
+from test_reljudge import FAKE_LLM, OPTIONS, llm_answer, scripted, two_relations
 from test_window import mail_section
 from test_write import day_packet, deliver, facts, l3_fact, ref_of, write
 
-import javmem.cli as cli
-from javmem.cli import main
-from javmem.config import ConfigError
-from javmem.graph.gate import AdmitAll, GateItem, Verdict
-from javmem.ledger import open_ledger
-from javmem.llm import FakeModel
-from javmem.packet import parse_packet
-from javmem.pipeline import precheck, reljudge
-from javmem.pipeline.extract import map_output
-from javmem.pipeline.normalize import normalize
-from javmem.pipeline.precheck import FACT_PROMPT_SHA256, LOCAL_NO_ANSWER, PrecheckGate, PrecheckSettings
-from javmem.pipeline.reljudge import CASCADE, FAKE_LOCAL_NAME, LOCAL, NO_JUDGE, FakeLocal, JudgeSpec
-from javmem.pipeline.render import render_window
-from javmem.pipeline.store import ResultStore
-from javmem.pipeline.verify import L4_VERSION, Checked, FactCheck, Finding, verify_window
-from javmem.pipeline.window import Window, WindowConfig, build_windows
-from javmem.redaction import default_patterns
-from javmem.review import remind
+import javmem.interfaces.extraction.extract as cli
+from javmem.application.extraction import precheck, reljudge
+from javmem.application.extraction.extract import map_output
+from javmem.application.extraction.precheck import FACT_PROMPT_SHA256, LOCAL_NO_ANSWER, PrecheckGate, PrecheckSettings
+from javmem.application.extraction.reljudge import CASCADE, FAKE_LOCAL_NAME, LOCAL, NO_JUDGE, FakeLocal, JudgeSpec
+from javmem.application.extraction.render import render_window
+from javmem.application.extraction.verify import L4_VERSION, Checked, FactCheck, Finding, verify_window
+from javmem.application.governance.review import remind
+from javmem.domain.extraction.normalize import normalize
+from javmem.domain.extraction.window import Window, WindowConfig, build_windows
+from javmem.domain.governance.redaction import default_patterns
+from javmem.domain.intake.packet import parse_packet
+from javmem.infrastructure.graph.gate import AdmitAll, GateItem, Verdict
+from javmem.infrastructure.models.llm import FakeModel
+from javmem.infrastructure.storage.ledger import open_ledger
+from javmem.infrastructure.storage.store import ResultStore
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.config import ConfigError
 
 PATTERNS = default_patterns()
 LOCAL_FACTS = JudgeSpec(LOCAL, FAKE_LOCAL_NAME, 0.1, version="f1")
@@ -369,8 +369,8 @@ def test_a_held_fact_left_alone_for_30_days_stays_held(world: World, monkeypatch
 def test_the_owners_decision_on_a_held_fact_survives_a_rebuild(world: World, tmp_path: Path,
                                                                monkeypatch: pytest.MonkeyPatch) -> None:
     """整本重建：导出待确认（javmem review --export），新账本照 J5.3 重写，再导回：主人定过“留下”的照搬，不再挡住。"""
-    from javmem.config import Settings
-    from javmem.decisions import export_decisions, import_decisions
+    from javmem.application.governance.decisions import export_decisions, import_decisions
+    from javmem.shared.runtime.config import Settings
 
     monkeypatch.setenv("JAVMEM_PRECHECK", "on")
     packet = day_packet("2026-11-01", "我：越南那批订单 11-15 出货。")
@@ -394,7 +394,7 @@ def test_the_owners_decision_on_a_held_fact_survives_a_rebuild(world: World, tmp
 
 
 def test_withdrawing_the_held_sentence_clears_the_fact_and_its_open_review(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    from javmem.withdraw import withdraw
+    from javmem.application.governance.withdraw import withdraw
 
     monkeypatch.setenv("JAVMEM_PRECHECK", "on")
     deliver(world, day_packet("2026-11-01", "我：越南那批订单 11-15 出货。"))
@@ -409,7 +409,7 @@ def test_withdrawing_the_held_sentence_clears_the_fact_and_its_open_review(world
 def test_the_merging_tool_reads_the_fact_spec_back() -> None:
     import sqlite3
 
-    from javmem.merging import MergeError, _written_by
+    from javmem.application.governance.merging import MergeError, _written_by
 
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
@@ -498,14 +498,14 @@ def test_sync_leaves_held_and_unchecked_facts_out_and_the_owner_brings_them_in(w
 
 
 def test_the_ledger_view_uses_the_same_condition(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    from javmem.query.view import LedgerView
+    from javmem.application.query.view import LedgerView
 
     deliver(world, day_packet("2026-11-01", "我：越南那批订单 11-15 出货。"))
     write(world, ship).close()  # 没检查过
     conn = open_ledger(world.settings.library("prod"))
     try:
         def shown() -> int:
-            from javmem.access import Identity
+            from javmem.domain.governance.access import Identity
             identity = Identity("owner", "prod", None, None)
             view = LedgerView(conn, identity, world.settings, as_of=world.settings.now())
             conditions, params = view.fact_conditions("f")
@@ -521,7 +521,7 @@ def test_the_ledger_view_uses_the_same_condition(world: World, monkeypatch: pyte
 
 
 def test_scoring_skips_held_facts_until_the_owner_keeps_them(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    from javmem.scoring.results import side_from_result
+    from javmem.evaluation.scoring.results import side_from_result
 
     monkeypatch.setenv("JAVMEM_PRECHECK", "on")
     deliver(world, day_packet("2026-11-01", "我：越南那批订单 11-15 出货。"))

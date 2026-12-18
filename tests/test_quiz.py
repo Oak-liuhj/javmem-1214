@@ -14,10 +14,10 @@ from pathlib import Path
 
 import pytest
 
-from javmem.calib import quiz
-from javmem.cli import main
-from javmem.llm import ModelReply, Usage
-from javmem.regress.replies import build_store
+from javmem.evaluation.calib import quiz
+from javmem.evaluation.regress.replies import build_store
+from javmem.infrastructure.models.llm import ModelReply, Usage
+from javmem.interfaces.commands.cli import main
 
 MINI = Path(__file__).resolve().parent / "fixtures" / "regress-mini"
 REPO = Path(__file__).resolve().parents[1]
@@ -193,8 +193,8 @@ def test_limit_answers_only_the_first_few(world: dict[str, object]) -> None:
 
 def test_private_items_and_secrets_are_not_sent_to_the_model(monkeypatch: pytest.MonkeyPatch) -> None:
     """发给模型的条目：private 的包里的不发；原文里的密码照打码模式表换掉，模型看不到。"""
-    from javmem.query import tools
-    from javmem.redaction import default_patterns
+    from javmem.application.query import tools
+    from javmem.domain.governance.redaction import default_patterns
 
     found = [
         {"kind": "raw", "id": "2031-01-01_0000_own-bot#1.1.1", "content": "这一句只给自己看。"},

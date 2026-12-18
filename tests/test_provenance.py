@@ -11,9 +11,9 @@ import pytest
 from helpers import CHAT_PACKET, MAIL_ID, MAIL_PACKET, World, build_packet, mail_header_block
 from test_write import l3_fact, write
 
-from javmem.cli import main
-from javmem.ledger import connect, load_migrations, migrate, transaction
-from javmem.raw import raw_search
+from javmem.application.query.raw_search import raw_search
+from javmem.infrastructure.storage.ledger import connect, load_migrations, migrate, transaction
+from javmem.interfaces.commands.cli import main
 
 INJECTED_ID = "2026-11-05_1800_mail-sales-a"
 INJECTED_BODY = (

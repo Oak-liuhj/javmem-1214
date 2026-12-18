@@ -18,14 +18,10 @@ from test_relcheck import BANK, BROKER, NOTE, OWNER, STOCK, relation
 from test_verify import window_of
 from test_write import checked_items, day_packet, deliver
 
-import javmem.cli as cli
-from javmem.cli import main
-from javmem.config import ConfigError
-from javmem.ledger import open_ledger
-from javmem.llm import FakeModel, ModelReply, Usage
-from javmem.merging import _written_by
-from javmem.pipeline.extract import ExtractOptions, map_output
-from javmem.pipeline.reljudge import (
+import javmem.interfaces.extraction.extract as cli
+from javmem.application.extraction.batch import load_queued
+from javmem.application.extraction.extract import ExtractOptions, map_output
+from javmem.application.extraction.reljudge import (
     AROUND,
     CASCADE,
     CHECK_KIND,
@@ -58,13 +54,17 @@ from javmem.pipeline.reljudge import (
     summarize_judgments,
     write_audit,
 )
-from javmem.pipeline.store import ResultStore
-from javmem.pipeline.vectors import VectorCache
-from javmem.pipeline.verify import L4_VERSION, Checked, verify_window
-from javmem.pipeline.write import LedgerWriter, run_write
-from javmem.pipeline.batch import load_queued
-from javmem.embedding import FakeEmbeddings
-from javmem.redaction import default_patterns
+from javmem.application.extraction.verify import L4_VERSION, Checked, verify_window
+from javmem.application.extraction.write import LedgerWriter, run_write
+from javmem.application.governance.merging import _written_by
+from javmem.domain.governance.redaction import default_patterns
+from javmem.infrastructure.models.embedding import FakeEmbeddings
+from javmem.infrastructure.models.llm import FakeModel, ModelReply, Usage
+from javmem.infrastructure.storage.ledger import open_ledger
+from javmem.infrastructure.storage.store import ResultStore
+from javmem.infrastructure.storage.vectors import VectorCache
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.config import ConfigError
 
 PATTERNS = default_patterns()
 FAKE_LLM = FakeModel().cache_name
@@ -376,7 +376,7 @@ def test_parse_answer_checks_shape() -> None:
 
 
 def test_local_mode_blocks_only_confident_no_and_caches(store: ResultStore, tmp_path: Path) -> None:
-    from javmem.usage import TokenLedger
+    from javmem.shared.runtime.usage import TokenLedger
 
     item = held()
     local = FakeLocal([by_relation({"海港银行": 0.05, "东岸证券": 0.5})] * 2)
@@ -506,7 +506,7 @@ def test_second_tier_that_keeps_failing_blocks_and_retry_failed_asks_again(store
 def test_second_tier_out_of_budget_leaves_the_window_waiting(store: ResultStore, tmp_path: Path) -> None:
     from dataclasses import replace
 
-    from javmem.usage import TokenLedger
+    from javmem.shared.runtime.usage import TokenLedger
 
     item = three()
     ledger = TokenLedger(tmp_path / "ledger.csv")
@@ -703,7 +703,7 @@ def test_merge_tool_reads_the_judge_spec_back() -> None:
     written = _written_by(conn, {"w1"})
     assert written.judge == CASCADE_SPEC and written.recheck is None and written.cache_name == FAKE_LLM
     conn.execute("UPDATE fact_claims SET l4_version = ?", (f"{L4_VERSION} c9,local,x,0.1",))
-    from javmem.merging import MergeError
+    from javmem.application.governance.merging import MergeError
 
     with pytest.raises(MergeError, match="判断 C"):
         _written_by(conn, {"w1"})
@@ -931,7 +931,7 @@ def test_a_fatal_second_tier_stop_is_reported_over_the_local_one(store: ResultSt
     result = run_judge([first, later], CASCADE_SPEC, store, local_model=FakeLocal(["error"] * 3), llm_model=FakeModel(["auth"]),
                        patterns=PATTERNS, options=ONE_AT_A_TIME)
     assert result.local.stopped is None  # 只有一条要问、只连不上一次：本机那一档没停
-    from javmem.llm import AUTH
+    from javmem.infrastructure.models.llm import AUTH
 
     assert result.stopped and result.stopped.split(":")[0] == AUTH
     down = item_of(("我：X1 票据放在海港银行，再说一次。",), [relation(NOTE, "托管于", BANK, ("T1", "X1 票据放在海港银行"))],
@@ -1028,7 +1028,7 @@ def test_a_relation_line_that_still_scans_is_not_sent_and_leaves_no_model_audit_
     store: ResultStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """关系那一行打完码还扫得出来（打码模式表认得、却换不掉）：本机照判，第二档不发，挡成 llm_failed，留痕只有本机那一行。"""
-    import javmem.pipeline.reljudge as reljudge
+    import javmem.application.extraction.reljudge as reljudge
 
     real = reljudge.scan_types
     monkeypatch.setattr(reljudge, "scan_types", lambda text, patterns: ["密钥"] if "主人" in text else real(text, patterns))
@@ -1104,7 +1104,7 @@ def test_local_usage_is_not_counted_in_the_paid_budget(store: ResultStore, tmp_p
     """本机那一档记在“标签-c1”下面：本机用了很多，付钱的预算照样够第二档用。"""
     from dataclasses import replace
 
-    from javmem.usage import TokenLedger
+    from javmem.shared.runtime.usage import TokenLedger
 
     item = three()
     ledger = TokenLedger(tmp_path / "ledger.csv")

@@ -14,12 +14,12 @@ import pytest
 from helpers import SOURCES_YAML, World, build_packet, file_name
 from test_convert12 import one_package, run, said
 
-from javmem.packet import parse_packet
-from javmem.pipeline.normalize import normalize
-from javmem.pipeline.render import render_window
-from javmem.pipeline.window import build_windows
-from javmem.redaction import default_patterns, redact, scan_types
-from javmem.sources import load_registry
+from javmem.application.extraction.render import render_window
+from javmem.domain.extraction.normalize import normalize
+from javmem.domain.extraction.window import build_windows
+from javmem.domain.governance.redaction import default_patterns, redact, scan_types
+from javmem.domain.intake.packet import parse_packet
+from javmem.domain.intake.sources import load_registry
 
 PATTERNS = default_patterns()
 HIDDEN = "[已隐去:令牌]"

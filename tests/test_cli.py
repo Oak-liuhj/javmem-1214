@@ -8,8 +8,8 @@ from pathlib import Path
 import pytest
 
 from javmem import __version__
-from javmem.cli import main
-from javmem.ledger import LEDGER_TABLES, connect, table_names
+from javmem.infrastructure.storage.ledger import LEDGER_TABLES, connect, table_names
+from javmem.interfaces.commands.cli import main
 
 
 def test_version(capsys: pytest.CaptureFixture[str]) -> None:

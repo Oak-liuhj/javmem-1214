@@ -14,9 +14,9 @@ from pathlib import Path
 import pytest
 from test_mail_rerun import LABELS, NOW, PALLETS, PLAN, SOURCE, letter, reads, run, taken  # noqa: F401 reads 是 fixture
 
-import javmem.mailimport as mailimport
-from javmem.cli import _print_mail_import
-from javmem.mailimport import BAD_UNREADABLE, NOTE_ID_CLASH, BadMail
+import javmem.application.intake.mailimport as mailimport
+from javmem.application.intake.mailimport import BAD_UNREADABLE, NOTE_ID_CLASH, BadMail
+from javmem.interfaces.intake.commands import _print_mail_import
 
 ID = "<resent-0001@example.net>"
 

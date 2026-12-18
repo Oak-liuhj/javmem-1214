@@ -13,13 +13,9 @@ from pathlib import Path
 import pytest
 from helpers import World, build_packet, file_name
 
-from javmem.cli import main
-from javmem.llm import FakeModel, ModelReply, Usage
-from javmem.packet import parse_packet
-from javmem.pipeline.batch import load_queued
-from javmem.pipeline.extract import CACHED, DONE, FAILED, NOT_STARTED, ExtractOptions, map_output
-from javmem.pipeline.normalize import normalize
-from javmem.pipeline.recheck import (
+from javmem.application.extraction.batch import load_queued
+from javmem.application.extraction.extract import CACHED, DONE, FAILED, NOT_STARTED, ExtractOptions, map_output
+from javmem.application.extraction.recheck import (
     FACTS_HEADING,
     NOTHING,
     RECHECK_PROMPT_SHA256,
@@ -37,12 +33,24 @@ from javmem.pipeline.recheck import (
     run_recheck,
     summarize_recheck,
 )
-from javmem.pipeline.render import render_window
-from javmem.pipeline.store import ResultStore
-from javmem.pipeline.verify import L4_VERSION, NO_RECHECK, NOT_SENT, Checked, FactCheck, verify_window, verify_windows
-from javmem.pipeline.window import Window, build_windows
-from javmem.redaction import default_patterns
-from javmem.usage import TokenLedger
+from javmem.application.extraction.render import render_window
+from javmem.application.extraction.verify import (
+    L4_VERSION,
+    NO_RECHECK,
+    NOT_SENT,
+    Checked,
+    FactCheck,
+    verify_window,
+    verify_windows,
+)
+from javmem.domain.extraction.normalize import normalize
+from javmem.domain.extraction.window import Window, build_windows
+from javmem.domain.governance.redaction import default_patterns
+from javmem.domain.intake.packet import parse_packet
+from javmem.infrastructure.models.llm import FakeModel, ModelReply, Usage
+from javmem.infrastructure.storage.store import ResultStore
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.usage import TokenLedger
 
 PATTERNS = default_patterns()
 FAKE_NAME = FakeModel().cache_name
@@ -227,7 +235,7 @@ def test_parse_verdicts_accepts_one_verdict_per_id() -> None:
     ],
 )
 def test_parse_verdicts_rejects_bad_shapes(body: str) -> None:
-    from javmem.pipeline.extract import FormatError
+    from javmem.application.extraction.extract import FormatError
 
     with pytest.raises(FormatError):
         parse_verdicts(body, ["F1", "F2"])
@@ -410,8 +418,8 @@ def test_attribute_and_value_are_rechecked_too() -> None:
 
 def test_retry_failed_recheck_does_not_resend_l3_failures(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     """复核失败了重调用 --retry-failed-recheck：L3 截断、拒答过的窗口不跟着重发（--retry-failed 只管 L3）。"""
-    import javmem.cli as cli
-    from javmem.llm import REFUSAL, ModelError, fake_extract
+    import javmem.interfaces.extraction.extract as cli
+    from javmem.infrastructure.models.llm import REFUSAL, ModelError, fake_extract
 
     world.drop("inbox/desk-bot", build_packet(stamp="2026-11-08_2330", body="## 原话 · 2026-11-08 10:30–10:40\n- [10:30] 我：第一批 30 箱。\n"))
     world.drop("inbox/desk-bot", build_packet(stamp="2026-11-09_2330", body="## 原话 · 2026-11-09 10:30–10:40\n- [10:30] 我：第二批 40 箱。\n"))

@@ -17,13 +17,13 @@ from helpers import World
 from test_graph import PACKET_IDS, PACKETS, assert_matches_ledger, digest, ledger, rich_extract, run_sync, staged
 from test_write import day_packet, deliver, l3_fact, write
 
-from javmem.cli import main
-from javmem.graph import neo
-from javmem.graph.config import GraphTarget
-from javmem.graph.memory import MemoryGraph
-from javmem.graph.project import PROJECTION_VERSION
-from javmem.graph.sync import enable
-from javmem.pipeline.window import Window
+from javmem.application.graph.project import PROJECTION_VERSION
+from javmem.application.graph.sync import enable
+from javmem.domain.extraction.window import Window
+from javmem.evaluation.testing.memory_graph import MemoryGraph
+from javmem.infrastructure.graph import neo
+from javmem.infrastructure.graph.config import GraphTarget
+from javmem.interfaces.commands.cli import main
 
 URI = os.environ.get("JAVMEM_TEST_NEO4J_URI", "").strip()
 PASSWORD = os.environ.get("JAVMEM_TEST_NEO4J_PASSWORD", "")

@@ -1,5 +1,5 @@
 """查询服务记问答的开关（D243 ③，loop 要的）：JAVMEM_QUERY_LOG 不配就是关、和以前一字不差；配了每问一次记一行
-（javmem.query.qalog）；撤回、彻底删除时把查回来的东西指着撤回内容的那几行整行删掉。
+（javmem.application.query.qalog）；撤回、彻底删除时把查回来的东西指着撤回内容的那几行整行删掉。
 
 问的是查询接口那个编的小世界（tests/query_world.py：周建华、老周、李明、越南那批订单这些）。
 """
@@ -22,14 +22,14 @@ from helpers import MAIL_ID, World
 from query_world import build_world
 from test_query_mcp import ask
 
-from javmem import cli
-from javmem.cli import main
-from javmem.config import ConfigError, Settings
-from javmem.query import qalog
-from javmem.query.mcp import Server
-from javmem.query.tools import TOOLS, call_tool, entity_card, memory_search
-from javmem.redaction import REDACTION_TYPES
-from javmem.withdraw import PurgeReport, WithdrawReport, purge, withdraw
+import javmem.interfaces.governance.withdrawal as cli
+from javmem.application.governance.withdraw import PurgeReport, WithdrawReport, purge, withdraw
+from javmem.application.query import qalog
+from javmem.application.query.tools import TOOLS, call_tool, entity_card, memory_search
+from javmem.domain.governance.redaction import REDACTION_TYPES
+from javmem.interfaces.commands.cli import main
+from javmem.interfaces.query.mcp import Server
+from javmem.shared.runtime.config import ConfigError, Settings
 
 P0920 = "2026-09-20_2330_desk-bot"  # 越南那批订单交给小李跟。
 DEPOSIT = "2026-10-08_2330_desk-bot"  # 越南订单的定金到账了。（只有这一包说过：撤回以后这条事实、它的向量都删）
@@ -311,7 +311,7 @@ def test_a_log_that_fails_to_clean_is_reported_and_the_rest_still_runs(
     _env_of(world, monkeypatch, JAVMEM_QUERY_LOG="logs/qa.jsonl")
     real_clean = qalog.clean_file
     graph_calls: list[str] = []
-    real_graph = cli._graph_after_admin
+    real_graph = cli.graph_after_admin
 
     def counting_graph(settings: Settings, library: str, **kwargs: object) -> object:
         graph_calls.append(library)
@@ -321,7 +321,7 @@ def test_a_log_that_fails_to_clean_is_reported_and_the_rest_still_runs(
         raise RuntimeError("想不到的错")
 
     monkeypatch.setattr(qalog, "clean_file", broken)
-    monkeypatch.setattr(cli, "_graph_after_admin", counting_graph)
+    monkeypatch.setattr(cli, "graph_after_admin", counting_graph)
     capsys.readouterr()
     assert main(["withdraw", "--library", "prod", "--packet", P0920, "--report", str(tmp_path / "r.json")]) == 1
     said = capsys.readouterr().out
@@ -373,8 +373,8 @@ def test_every_log_this_data_dir_has_had_is_cleaned(tmp_path: Path, monkeypatch:
 
 def test_restore_check_passes_on_a_log_it_could_not_clean(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """恢复核对照撤回清单再撤回、再彻底删除：问答日志没清成的照样记进它的 problems，不悄悄吞掉。"""
-    from javmem import backup
-    from javmem import withdraw as withdrawing
+    from javmem.application.governance import withdraw as withdrawing
+    from javmem.application.operations import backup
 
     world = build_world(tmp_path / "w")
     said = "问答日志 logs/qa.jsonl 没清成（PermissionError：可能有别的程序开着它）：再撤回一次（不写目标也行）接着清"
@@ -660,7 +660,7 @@ def test_evidence_comes_from_the_answers_own_read(tmp_path: Path, monkeypatch: p
 HOLDER = """\
 import sys
 from pathlib import Path
-from javmem.query import qalog
+from javmem.application.query import qalog
 with qalog._locked(Path(sys.argv[1])):
     print("held", flush=True)
     sys.stdin.readline()
@@ -689,8 +689,8 @@ def test_the_lock_files_stay_readable_while_held(tmp_path: Path) -> None:
 
 def test_backup_and_the_drill_leave_the_query_log_locks_out(tmp_path: Path) -> None:
     """备份、删除演练拷数据目录时，问答日志旁边的 .lock 不拷（锁文件拷了没用）。日志、那一笔照拷。"""
-    from javmem import backup
-    from javmem.drill.common import copy_data_dir
+    from javmem.application.operations import backup
+    from javmem.evaluation.drill.common import copy_data_dir
 
     for name in ("qa.jsonl.lock", "desk-two.jsonl.lock", f"{qalog.INDEX_FILE}.lock"):
         assert backup._is_lock(name) and qalog.is_lock_name(name)

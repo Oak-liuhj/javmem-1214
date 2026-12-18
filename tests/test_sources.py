@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from javmem.config import ConfigError
-from javmem.sources import load_registry
+from javmem.domain.intake.sources import load_registry
+from javmem.shared.runtime.config import ConfigError
 
 
 def load(tmp_path: Path, text: str):

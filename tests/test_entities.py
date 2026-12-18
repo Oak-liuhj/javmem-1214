@@ -11,11 +11,20 @@ from helpers import World
 from spotter import SpotModel, extract_into_store
 from test_write import day_packet
 
-from javmem.cli import main
-from javmem.entities import AMBIGUOUS, APART, CLASH, LEDGER, LEXICON, TYPE_CHANGE, TYPO, find_proposals
-from javmem.ledger import open_ledger
-from javmem.pipeline.merge import OWNER_NAME, entity_id_of, name_key
-from javmem.zh.lexicon import load_lexicon
+from javmem.application.governance.entities import (
+    AMBIGUOUS,
+    APART,
+    CLASH,
+    LEDGER,
+    LEXICON,
+    TYPE_CHANGE,
+    TYPO,
+    find_proposals,
+)
+from javmem.domain.extraction.merge import OWNER_NAME, entity_id_of, name_key
+from javmem.domain.language.lexicon import load_lexicon
+from javmem.infrastructure.storage.ledger import open_ledger
+from javmem.interfaces.commands.cli import main
 
 TABLE = [
     ("柏廷舟", [("柏廷舟", "人", "柏廷舟")]),

@@ -13,15 +13,15 @@ from helpers import World
 from spotter import SpotModel, extract_into_store
 from test_write import day_packet
 
-from javmem.cli import main
-from javmem.entities import describe, find_proposals, quotes_of, sendable_of
-from javmem.ledger import open_ledger
-from javmem.llm import FakeModel, ModelReply, Usage
-from javmem.pipeline.merge import entity_id_of, name_key
-from javmem.redaction import default_patterns
-from javmem.usage import TokenLedger
-from javmem.zh.lexicon import load_lexicon
-from javmem import samecheck
+from javmem.application.extraction import samecheck
+from javmem.application.governance.entities import describe, find_proposals, quotes_of, sendable_of
+from javmem.domain.extraction.merge import entity_id_of, name_key
+from javmem.domain.governance.redaction import default_patterns
+from javmem.domain.language.lexicon import load_lexicon
+from javmem.infrastructure.models.llm import FakeModel, ModelReply, Usage
+from javmem.infrastructure.storage.ledger import open_ledger
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.usage import TokenLedger
 
 TABLE = [
     ("柏廷舟", [("柏廷舟", "人", "柏廷舟")]),

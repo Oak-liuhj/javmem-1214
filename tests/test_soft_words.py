@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import pytest
 
-from javmem.soft.words import GROUPS, STRONG, WEAK, hedges, is_strong
+from javmem.domain.extraction.soft.words import GROUPS, STRONG, WEAK, hedges, is_strong
 
 
 @pytest.mark.parametrize(

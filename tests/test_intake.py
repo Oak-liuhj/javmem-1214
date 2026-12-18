@@ -24,15 +24,15 @@ from helpers import (
     warnings_of,
 )
 
-import javmem.intake as intake_module
-from javmem.config import ConfigError
-from javmem.intake import IntakeBusy, intake_lock, run_intake
-from javmem.packet.model import (
+import javmem.application.intake.intake as intake_module
+from javmem.application.intake.intake import IntakeBusy, intake_lock, run_intake
+from javmem.domain.intake.packet.model import (
     BAD_LINE,
     TIME_BACKWARDS,
     UNKNOWN_HEADING,
     UNRECOGNIZED_LINE,
 )
+from javmem.shared.runtime.config import ConfigError
 
 NOW = datetime(2026, 11, 8, 23, 31, 5, tzinfo=SHANGHAI)
 
@@ -235,7 +235,7 @@ def test_failed_does_not_count_as_received(world: World) -> None:
 
 def test_a_strange_file_does_not_stop_the_others(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     """解析时出了想不到的错，进 failed，后面的包照收。"""
-    import javmem.intake as intake
+    import javmem.application.intake.intake as intake
 
     real = intake.validate_packet
 
@@ -729,7 +729,7 @@ def test_broken_registry_moves_nothing(world: World, text: str) -> None:
 
 
 def test_no_data_dir_is_a_config_error() -> None:
-    from javmem.config import Settings
+    from javmem.shared.runtime.config import Settings
 
     with pytest.raises(ConfigError):
         run_intake(Settings.from_env({}))
@@ -770,7 +770,7 @@ def test_lock_is_released_when_the_process_dies(world: World) -> None:
     """进程死了不会把收件卡住，不用人去删锁文件。"""
     script = (
         "import os, sys, pathlib\n"
-        "from javmem.intake import intake_lock\n"
+        "from javmem.application.intake.intake import intake_lock\n"
         "lock = intake_lock(pathlib.Path(sys.argv[1]))\n"
         "lock.__enter__()\n"
         "os._exit(9)\n"
@@ -787,7 +787,7 @@ def test_lock_is_released_when_the_process_dies(world: World) -> None:
 
 
 def test_file_that_cannot_be_moved_stays_and_is_retried(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    import javmem.intake as intake
+    import javmem.application.intake.intake as intake
 
     real = os.replace
     busy = {"on": True}
@@ -861,7 +861,7 @@ def test_huge_revision_goes_to_failed_instead_of_crashing_every_run(world: World
 def test_paths_with_spaces_and_chinese_are_fine(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from helpers import SOURCES_YAML
 
-    from javmem.config import Settings
+    from javmem.shared.runtime.config import Settings
 
     data = tmp_path / "数据 目录"
     sources = tmp_path / "来源 登记.yaml"

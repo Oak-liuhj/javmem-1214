@@ -1,4 +1,4 @@
-"""两个字的词在原文层不再整张扫（D196）：先找候选（javmem.raw.search.short_candidates：三字索引按前缀找后面还有字的，
+"""两个字的词在原文层不再整张扫（D196）：先找候选（javmem.application.query.raw_search.short_candidates：三字索引按前缀找后面还有字的，
 账本 0028 的索引找在整句最后的），再照原来的 LIKE 核，结果和原来整张扫一字不差。名字、句子都是编的。
 """
 
@@ -10,12 +10,14 @@ from datetime import datetime
 import pytest
 from helpers import CHAT_ID, SHANGHAI, World, as_json, build_packet
 
-from javmem.ledger import connect_readonly, load_migrations, migrate, schema_version
-from javmem.query import graphhook, tools
-from javmem.query.tools import memory_search
-from javmem.raw import raw_search, withdraw_sentence
-from javmem.raw import search as rs
-from javmem.zh.search import LANE, search_key
+from javmem.application.query import execution, graphhook
+from javmem.application.query import raw_search as rs
+from javmem.application.query import search as memory
+from javmem.application.query.raw_search import raw_search
+from javmem.application.query.tools import memory_search
+from javmem.domain.language.search import LANE, search_key
+from javmem.infrastructure.storage.ledger import connect_readonly, load_migrations, migrate, schema_version
+from javmem.infrastructure.storage.raw_index import withdraw_sentence
 
 AS_OF = datetime(2026, 11, 10, 9, 30, tzinfo=SHANGHAI)
 BODY = "\n".join([
@@ -61,7 +63,7 @@ def fallback(world: World, monkeypatch: pytest.MonkeyPatch, query: str) -> dict:
 def like_only(monkeypatch: pytest.MonkeyPatch) -> None:
     """改回原来的样子：两个字的词都走 LIKE（整张扫）。"""
     monkeypatch.setattr(rs, "short_candidates", lambda conn, key, limit: None)
-    monkeypatch.setattr(tools, "short_candidates", lambda conn, key, limit: None)
+    monkeypatch.setattr(memory, "short_candidates", lambda conn, key, limit: None)
 
 
 def traced(monkeypatch: pytest.MonkeyPatch) -> list[str]:
@@ -75,7 +77,7 @@ def traced(monkeypatch: pytest.MonkeyPatch) -> list[str]:
         return conn
 
     monkeypatch.setattr(rs, "connect_readonly", tracing)
-    monkeypatch.setattr(tools, "connect_readonly", tracing)
+    monkeypatch.setattr(execution, "connect_readonly", tracing)
     return statements
 
 

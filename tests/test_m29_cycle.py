@@ -20,11 +20,11 @@ from helpers import SHANGHAI, World
 from test_cycle import NOW, Stages, make_args, ok_extract, ok_write, run, status
 from test_cycle_review import summary, waiting_write
 
-from javmem import cycle
-from javmem.cli import main
-from javmem.config import ConfigError
-from javmem.cycle import run_cycle
-from javmem.usage import TokenLedger
+from javmem.application.operations import cycle
+from javmem.application.operations.cycle import run_cycle
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.config import ConfigError
+from javmem.shared.runtime.usage import TokenLedger
 
 EVENING = datetime(2031, 3, 4, 18, 30, tzinfo=SHANGHAI)
 NIGHT = datetime(2031, 3, 4, 20, 0, tzinfo=SHANGHAI)

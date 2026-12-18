@@ -10,9 +10,12 @@ import pytest
 from helpers import World, build_mail_packet, build_packet, mail_header_block
 from test_write import checked_items, day_packet, deliver, dump, facts, l3_fact, ship_extract, write
 
-from javmem.cli import main
-from javmem.config import Settings
-from javmem.embedding import (
+from javmem.application.extraction.batch import load_queued
+from javmem.application.extraction.write import LedgerWriter, fill_vectors, run_write
+from javmem.domain.extraction.merge import MULTI_VALUED, group_key, key_text, merge_key
+from javmem.domain.extraction.normalize import Scope
+from javmem.domain.extraction.window import Window
+from javmem.infrastructure.models.embedding import (
     BAD_REPLY,
     BAD_REQUEST,
     CONFIG,
@@ -25,14 +28,11 @@ from javmem.embedding import (
     OpenAIEmbeddings,
     embed_all,
 )
-from javmem.ledger import open_ledger, transaction
-from javmem.pipeline.batch import load_queued
-from javmem.pipeline.merge import MULTI_VALUED, group_key, key_text, merge_key
-from javmem.pipeline.normalize import Scope
-from javmem.pipeline.store import ResultStore
-from javmem.pipeline.vectors import VectorCache
-from javmem.pipeline.window import Window
-from javmem.pipeline.write import LedgerWriter, fill_vectors, run_write
+from javmem.infrastructure.storage.ledger import open_ledger, transaction
+from javmem.infrastructure.storage.store import ResultStore
+from javmem.infrastructure.storage.vectors import VectorCache
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.config import Settings
 
 SCOPE = Scope(("business",), ())
 ORDER = {"key": "e1", "mention": "越南那批订单", "name": "越南那批订单", "type": "订单或合同"}
@@ -688,7 +688,7 @@ def test_filling_vectors_skips_facts_deleted_meanwhile(world: World) -> None:
 
 
 def test_a_window_too_big_to_send_counts_as_permanent(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("javmem.pipeline.write.MAX_INPUT_CHARS", 10)
+    monkeypatch.setattr("javmem.application.extraction.write.MAX_INPUT_CHARS", 10)
     deliver(world, day_packet("2026-11-01", "我：越南那批订单 11-15 出货。"))
     items = checked_items(world, lambda window: None)
     conn = open_ledger(world.settings.library("prod"))

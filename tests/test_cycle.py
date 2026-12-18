@@ -16,10 +16,10 @@ import pytest
 from helpers import SHANGHAI, World
 from test_write import day_packet
 
-from javmem import cycle
-from javmem.config import ConfigError, Settings
-from javmem.cycle import cycle_lock, day_used, new_tag, run_cycle
-from javmem.usage import TokenLedger
+from javmem.application.operations import cycle
+from javmem.application.operations.cycle import cycle_lock, day_used, new_tag, run_cycle
+from javmem.shared.runtime.config import ConfigError, Settings
+from javmem.shared.runtime.usage import TokenLedger
 
 NOW = datetime(2031, 3, 4, 6, 30, 2, tzinfo=SHANGHAI)
 
@@ -251,7 +251,7 @@ def test_second_round_waits_out(world: World, at_now: Settings) -> None:
 def test_backup_copes_with_a_round_holding_its_lock(world: World, tmp_path: Path) -> None:
     """一轮正跑着（拿着 .cycle.lock）的时候备份照样做得完：锁的是远处的一个字节，读这个空文件不受影响
     （Windows 上锁住第 0 个字节，别的进程、别的句柄连读这个空文件都不行）。"""
-    from javmem.cli import main
+    from javmem.interfaces.commands.cli import main
 
     world.drop("inbox/desk-bot", day_packet("2031-03-05", "我：编号七的样品架擦干净了。"))
     world.intake()
@@ -264,7 +264,7 @@ def test_lock_works_across_processes(world: World, tmp_path: Path) -> None:
     script = tmp_path / "hold.py"
     ready = tmp_path / "ready"
     script.write_text(
-        "import sys, time, pathlib\nfrom javmem.cycle import cycle_lock\n"
+        "import sys, time, pathlib\nfrom javmem.application.operations.cycle import cycle_lock\n"
         "with cycle_lock(pathlib.Path(sys.argv[1])):\n    pathlib.Path(sys.argv[2]).write_text('x')\n    time.sleep(30)\n",
         encoding="utf-8")
     holder = subprocess.Popen([sys.executable, str(script), str(world.data), str(ready)])

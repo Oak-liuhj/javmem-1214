@@ -23,8 +23,9 @@ from helpers import (
     fenced,
 )
 
-from javmem.cli import main
-from javmem.raw import raw_search, withdraw_sentence
+from javmem.application.query.raw_search import raw_search
+from javmem.infrastructure.storage.raw_index import withdraw_sentence
+from javmem.interfaces.commands.cli import main
 
 AS_OF = datetime(2026, 11, 10, 9, 30, tzinfo=SHANGHAI)
 AS_OF_TEXT = "2026-11-10T09:30:00+08:00"
@@ -671,7 +672,7 @@ def test_withdrawing_an_unknown_sentence_says_so(world: World) -> None:
 
 def test_old_revision_stays_searchable_until_the_new_one_is_done(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     """替换到一半断电：查到的还是旧版本，没有半截。"""
-    from javmem.intake import _LibraryIntake
+    from javmem.application.intake.intake import _LibraryIntake
 
     class PowerCut(BaseException):
         pass
@@ -699,7 +700,7 @@ def test_old_revision_stays_searchable_until_the_new_one_is_done(world: World, m
 
 def test_context_comes_from_the_same_moment_as_the_hit(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     """查询到一半，收件把这个包换成了看不到的新版本。上下文不能把新版本的内容带出去。"""
-    import javmem.raw.search as search_module
+    import javmem.application.query.raw_search as search_module
 
     world = world.as_caller("desk-bot")
     world.drop(
@@ -926,7 +927,7 @@ def test_cli_exit_code_when_refused(stocked: World, monkeypatch: pytest.MonkeyPa
 
 
 def test_cli_has_no_way_to_pick_the_identity_or_library() -> None:
-    from javmem.cli import build_parser
+    from javmem.interfaces.commands.cli import build_parser
 
     parser = build_parser()
     subcommands = next(action for action in parser._actions if action.dest == "command")

@@ -9,12 +9,9 @@ from pathlib import Path
 import pytest
 from helpers import CHAT_ID, CHAT_PACKET, MAIL_PACKET, SHANGHAI, World, build_packet, file_name
 
-from javmem.cli import main
-from javmem.packet import parse_packet
-from javmem.pipeline.extract import map_output
-from javmem.pipeline.normalize import normalize
-from javmem.pipeline.render import RenderedWindow, render_window
-from javmem.pipeline.verify import (
+from javmem.application.extraction.extract import map_output
+from javmem.application.extraction.render import RenderedWindow, render_window
+from javmem.application.extraction.verify import (
     INFERRED,
     L4_VERSION,
     VERIFIED,
@@ -26,8 +23,11 @@ from javmem.pipeline.verify import (
     summarize_checks,
     verify_window,
 )
-from javmem.pipeline.window import Window, build_windows
-from javmem.redaction import default_patterns
+from javmem.domain.extraction.normalize import normalize
+from javmem.domain.extraction.window import Window, build_windows
+from javmem.domain.governance.redaction import default_patterns
+from javmem.domain.intake.packet import parse_packet
+from javmem.interfaces.commands.cli import main
 
 PATTERNS = default_patterns()
 

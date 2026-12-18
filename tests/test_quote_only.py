@@ -12,10 +12,12 @@ from pathlib import Path
 import pytest
 from helpers import World, build_mail_packet, build_packet, file_name, mail_header_block
 
-from javmem.ledger import connect, load_migrations, migrate, transaction
-from javmem.packet import parse_packet
-from javmem.pipeline.batch import _visible, load_queued
-from javmem.pipeline.normalize import (
+from javmem.application.extraction.batch import _visible, load_queued
+from javmem.application.extraction.render import render_window
+from javmem.application.extraction.verify import INFERRED, VERIFIED, verify_window
+from javmem.application.extraction.write import record_quote_holders, record_quote_roles
+from javmem.application.governance.withdraw import purge, withdraw
+from javmem.domain.extraction.normalize import (
     NEW,
     QUOTED,
     QUOTED_ONLY,
@@ -26,13 +28,11 @@ from javmem.pipeline.normalize import (
     normalize,
     quote_sources,
 )
-from javmem.pipeline.render import render_window
-from javmem.pipeline.verify import INFERRED, VERIFIED, verify_window
-from javmem.pipeline.window import build_windows
-from javmem.pipeline.write import record_quote_holders, record_quote_roles
-from javmem.raw.index import copy_key
-from javmem.redaction import default_patterns
-from javmem.withdraw import purge, withdraw
+from javmem.domain.extraction.window import build_windows
+from javmem.domain.governance.redaction import default_patterns
+from javmem.domain.intake.packet import parse_packet
+from javmem.domain.intake.quotations import copy_key
+from javmem.infrastructure.storage.ledger import connect, load_migrations, migrate, transaction
 
 LENA = "On Tue, Nov 3, 2026 at 9:12 AM Lena Ortiz <lena.ortiz@example.net> wrote:"
 CRATES = "The crates for order 7 leave the yard on Friday."
@@ -314,7 +314,7 @@ def test_withdrawn_and_truncated_quotes_are_not_evidence(world: World) -> None:
 
 
 def _withdrawn_hash(text: str) -> str:
-    from javmem.withdraw import withdrawn_text_hash
+    from javmem.application.governance.withdraw import withdrawn_text_hash
 
     return withdrawn_text_hash(text.rstrip("."))
 
@@ -489,23 +489,24 @@ class Crash(Exception):
 def test_holders_are_recorded_before_the_windows_are_written(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     """第 51 条：以前写完窗口以后另开一个事务记，中间断了，原信那一包已经写完，那一份引用还记作证据、它的包也不回排队，
     推断的说法和原信的说法一直都在。挪到写窗口以前：断在写完窗口以后，那个包也已经改回排队；再跑也不会再记一遍。"""
-    from javmem import cli
+    from javmem.interfaces.commands.cli import main
+    from javmem.interfaces.extraction import write as write_cli
 
     [first] = deliver(world, mail_packet(4, mail("<r1@example.org>", "2026-11-04T09:00:00+08:00", REPLY)))
-    assert cli.main(["extract", "--library", "prod", "--fake"]) == 0
-    assert cli.main(["write", "--library", "prod", "--fake", "--fake-embeddings"]) == 0
+    assert main(["extract", "--library", "prod", "--fake"]) == 0
+    assert main(["write", "--library", "prod", "--fake", "--fake-embeddings"]) == 0
     assert world.packet_row(first)["extraction"] == "done"
     deliver(world, mail_packet(6, lena_original()))
-    assert cli.main(["extract", "--library", "prod", "--fake"]) == 0
-    real = cli.run_write
+    assert main(["extract", "--library", "prod", "--fake"]) == 0
+    real = write_cli.run_write
 
     def crash(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
         real(*args, **kwargs)
         raise Crash
 
-    monkeypatch.setattr(cli, "run_write", crash)
+    monkeypatch.setattr(write_cli, "run_write", crash)
     with pytest.raises(Crash):
-        cli.main(["write", "--library", "prod", "--fake", "--fake-embeddings"])
+        main(["write", "--library", "prod", "--fake", "--fake-embeddings"])
     assert world.packet_row(first)["extraction"] == "queued"
     assert world.rows("SELECT count(*) AS n FROM quote_holders")[0]["n"] == 0
 
@@ -584,7 +585,7 @@ def test_an_earlier_comment_by_the_replier_stays_quoted_with_the_replier_as_auth
 
 
 def count_reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    from javmem.pipeline import batch as batch_module
+    from javmem.application.extraction import batch as batch_module
 
     read: list[str] = []
     real = batch_module._load_other

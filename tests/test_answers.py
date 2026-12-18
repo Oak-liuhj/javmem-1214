@@ -4,8 +4,17 @@ from __future__ import annotations
 
 import pytest
 
-from javmem.pipeline import answers
-from javmem.pipeline.answers import DROP, KEEP_BOTH, KEEP_FROZEN, KEEP_HIDDEN, KEEP_NEW, code_of, find_code, interpret
+from javmem.domain.governance import answers
+from javmem.domain.governance.answers import (
+    DROP,
+    KEEP_BOTH,
+    KEEP_FROZEN,
+    KEEP_HIDDEN,
+    KEEP_NEW,
+    code_of,
+    find_code,
+    interpret,
+)
 
 
 def test_the_code_follows_the_content_not_the_row() -> None:

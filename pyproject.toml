@@ -69,7 +69,7 @@ claude = [
 # numpy 是 BSD-3-Clause 加 0BSD、MIT、Zlib、CC0-1.0；httpx、httpcore、httpx2、httpcore2、idna、python-dotenv 是 BSD-3-Clause；
 # posthog、pydantic、pydantic_core、annotated-types、typing-inspection、anyio、jiter、truststore、h11、backoff、pytz、urllib3、
 # charset-normalizer 是 MIT；sniffio 是 MIT 或 Apache-2.0；certifi 是 MPL-2.0（只用、不改）。
-# posthog 是 Graphiti 的上报统计：支线在 import Graphiti 之前关掉，关了它连 posthog 都不 import（javmem.side.graph）
+# posthog 是 Graphiti 的上报统计：支线在 import Graphiti 之前关掉，关了它连 posthog 都不 import（javmem.application.comparison.graph）
 side = [
     "graphiti-core==0.31.2",
     "neo4j==6.4.1",
@@ -102,20 +102,84 @@ side = [
 ]
 
 [project.scripts]
-javmem = "javmem.cli:main"
+javmem = "javmem.interfaces.commands.cli:main"
 
 [tool.setuptools.dynamic]
 version = { attr = "javmem.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
+namespaces = false
 
 [tool.setuptools.package-data]
-"javmem.ledger" = ["migrations/*.sql"]
-"javmem.pipeline" = ["prompts/*.md"]
-"javmem.graph" = ["triggers.sql"]
-"javmem.drill" = ["poisons/*.yaml", "poisons/config/*.yaml", "poisons/packets/*/*.md"]  # 投毒演练编的毒包和诱饵清单（U2 乙）
+"javmem.infrastructure.storage.ledger" = ["migrations/*.sql"]
+"javmem.application.extraction" = ["prompts/*.md"]
+"javmem.infrastructure.graph" = ["triggers.sql"]
+"javmem.evaluation.drill" = ["poisons/*.yaml", "poisons/config/*.yaml", "poisons/packets/*/*.md"]  # 投毒演练编的毒包和诱饵清单（U2 乙）
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q"
+
+[tool.ruff]
+target-version = "py312"
+line-length = 120
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP006", "UP007", "UP035", "B904", "D100", "D104"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "pep257"
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.mypy]
+python_version = "3.12"
+platform = "linux"
+ignore_missing_imports = true
+show_error_codes = true
+check_untyped_defs = true
+
+[tool.importlinter]
+root_package = "javmem"
+
+[[tool.importlinter.contracts]]
+name = "Dependencies point from entry points toward domain rules and shared utilities"
+type = "layers"
+layers = [
+    "javmem.interfaces : javmem.evaluation",
+    "javmem.application",
+    "javmem.infrastructure",
+    "javmem.domain",
+    "javmem.shared",
+]
+
+[[tool.importlinter.contracts]]
+name = "Internal modules must not depend on compatibility entry points"
+type = "forbidden"
+source_modules = [
+    "javmem.interfaces", "javmem.evaluation", "javmem.application",
+    "javmem.infrastructure", "javmem.domain", "javmem.shared",
+]
+forbidden_modules = [
+    "javmem.cli", "javmem.packet", "javmem.sources",
+    "javmem.config", "javmem.schedule", "javmem.regress",
+]
+
+[[tool.importlinter.contracts]]
+name = "Local queries cannot invoke ingestion, extraction or administrative commands"
+type = "forbidden"
+source_modules = ["javmem.interfaces.query", "javmem.application.query"]
+forbidden_modules = [
+    "javmem.application.intake", "javmem.application.extraction",
+    "javmem.application.governance", "javmem.interfaces.governance",
+    "javmem.interfaces.extraction", "javmem.interfaces.intake",
+]
+
+[[tool.importlinter.contracts]]
+name = "Window collaborators do not depend on the ledger coordinator"
+type = "forbidden"
+source_modules = ["javmem.application.extraction.writing"]
+forbidden_modules = ["javmem.application.extraction.write"]

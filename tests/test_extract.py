@@ -13,25 +13,23 @@ from pathlib import Path
 import pytest
 from helpers import CHAT_ID, CHAT_PACKET, MAIL_PACKET, World, build_packet, file_name
 
-from javmem.cli import main
-from javmem.llm import AUTH, PROXY, RATE_LIMIT, REFUSAL, SERVER, UNAVAILABLE, FakeModel, ModelError, ModelReply, Usage, fake_extract
-from javmem.packet import parse_packet
-from javmem.pipeline.extract import (
+from javmem.application.extraction import extract as extract_module
+from javmem.application.extraction.extract import (
     CACHED,
+    D13_RELATION_TYPES,
+    DEFAULT_PROMPT,
     DONE,
     FAILED,
     NOT_STARTED,
+    PATIENCE_STEP,
     PRIVATE,
-    DEFAULT_PROMPT,
     PROMPT_SHA256,
     PROMPT_VERSION,
     PROMPTS,
-    D13_RELATION_TYPES,
     RELATION_STATES,
     RELATION_TYPES,
     SCHEMA,
     SCHEMA_V5,
-    PATIENCE_STEP,
     ExtractOptions,
     FormatError,
     _Patience,
@@ -47,15 +45,29 @@ from javmem.pipeline.extract import (
     schema_name_for,
     summarize,
 )
-from javmem.pipeline import extract as extract_module
-from javmem.pipeline.normalize import normalize
-from javmem.pipeline.render import render_window
-from javmem.pipeline.store import ResultStore
-from javmem.pipeline.window import Window, build_windows
-from javmem.redaction import default_patterns
-from javmem.scoring import common as scoring_common
-from javmem.scoring.results import side_from_result
-from javmem.usage import TokenLedger
+from javmem.application.extraction.render import render_window
+from javmem.domain.comparison import common as scoring_common
+from javmem.domain.extraction.normalize import normalize
+from javmem.domain.extraction.window import Window, build_windows
+from javmem.domain.governance.redaction import default_patterns
+from javmem.domain.intake.packet import parse_packet
+from javmem.evaluation.scoring.results import side_from_result
+from javmem.infrastructure.models.llm import (
+    AUTH,
+    PROXY,
+    RATE_LIMIT,
+    REFUSAL,
+    SERVER,
+    UNAVAILABLE,
+    FakeModel,
+    ModelError,
+    ModelReply,
+    Usage,
+    fake_extract,
+)
+from javmem.infrastructure.storage.store import ResultStore
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.usage import TokenLedger
 
 PATTERNS = default_patterns()
 
@@ -101,7 +113,7 @@ def test_prompt_says_raw_text_is_data() -> None:
 
 def test_prompt_is_chosen_by_config() -> None:
     """J4.2：JAVMEM_L3_PROMPT 选提示词，默认是 luna 线的 l3-v17（原来是 l3-v4）；写了不认得的报配置错误。"""
-    from javmem.config import ConfigError
+    from javmem.shared.runtime.config import ConfigError
 
     assert DEFAULT_PROMPT == PROMPT_VERSION == "l3-v17"
     # l3-v20、v21：两条线加了预处理 A；l3-v22、v23：再加放进账本里的现有关系（J4.2 后一半）；l3-v24、v25：l3-v20、v21
@@ -929,7 +941,7 @@ def test_context_too_long_fails_only_that_window(store: ResultStore) -> None:
 def test_leftover_secret_window_is_not_sent(store: ResultStore) -> None:
     import re as regex
 
-    from javmem.redaction import RedactionPattern
+    from javmem.domain.governance.redaction import RedactionPattern
 
     patterns = [*PATTERNS, RedactionPattern("密钥", regex.compile("来源"))]
     fake = FakeModel()
@@ -964,7 +976,7 @@ def test_odd_but_valid_json_is_a_format_error(store: ResultStore) -> None:
 def test_every_billed_call_is_in_the_ledger_even_when_handling_fails(
     store: ResultStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import javmem.pipeline.extract as extract_module
+    import javmem.application.extraction.extract as extract_module
 
     def broken(*args: object, **kwargs: object) -> dict[str, object]:
         raise RuntimeError("出事了")
@@ -1012,7 +1024,7 @@ def test_missing_usage_is_charged_as_an_estimate(store: ResultStore, tmp_path: P
 
 
 def test_retry_after_is_floored_and_a_long_wait_stops(store: ResultStore) -> None:
-    from javmem.llm import ModelError
+    from javmem.infrastructure.models.llm import ModelError
 
     def nan_wait(system: str, user: str) -> ModelReply:
         raise ModelError(RATE_LIMIT, "x", retry_after=float("nan"))
@@ -1058,7 +1070,7 @@ def test_max_minutes_zero_means_now(world: World, capsys: pytest.CaptureFixture[
 
 
 def test_only_one_extract_per_store(tmp_path: Path) -> None:
-    from javmem.pipeline.store import StoreBusy
+    from javmem.infrastructure.storage.store import StoreBusy
 
     with ResultStore(tmp_path / "l3", exclusive=True):
         with pytest.raises(StoreBusy):
@@ -1106,7 +1118,7 @@ def test_store_write_failure_stops_the_run(store: ResultStore, monkeypatch: pyte
 
 
 def test_error_with_usage_is_charged(store: ResultStore, tmp_path: Path) -> None:
-    from javmem.llm import REFUSAL, ModelError
+    from javmem.infrastructure.models.llm import REFUSAL, ModelError
 
     def refused(system: str, user: str) -> ModelReply:
         raise ModelError(REFUSAL, "x", usage=Usage(3000, 2500))
@@ -1140,7 +1152,7 @@ def test_unexpected_error_releases_the_reservation(store: ResultStore, tmp_path:
 
 
 def test_retry_after_equal_to_the_cap_waits_instead_of_stopping(store: ResultStore) -> None:
-    from javmem.llm import ModelError
+    from javmem.infrastructure.models.llm import ModelError
 
     def sixty(system: str, user: str) -> ModelReply:
         raise ModelError(RATE_LIMIT, "x", retry_after=60.0)
@@ -1220,7 +1232,7 @@ def test_mid_run_failure_has_its_own_exit_code(world: World, capsys: pytest.Capt
     """⑤ 跑到一半结果库出错，退出码是 5，不是“配置错了”的 2。"""
     import sqlite3
 
-    import javmem.cli as cli
+    import javmem.interfaces.extraction.extract as cli
 
     world.drop("inbox/desk-bot", CHAT_PACKET)
     world.intake()
@@ -1327,17 +1339,17 @@ def test_the_server_says_how_long_to_wait_up_to_two_minutes(store: ResultStore) 
 def test_network_wait_gives_way_to_a_stop_or_the_deadline(store: ResultStore) -> None:
     """等的时候整批停了（Ctrl+C、致命错），或者到时间了（--max-minutes），马上不等了，不睡满两分钟。"""
     slept: list[float] = []
-    runs: list[extract_module._Run] = []
+    runs: list[extract_module.ModelRun] = []
 
     def stop_after_one(seconds: float) -> None:
         slept.append(seconds)
         runs[0].halt("interrupted")
 
-    runs.append(extract_module._Run(FakeModel(), store, None, ExtractOptions(sleep=stop_after_one, concurrency=1), None))
+    runs.append(extract_module.ModelRun(FakeModel(), store, None, ExtractOptions(sleep=stop_after_one, concurrency=1), None))
     runs[0].wait_network(4, None)
     assert slept == [PATIENCE_STEP]
     late: list[float] = []
-    over = extract_module._Run(FakeModel(), store, None,
+    over = extract_module.ModelRun(FakeModel(), store, None,
                                ExtractOptions(sleep=late.append, concurrency=1, deadline=time.monotonic() - 1), None)
     over.wait_network(4, None)
     assert late == []

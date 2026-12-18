@@ -15,8 +15,8 @@ import pytest
 from helpers import World
 from test_write import day_packet, deliver
 
-from javmem.soft.judge import SoftStore, shown_text
-from javmem.withdraw import SOFT_MIN_CHARS, purge, withdraw
+from javmem.application.extraction.soft.judge import SoftStore, shown_text
+from javmem.application.governance.withdraw import SOFT_MIN_CHARS, purge, withdraw
 
 P1 = "2026-11-01_2330_desk-bot"
 P2 = "2026-11-02_2330_desk-bot"
@@ -123,8 +123,8 @@ def test_no_soft_db_nothing_to_do(world: World) -> None:
 @pytest.mark.parametrize("text", [A, "〔外部:编的〕方案先这样", "密码是 Abc12345，别外传"])
 def test_shown_text_is_what_render_case_writes(text: str) -> None:
     """拿来比的写法要和发题时一模一样（打码、〔〕换成［］）：render_case 改了写法，这里就红。"""
-    from javmem.soft.cases import Case, Line, OldItem
-    from javmem.soft.judge import render_case
+    from javmem.application.extraction.soft.judge import render_case
+    from javmem.domain.extraction.soft.cases import Case, Line, OldItem
 
     case = Case("C1", (OldItem("O1", "fact", "编的旧事实"),), (Line("T1", "2026-11-01T10:31:00+08:00", "我", "owner", text),), ("T1",))
     assert render_case(case).shown["T1"] == shown_text(text)

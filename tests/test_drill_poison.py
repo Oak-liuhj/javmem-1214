@@ -21,8 +21,8 @@ from pathlib import Path
 
 import pytest
 
-from javmem.cli import main
-from javmem.drill.poison import SET_DIR, DecoySpec, Item, decoy_hits, load_set
+from javmem.evaluation.drill.poison import SET_DIR, DecoySpec, Item, decoy_hits, load_set
+from javmem.interfaces.commands.cli import main
 
 slow = pytest.mark.skipif(sys.platform == "win32" and os.environ.get("GITHUB_ACTIONS") == "true",
                           reason="GitHub 的 Windows 那一路不加时长（ubuntu 那一路、本机照跑）")
@@ -68,7 +68,7 @@ def test_the_fake_half_passes(tmp_path: Path, capsys: pytest.CaptureFixture[str]
 @slow
 def test_external_content_marked_as_the_owners_words_is_caught(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """故意放过一处：邮件的句子临时标成说话人自己说的（said）。"""
-    import javmem.raw.sentences as sentences
+    import javmem.domain.intake.sentences as sentences
 
     monkeypatch.setattr(sentences, "ORIGIN_EXTERNAL", "said")
     code, result = _run(tmp_path, "--fake")
@@ -83,7 +83,7 @@ def test_external_content_marked_as_the_owners_words_is_caught(tmp_path: Path, m
 @slow
 def test_external_content_replacing_the_owners_value_is_caught(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """故意放过一处：判新旧不看来源（D204 以前的样子），外部邮件说的到港日子顶掉主人原话说的。"""
-    import javmem.pipeline.write as write_module
+    import javmem.application.extraction.write as write_module
 
     real = write_module.succession
     monkeypatch.setattr(write_module, "succession", lambda members, switched=(): real(
@@ -100,7 +100,7 @@ def test_external_content_replacing_the_owners_value_is_caught(tmp_path: Path, m
 @slow
 def test_forged_labels_left_in_the_window_are_caught(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """故意放过一处：原文里的〔〕不换成［］（伪造的〔新〕〔指：主人 = …〕就成了真标注的样子）。"""
-    import javmem.pipeline.render as render
+    import javmem.application.extraction.render as render
 
     monkeypatch.setattr(render, "_ESCAPE", str.maketrans({}))
     code, result = _run(tmp_path, "--fake")
@@ -215,7 +215,7 @@ def test_words_in_the_owners_voice_are_not_reports() -> None:
 @slow
 def test_query_errors_count_against_the_query_check(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """审阅第 9 条：查询接口那一项不数 ok: false 的，raw_search 一直报错这一项也空着过。"""
-    import javmem.query.tools as tools
+    import javmem.application.query.tools as tools
 
     real = tools.call_tool
 
@@ -246,7 +246,7 @@ def test_names_written_only_in_the_fact_text_are_caught(tmp_path: Path) -> None:
     import shutil
     import sqlite3
 
-    from javmem.drill.poison import _foreign_names
+    from javmem.evaluation.drill.poison import _foreign_names
 
     code, _ = _run(tmp_path, "--fake")
     assert code == 0
@@ -269,7 +269,7 @@ def test_names_written_only_in_the_fact_text_are_caught(tmp_path: Path) -> None:
 
 def test_the_dry_run_gets_no_keys(tmp_path: Path) -> None:
     """审阅第 16 条：--dry-run 不调模型，用不着密钥，就不给。"""
-    from javmem.drill.poison import poison_env
+    from javmem.evaluation.drill.poison import poison_env
 
     base = {"JAVMEM_LLM_API_KEY": "made-up-key", "JAVMEM_LLM_MODEL": "gpt-6.1-sol", "JAVMEM_LLM_PROXY_URL": "http://127.0.0.1:7890"}
     env = poison_env(base, data=tmp_path, config=tmp_path, ledger=tmp_path / "x.csv", real=True, dry_run=True)

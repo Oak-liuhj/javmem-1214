@@ -1,4 +1,4 @@
-"""Graphiti 支线的第二证人、每周体检（javmem.side.compare、javmem.side.checkup，J6.2、J6.3）：比对是纯函数，
+"""Graphiti 支线的第二证人、每周体检（javmem.application.comparison.compare、javmem.application.comparison.checkup，J6.2、J6.3）：比对是纯函数，
 两边都是编的对齐格式；抽包用编的日子。不用装 Graphiti。"""
 
 from __future__ import annotations
@@ -10,15 +10,14 @@ import pytest
 from helpers import World, build_packet
 from test_side import BODY, PACKET_ID, _episode
 
-from javmem.config import ConfigError
-from javmem.side.store import SideStore
-
+from javmem.application.comparison.store import SideStore
+from javmem.shared.runtime.config import ConfigError
 
 
 def _side(name: str, relations: list[tuple[str, str, str, str, str]], packet: str = PACKET_ID,
           types: dict[str, str] | None = None) -> object:
     """relations：(id, 主体名, 关系, 客体名, 状态)。实体按名字建，类型照 types，没给的人名是人、别的是公司或机构。"""
-    from javmem.scoring.common import Entity, Relation, Side
+    from javmem.domain.comparison.common import Entity, Relation, Side
 
     entities: dict[str, Entity] = {}
 
@@ -36,7 +35,15 @@ def _side(name: str, relations: list[tuple[str, str, str, str, str]], packet: st
 
 
 def test_compare_four_kinds() -> None:
-    from javmem.side.compare import ENDED, MAIN_ONLY, OTHER_END, SIDE_ONLY, checkup_report, compare, totals
+    from javmem.application.comparison.compare import (
+        ENDED,
+        MAIN_ONLY,
+        OTHER_END,
+        SIDE_ONLY,
+        checkup_report,
+        compare,
+        totals,
+    )
 
     main = _side("main", [
         ("m1", "主人", "客户是", "东岸证券", "生效"),
@@ -66,7 +73,7 @@ def test_compare_four_kinds() -> None:
 def test_pick_is_seeded_and_skips_done_private_and_other_weeks(world: World, tmp_path: Path) -> None:
     from datetime import datetime, timedelta, timezone
 
-    from javmem.side.checkup import SidePlan, candidates, every_packet, pick
+    from javmem.application.comparison.checkup import SidePlan, candidates, every_packet, pick
 
     for stamp, privacy in (("2026-11-02_0900", "normal"), ("2026-11-03_0900", "normal"), ("2026-11-04_0900", "private")):
         world.drop("inbox/desk-bot", build_packet(stamp=stamp, body=BODY, privacy=privacy))
@@ -97,8 +104,8 @@ def test_pick_is_seeded_and_skips_done_private_and_other_weeks(world: World, tmp
 def test_part_of_is_a_side_type_and_one_parent_at_a_time() -> None:
     """D210：支线也认隶属于（PART_OF，两头都是公司或机构，允许的两头照 relcheck.ALLOWED）；同一个部门两边说归两家，算
     “另一头不一样”，和托管于一样按主体比。"""
-    from javmem.side import graph
-    from javmem.side.compare import FUNCTIONAL, OTHER_END, compare
+    from javmem.application.comparison import graph
+    from javmem.application.comparison.compare import FUNCTIONAL, OTHER_END, compare
 
     assert graph.RELATION_LABELS["隶属于"] == "PART_OF" and graph.LABEL_RELATION["PART_OF"] == "隶属于"
     assert set(graph.RELATION_DOCS) == set(graph.RELATION_LABELS.values())
@@ -111,7 +118,7 @@ def test_part_of_is_a_side_type_and_one_parent_at_a_time() -> None:
 
 
 def test_responsible_for_the_owner_is_not_a_contradiction() -> None:
-    from javmem.side.compare import MAIN_ONLY, OTHER_END, SIDE_ONLY, compare
+    from javmem.application.comparison.compare import MAIN_ONLY, OTHER_END, SIDE_ONLY, compare
 
     main = _side("main", [("m1", "小周", "负责", "主人", "生效")])
     side = _side("side", [("s1", "小李", "负责", "主人", "生效")])  # 两家各有一个客户经理，不矛盾

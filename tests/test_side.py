@@ -1,4 +1,4 @@
-"""Graphiti 支线（javmem.side）不用装 Graphiti 的那几层：设置、切 episode、支线的库、扫一遍、跑一批、导出。
+"""Graphiti 支线（javmem.application.comparison）不用装 Graphiti 的那几层：设置、切 episode、支线的库、扫一遍、跑一批、导出。
 体检库用假的（FakeGraph），样例都是编的。"""
 
 from __future__ import annotations
@@ -11,15 +11,15 @@ from pathlib import Path
 import pytest
 from helpers import World, build_packet
 
-from javmem.config import ConfigError
-from javmem.scoring.common import side_from_dict
-from javmem.side.config import SideSettings
-from javmem.side.episodes import SKIP_PRIVATE, Episode, group_id_of, load_episodes
-from javmem.side.export import build_side, narrow, when_text
-from javmem.side.graph import SideFormatError
-from javmem.side.run import STOP_AFTER_FAILURES, run_packets
-from javmem.side.store import SideBusy, SideStore, side_dir, side_lock
-from javmem.side.sweep import ORPHAN, PURGED, SENTENCES, SUPERSEDED, WITHDRAWN, sweep
+from javmem.application.comparison.config import SideSettings
+from javmem.application.comparison.episodes import SKIP_PRIVATE, Episode, group_id_of, load_episodes
+from javmem.application.comparison.export import build_side, narrow, when_text
+from javmem.application.comparison.graph import SideFormatError
+from javmem.application.comparison.run import STOP_AFTER_FAILURES, run_packets
+from javmem.application.comparison.store import SideBusy, SideStore, side_dir, side_lock
+from javmem.application.comparison.sweep import ORPHAN, PURGED, SENTENCES, SUPERSEDED, WITHDRAWN, sweep
+from javmem.domain.comparison.common import side_from_dict
+from javmem.shared.runtime.config import ConfigError
 
 BODY = (
     "## 原话 · 10:30–10:40\n"
@@ -99,7 +99,7 @@ def test_store_lock_and_library(tmp_path: Path) -> None:
             with side_lock(directory):
                 pass
     SideStore.open(tmp_path, "test").close()
-    from javmem.side.store import SideStoreError
+    from javmem.application.comparison.store import SideStoreError
 
     with pytest.raises(SideStoreError):
         SideStore(directory / "side.db", "prod")
@@ -136,8 +136,8 @@ class FakeGraph:
 def _episode(number: int, *, packet: str = PACKET_ID, skip: str | None = None) -> Episode:
     from datetime import UTC, datetime
 
-    from javmem.pipeline.normalize import Scope
-    from javmem.side.episodes import EpisodeLine
+    from javmem.application.comparison.episodes import EpisodeLine
+    from javmem.domain.extraction.normalize import Scope
 
     window = f"{packet}#w{number}"
     lines = (EpisodeLine("T1", f"{packet}#1.{number}.1", "" if skip else f"第 {number} 句", 0),)
@@ -324,7 +324,7 @@ class ExportGraph(FakeGraph):
 def test_export_sweeps_first_so_withdrawn_packets_never_reach_the_file(world: World, tmp_path: Path) -> None:
     import argparse
 
-    from javmem.side.export import export_side
+    from javmem.application.comparison.export import export_side
 
     _packet(world)
     graph = ExportGraph()
@@ -360,8 +360,8 @@ def test_cli_sweep_with_checkup_db_down_drops_text_and_records_pending(world: Wo
     import argparse
     import socket
 
-    from javmem.side.cli import EXIT_STOPPED
-    from javmem.side.cli import run as side_run
+    from javmem.interfaces.comparison.side_cli import EXIT_STOPPED
+    from javmem.interfaces.comparison.side_cli import run as side_run
 
     _packet(world)
     with SideStore.open(world.data, "prod") as store:
@@ -385,7 +385,7 @@ def test_cli_sweep_with_checkup_db_down_drops_text_and_records_pending(world: Wo
 def test_mail_windows_are_not_sent_yet(world: World) -> None:
     from helpers import MAIL_ID, MAIL_PACKET
 
-    from javmem.side.episodes import SKIP_MAIL
+    from javmem.application.comparison.episodes import SKIP_MAIL
 
     world.drop("inbox/mail-sales-a", MAIL_PACKET)
     world.intake()
@@ -396,9 +396,9 @@ def test_mail_windows_are_not_sent_yet(world: World) -> None:
 def _restated_window() -> object:
     from datetime import UTC, datetime
 
-    from javmem.packet.model import ORIGIN_SAID, ROLE_BOT, ROLE_OWNER
-    from javmem.pipeline.normalize import NEW, RESTATEMENT, Scope
-    from javmem.pipeline.window import Window, WindowBlock, WindowLine
+    from javmem.domain.extraction.normalize import NEW, RESTATEMENT, Scope
+    from javmem.domain.extraction.window import Window, WindowBlock, WindowLine
+    from javmem.domain.intake.packet.model import ORIGIN_SAID, ROLE_BOT, ROLE_OWNER
 
     when = datetime(2026, 11, 8, 2, 30, tzinfo=UTC)
     owner = (WindowLine("T1", f"{PACKET_ID}#1.1.1", PACKET_ID, 1, "我在东岸证券开了户。", NEW, ORIGIN_SAID, False),)
@@ -410,7 +410,7 @@ def _restated_window() -> object:
 
 
 def test_c_numbers_are_stripped_and_never_evidence(tmp_path: Path) -> None:
-    from javmem.side.episodes import episode_of
+    from javmem.application.comparison.episodes import episode_of
 
     episode = episode_of(_restated_window(), 1, None)  # type: ignore[arg-type]
     assert "C1 " not in episode.text and "T1 " not in episode.text and "〔Bot 复述〕你在东岸证券" in episode.text
@@ -440,7 +440,7 @@ def test_run_dedupes_repeated_packets(tmp_path: Path) -> None:
 def test_window_of_an_older_revision_is_not_reused(tmp_path: Path) -> None:
     import dataclasses
 
-    from javmem.side.store import SideStoreError
+    from javmem.application.comparison.store import SideStoreError
 
     with SideStore.open(tmp_path, "test") as store:
         old = _episode(1)
@@ -514,7 +514,7 @@ def test_a_window_still_under_an_older_revision_stops_before_making_a_group(tmp_
 
 
 def test_an_outage_wins_over_a_format_error() -> None:
-    from javmem.side.graph import SideTransportError, _worst
+    from javmem.application.comparison.graph import SideTransportError, _worst
 
     assert isinstance(_worst([SideTransportError("连不上"), SideFormatError("x", "y")]), SideTransportError)
     assert isinstance(_worst([SideFormatError("x", "y")]), SideFormatError)

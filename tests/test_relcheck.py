@@ -10,15 +10,15 @@ from helpers import World
 from test_verify import window_of
 from test_write import day_packet, deliver, write
 
-from javmem.cli import main
-from javmem.ledger import transaction
-from javmem.pipeline.extract import map_output
-from javmem.pipeline.preb import apply_notes
-from javmem.pipeline.relcheck import RULES, RelationCheck, window_notes
-from javmem.pipeline.verify import INFERRED, VERIFIED, summarize_checks, verify_window
-from javmem.pipeline.window import Window
-from javmem.pipeline.write import LedgerWriter
-from javmem.zh.lexicon import EMPTY, AliasGroup, BotEntry, Lexicon, build
+from javmem.application.extraction.extract import map_output
+from javmem.application.extraction.preb import apply_notes
+from javmem.application.extraction.relcheck import RULES, RelationCheck, window_notes
+from javmem.application.extraction.verify import INFERRED, VERIFIED, summarize_checks, verify_window
+from javmem.application.extraction.write import LedgerWriter
+from javmem.domain.extraction.window import Window
+from javmem.domain.language.lexicon import EMPTY, AliasGroup, BotEntry, Lexicon, build
+from javmem.infrastructure.storage.ledger import transaction
+from javmem.interfaces.commands.cli import main
 
 OWNER = {"key": "e1", "mention": "我", "name": "主人", "type": "人"}
 NOTE = {"key": "e2", "mention": "X1 票据", "name": "X1 票据", "type": "订单或合同"}
@@ -177,11 +177,11 @@ def test_notes_saved_by_pre_b_reach_r2_through_verify_windows(tmp_path: Path) ->
     """J4.2 的预处理 B 把〔指〕存在结果库里，verify_windows 照存下的加上（和抽的时候一字不差），R2 就认得。"""
     from test_preb import save_notes
 
-    from javmem.llm import FakeModel
-    from javmem.pipeline.extract import prepare, window_row
-    from javmem.pipeline.store import ResultStore
-    from javmem.pipeline.verify import verify_windows
-    from javmem.redaction import default_patterns
+    from javmem.application.extraction.extract import prepare, window_row
+    from javmem.application.extraction.verify import verify_windows
+    from javmem.domain.governance.redaction import default_patterns
+    from javmem.infrastructure.models.llm import FakeModel
+    from javmem.infrastructure.storage.store import ResultStore
 
     patterns = default_patterns()
     window, _ = window_of("我：X1 票据放在那家。")
@@ -488,7 +488,7 @@ def test_summary_counts_relations_by_rule_without_text() -> None:
     assert summary["by_rule"] == {"R3": 1, "R4": 1} and summary["by_first_rule"] == {"R3": 1, "R4": 1}
     assert summary["notes_on_passed"] == {"R5:start_dropped": 1} and summary["status"] == {VERIFIED: 1, INFERRED: 0}
     assert "X1" not in json.dumps(summary, ensure_ascii=False)
-    assert set(RULES) == {"R1", "R2", "R3", "R4", "R5", "R6", "C"}  # C 是判断（javmem.pipeline.reljudge），配了才判
+    assert set(RULES) == {"R1", "R2", "R3", "R4", "R5", "R6", "C"}  # C 是判断（javmem.application.extraction.reljudge），配了才判
 
 
 def _relations_extract(window: Window) -> dict[str, object]:

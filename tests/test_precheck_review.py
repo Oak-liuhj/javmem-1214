@@ -12,16 +12,16 @@ from test_chat_answers import code_of_open, said
 from test_decisions import exported_to, rebuilt
 from test_graph import connect_graph, run_sync
 from test_precheck import judged, ship, value_code
-from test_withdraw_review import rebuilt_world
 from test_relations_judge import judged as judged_relations
 from test_relations_write import bank_extract
+from test_withdraw_review import rebuilt_world
 from test_write import day_packet, deliver, l3_fact, write
 
-from javmem.cli import main
-from javmem.graph.gate import GateItem, Verdict
-from javmem.ledger import open_ledger
-from javmem.pipeline import precheck
-from javmem.review import freeze
+from javmem.application.extraction import precheck
+from javmem.application.governance.review import freeze
+from javmem.infrastructure.graph.gate import GateItem, Verdict
+from javmem.infrastructure.storage.ledger import open_ledger
+from javmem.interfaces.commands.cli import main
 
 UNSURE_1115 = judged(value_code({"11-15": "llm_unsure"}))
 ALL_OK = judged(lambda fact: None)

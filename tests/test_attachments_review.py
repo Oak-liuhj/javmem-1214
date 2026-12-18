@@ -23,16 +23,16 @@ from test_attachments import (
 )
 from test_write import l3_fact, write
 
-from javmem import attachments as reader
-from javmem.cli import main
-from javmem.convert12 import NOTE_ATTACHMENT_BAD_PATH
-from javmem.packet import parse_packet
-from javmem.packet.model import BAD_ATTACHMENT
-from javmem.packet.render import attachment_block, attachment_section
-from javmem.pipeline.normalize import WITHDRAWN, normalize
-from javmem.pipeline.render import render_window
-from javmem.pipeline.window import build_windows
-from javmem.raw import iter_sentences
+from javmem.application.extraction.render import render_window
+from javmem.application.intake.convert12 import NOTE_ATTACHMENT_BAD_PATH
+from javmem.domain.extraction.normalize import WITHDRAWN, normalize
+from javmem.domain.extraction.window import build_windows
+from javmem.domain.intake.packet import parse_packet
+from javmem.domain.intake.packet.model import BAD_ATTACHMENT
+from javmem.domain.intake.packet.render import attachment_block, attachment_section
+from javmem.domain.intake.sentences import iter_sentences
+from javmem.infrastructure.intake import attachments as reader
+from javmem.interfaces.commands.cli import main
 
 
 def one_file(name: str, text: str, *, line: int = 1) -> str:

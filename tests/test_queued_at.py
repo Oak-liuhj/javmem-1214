@@ -20,13 +20,13 @@ from test_withdraw import P1, P2, TWO_DAYS, extract_and_write
 from test_write import day_packet, deliver, l3_fact, ref_of, write
 from test_write_review import _mail
 
-from javmem.cli import main
-from javmem.ledger import load_migrations, migrate
-from javmem.llm import SERVER
-from javmem.pipeline.batch import load_queued
-from javmem.pipeline.window import Window
-from javmem.timeutil import iso
-from javmem.withdraw import RECORDS_SCHEMA, WithdrawError, requeue_packets, unwithdraw, withdraw
+from javmem.application.extraction.batch import load_queued
+from javmem.application.governance.withdraw import RECORDS_SCHEMA, WithdrawError, requeue_packets, unwithdraw, withdraw
+from javmem.domain.extraction.window import Window
+from javmem.infrastructure.models.llm import SERVER
+from javmem.infrastructure.storage.ledger import load_migrations, migrate
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.timeutil import iso
 
 T0 = datetime(2026, 11, 4, 23, 40, tzinfo=SHANGHAI)  # 收件
 T1 = T0 + timedelta(days=3)  # 撤回、改回排队
@@ -141,12 +141,13 @@ def _both_mails(window: Window) -> dict[str, object]:
     return {"entities": [], "facts": [fact]}
 
 
-TW = T1 + timedelta(hours=1)  # 写账自己的钟（javmem.pipeline.write._now）钉在这一刻（审阅第 8 条：不拿真钟比）
+TW = T1 + timedelta(hours=1)  # 写账自己的钟（javmem.application.extraction.write._now）钉在这一刻（审阅第 8 条：不拿真钟比）
 
 
 @pytest.fixture
 def write_clock(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("javmem.pipeline.write._now", lambda: iso(TW))
+    monkeypatch.setattr("javmem.application.extraction.write._now", lambda: iso(TW))
+    monkeypatch.setattr("javmem.application.extraction.writing.quotations.local_timestamp", lambda: iso(TW))
 
 
 def test_a_mail_written_with_a_resent_one_queues_again_from_the_resend(world: World, write_clock: None) -> None:

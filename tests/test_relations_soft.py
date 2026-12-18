@@ -1,6 +1,6 @@
 """J4.4 第 4 段：软变化（“先放放、暂缓、可能”这类说得不干脆的话）L5 怎么写。例子都是编的；结论是编的 soft.db，不调模型。
 
-照 J4.5 的“交给 L5”（javmem.soft.rules）和 J4.4 做法第 4 段：第一次写账时，候选那一处会改到组里以前说的，先挡住
+照 J4.5 的“交给 L5”（javmem.domain.extraction.soft.rules）和 J4.4 做法第 4 段：第一次写账时，候选那一处会改到组里以前说的，先挡住
 （自己一行、待确认 soft_change），旧的照旧；判了（模型的结论存在 soft.db、主人答六选一、30 天没人管）照 rules.action
 执行，记进那条待确认、写一行 audit_log；以后重写窗口、整本重建都照记下的办，不再找 soft.db。
 """
@@ -14,22 +14,22 @@ from pathlib import Path
 
 import pytest
 from helpers import World
-from test_relcheck import BANK, BROKER, NOTE, relation
 from test_relations_newold import by_bank
+from test_relcheck import BANK, BROKER, NOTE, relation
 from test_write import checked_items, day_packet, deliver, dump, l3_fact, write
 
-from javmem.cli import main
-from javmem.config import Settings
-from javmem.decisions import export_decisions, import_decisions
-from javmem.ledger import connect_readonly, open_ledger, transaction
-from javmem.pipeline.vectors import VectorCache
-from javmem.pipeline.window import Window
-from javmem.pipeline.write import LedgerWriter
-from javmem.review import remind
-from javmem.soft.cases import Case
-from javmem.soft.claude import SoftSettings
-from javmem.soft.find import find_cases
-from javmem.soft.judge import PROMPT_VERSION, SoftStore, case_key, render_case
+from javmem.application.extraction.soft.find import find_cases
+from javmem.application.extraction.soft.judge import PROMPT_VERSION, SoftStore, case_key, render_case
+from javmem.application.extraction.write import LedgerWriter
+from javmem.application.governance.decisions import export_decisions, import_decisions
+from javmem.application.governance.review import remind
+from javmem.domain.extraction.soft.cases import Case
+from javmem.domain.extraction.window import Window
+from javmem.infrastructure.models.claude import SoftSettings
+from javmem.infrastructure.storage.ledger import connect_readonly, open_ledger, transaction
+from javmem.infrastructure.storage.vectors import VectorCache
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.config import Settings
 
 DAICHUAN = {"key": "e1", "mention": "岱川", "name": "岱川实业", "type": "公司或机构"}
 

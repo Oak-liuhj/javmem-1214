@@ -11,9 +11,9 @@ from helpers import World
 from spotter import SpotModel, extract_into_store
 from test_write import day_packet
 
-from javmem.cli import main
-from javmem.pipeline.merge import entity_id_of, name_key
-from javmem.zh import lexicon as lex
+from javmem.domain.extraction.merge import entity_id_of, name_key
+from javmem.domain.language import lexicon as lex
+from javmem.interfaces.commands.cli import main
 
 TABLE = [("Dunmore", [("Rhea Dunmore", "人", "Rhea")]), ("Rhea", [("Rhea", "人", "Rhea")])]
 LINES = [("2026-10-02", "我：Rhea Dunmore 接手了物业。"), ("2026-10-05", "我：Rhea 明天来量窗帘。")]

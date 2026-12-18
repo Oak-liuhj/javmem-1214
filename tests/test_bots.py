@@ -13,10 +13,10 @@ from helpers import World
 from test_lexicon_l5 import lexicon_path, subjects, write_lex
 from test_write import day_packet, deliver, l3_fact
 
-from javmem.config import ConfigError
-from javmem.ledger import connect, latest_version, load_migrations, migrate
-from javmem.pipeline.merge import entity_id_of, name_key
-from javmem.pipeline.write import writer_options
+from javmem.application.extraction.write import writer_options
+from javmem.domain.extraction.merge import entity_id_of, name_key
+from javmem.infrastructure.storage.ledger import connect, latest_version, load_migrations, migrate
+from javmem.shared.runtime.config import ConfigError
 
 BOTS = """format: javmem-lexicon/2
 bots:

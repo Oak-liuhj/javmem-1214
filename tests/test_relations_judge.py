@@ -11,12 +11,12 @@ from helpers import World
 from test_relations_write import bank_extract
 from test_write import checked_items, day_packet, deliver, write
 
-from javmem.cli import main
-from javmem.ledger import open_ledger
-from javmem.pipeline.vectors import VectorCache
-from javmem.pipeline.verify import Checked, Finding
-from javmem.pipeline.write import LedgerWriter
-from javmem.review import remind
+from javmem.application.extraction.verify import Checked, Finding
+from javmem.application.extraction.write import LedgerWriter
+from javmem.application.governance.review import remind
+from javmem.infrastructure.storage.ledger import open_ledger
+from javmem.infrastructure.storage.vectors import VectorCache
+from javmem.interfaces.commands.cli import main
 
 
 def judged(code: str):  # type: ignore[no-untyped-def]
@@ -98,7 +98,7 @@ def test_an_unsure_relation_left_alone_for_30_days_stays_pending(world: World) -
 
 def test_scoring_skips_relations_judge_c_was_unsure_about(world: World) -> None:
     """打分照判断 C：拿不准的不算（以前在隔离表里，也不算）；主人说留了才算。"""
-    from javmem.scoring.results import side_from_result
+    from javmem.evaluation.scoring.results import side_from_result
 
     deliver(world, day_packet("2026-11-01", "我：X1 票据在海港银行。"))
     write(world, bank_extract, order=judged("llm_unsure")).close()

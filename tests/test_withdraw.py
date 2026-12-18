@@ -15,13 +15,13 @@ from helpers import CHAT_ID, World, build_packet
 from test_intake_recovery import crash_once
 from test_write import day_packet, deliver
 
-from javmem.cli import main
-from javmem.intake import intake_lock
-from javmem.ledger import connect_readonly, transaction
-from javmem.pipeline.store import ResultStore
-from javmem.pipeline.vectors import VectorCache, vector_key
-from javmem.raw import raw_search
-from javmem.withdraw import WithdrawError, withdraw
+from javmem.application.governance.withdraw import WithdrawError, withdraw
+from javmem.application.intake.intake import intake_lock
+from javmem.application.query.raw_search import raw_search
+from javmem.infrastructure.storage.ledger import connect_readonly, transaction
+from javmem.infrastructure.storage.store import ResultStore
+from javmem.infrastructure.storage.vectors import VectorCache, vector_key
+from javmem.interfaces.commands.cli import main
 
 P1 = "2026-11-01_2330_desk-bot"
 P2 = "2026-11-02_2330_desk-bot"

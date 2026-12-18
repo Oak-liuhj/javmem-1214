@@ -1,4 +1,4 @@
-"""新 Bot（javmem.newbot）主会话核 m32 时审出来的：每一条先在没修的代码上看它红，再修。
+"""新 Bot（javmem.application.operations.newbot）主会话核 m32 时审出来的：每一条先在没修的代码上看它红，再修。
 
 中等 1：认“同一个 Bot”只拿 Bot 的名字对显示名（流的编号、来源编号不和显示名比），看得宽的身份要 --same-as 明说了才借，
 理由那一行写清哪个写法对上了哪一条。
@@ -14,9 +14,9 @@ from pathlib import Path
 import pytest
 from test_newbot import ACCESS, CONVERT, LEXICON, SOURCES, Configs, add, run_cli, write_configs
 
-from javmem.convert12 import load_convert_config
-from javmem.sources import load_registry
-from javmem.zh.lexicon import load_lexicon
+from javmem.application.intake.convert12 import load_convert_config
+from javmem.domain.intake.sources import load_registry
+from javmem.domain.language.lexicon import load_lexicon
 
 
 @pytest.fixture

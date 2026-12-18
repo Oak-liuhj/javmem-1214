@@ -7,7 +7,16 @@ from pathlib import Path
 
 import pytest
 
-from javmem.soft.cases import FORMAT, Case, Line, OldItem, SoftInputError, cases_from_dict, dump_cases, load_cases
+from javmem.domain.extraction.soft.cases import (
+    FORMAT,
+    Case,
+    Line,
+    OldItem,
+    SoftInputError,
+    cases_from_dict,
+    dump_cases,
+    load_cases,
+)
 
 
 def sample() -> Case:

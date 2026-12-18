@@ -25,13 +25,13 @@ from test_merging import proposal_of
 from test_withdraw_review import rebuilt_world
 from test_write import day_packet, l3_fact, write
 
-from javmem.cli import main
-from javmem.decisions import export_decisions, import_decisions
-from javmem.pipeline.merge import GroupFact, succession
-from javmem.pipeline.window import Window
-from javmem.query.pending import ASK
-from javmem.query.tools import entity_card
-from javmem.review import EXPIRE_DAYS, decide, freeze, remind
+from javmem.application.governance.decisions import export_decisions, import_decisions
+from javmem.application.governance.review import EXPIRE_DAYS, decide, freeze, remind
+from javmem.application.query.pending import ASK
+from javmem.application.query.tools import entity_card
+from javmem.domain.extraction.merge import GroupFact, succession
+from javmem.domain.extraction.window import Window
+from javmem.interfaces.commands.cli import main
 
 MAIL_RAW = "## 原话" + " · 邮件"  # 邮件包里一封信那一节的标题（packet-spec），拼出来用
 DAYS = ("12-03", "12-09", "12-11", "12-15")
@@ -471,7 +471,7 @@ def test_withdrawing_a_keep_the_owners_answer_asks_again(world: World) -> None:
 
 
 def test_entity_card_asks_in_the_owners_words_and_frozen_ones_keep_theirs(world: World) -> None:
-    from javmem.query.pending import OWNER_WORDS_ASK
+    from javmem.application.query.pending import OWNER_WORDS_ASK
 
     run(world, OWNER, PASTED)
     caller = replace(world.settings, caller="desk-bot")

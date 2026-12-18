@@ -14,7 +14,7 @@ import pytest
 from helpers import QUERY_API, World, fenced
 from query_world import AS_OF_TEXT, NEW_ID, build_world
 
-from javmem.query.mcp import MODERN, Server
+from javmem.interfaces.query.mcp import MODERN, Server
 
 FOUR = ("content", "status", "valid_time", "evidence")
 META = {"io.modelcontextprotocol/protocolVersion": MODERN}

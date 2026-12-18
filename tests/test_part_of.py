@@ -12,8 +12,8 @@ from helpers import World, as_json
 from test_relcheck import relation
 from test_write import day_packet, deliver, write
 
-from javmem.pipeline.window import Window
-from javmem.query.tools import entity_card, relation_at
+from javmem.application.query.tools import entity_card, relation_at
+from javmem.domain.extraction.window import Window
 
 KELAN = {"key": "e1", "mention": "柯岚", "name": "柯岚", "type": "人"}
 WEALTH = {"key": "e2", "mention": "财富管理部", "name": "东岸证券 财富管理部", "type": "公司或机构"}

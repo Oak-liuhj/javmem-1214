@@ -15,15 +15,15 @@ from test_relations_write import bank_extract, resent
 from test_relcheck import BANK, BROKER, NOTE, OWNER, ZHOU, relation
 from test_write import day_packet, deliver, write
 
-from javmem.cli import main
-from javmem.config import Settings
-from javmem.pipeline.merge import entity_id_of, name_key, relation_identity
-from javmem.pipeline.normalize import Scope
-from javmem.pipeline.verify import Proof
-from javmem.pipeline.window import Window
-from javmem.pipeline.write import pause_day
-from javmem.review import freeze
-from javmem.withdraw import withdraw
+from javmem.application.extraction.verify import Proof
+from javmem.application.extraction.write import pause_day
+from javmem.application.governance.review import freeze
+from javmem.application.governance.withdraw import withdraw
+from javmem.domain.extraction.merge import entity_id_of, name_key, relation_identity
+from javmem.domain.extraction.normalize import Scope
+from javmem.domain.extraction.window import Window
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.config import Settings
 
 WEST = {"key": "e14", "mention": "西湾信托", "name": "西湾信托", "type": "公司或机构"}
 BANKS = (BANK, BROKER, WEST)
@@ -344,7 +344,7 @@ def test_the_pause_day_reads_spaced_dates_and_only_the_pause_clause() -> None:
 
 
 def test_scoring_takes_the_kinship_of_each_claim(world: World) -> None:
-    from javmem.scoring.results import side_from_result
+    from javmem.evaluation.scoring.results import side_from_result
 
     def extract(window: Window) -> dict[str, object]:
         found = []

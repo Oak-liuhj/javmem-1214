@@ -22,11 +22,8 @@ import pytest
 from pdfgen import make_pdf
 from test_pdf_child import fake_pdfminer
 
-import javmem.mailimport as mailimport
-from javmem import attachments as reader
-from javmem.attachments import PdfUnavailable
-from javmem.cli import main
-from javmem.mailimport import (
+import javmem.application.intake.mailimport as mailimport
+from javmem.application.intake.mailimport import (
     NOTE_GENERATED_ID,
     NOTE_ID_CLASH,
     NOTE_PDF_SKIPPED,
@@ -35,10 +32,13 @@ from javmem.mailimport import (
     load_mail_config,
     parse_mail,
 )
-from javmem.packet import Rejected, parse_packet
-from javmem.packet.model import REASON_TIMEOUT, TEXT_NONE
-from javmem.redaction import default_patterns
-from javmem.sources import load_registry
+from javmem.domain.governance.redaction import default_patterns
+from javmem.domain.intake.packet import Rejected, parse_packet
+from javmem.domain.intake.packet.model import REASON_TIMEOUT, TEXT_NONE
+from javmem.domain.intake.sources import load_registry
+from javmem.infrastructure.intake import attachments as reader
+from javmem.infrastructure.intake.attachments import PdfUnavailable
+from javmem.interfaces.commands.cli import main
 
 FIXTURES = Path(__file__).parent / "fixtures" / "mail"
 SOURCE = "mail-sales-a"

@@ -13,18 +13,18 @@ from helpers import World, build_packet
 from test_write import checked_items, day_packet, deliver
 from test_write_review import _mail
 
-from javmem.cli import main
-from javmem.embedding import FakeEmbeddings
-from javmem.ledger import connect, load_migrations, migrate, open_ledger, schema_version
-from javmem.llm import AUTH, PROXY, QUOTA, RATE_LIMIT, SERVER, FakeModel
-from javmem.patrol import PatrolItem, extraction_message, run_patrol
-from javmem.pipeline.batch import load_queued
-from javmem.pipeline.normalize import PRIVATE_TAG, Scope
-from javmem.pipeline.store import ResultStore
-from javmem.pipeline.vectors import VectorCache
-from javmem.pipeline.verify import NO_RECHECK, NOT_SENT, Checked
-from javmem.pipeline.write import LedgerWriter, WriteRun, run_write
-from javmem.withdraw import requeue_packets
+from javmem.application.extraction.batch import load_queued
+from javmem.application.extraction.verify import NO_RECHECK, NOT_SENT, Checked
+from javmem.application.extraction.write import LedgerWriter, WriteRun, run_write
+from javmem.application.governance.withdraw import requeue_packets
+from javmem.application.operations.patrol import PatrolItem, extraction_message, run_patrol
+from javmem.domain.extraction.normalize import PRIVATE_TAG, Scope
+from javmem.infrastructure.models.embedding import FakeEmbeddings
+from javmem.infrastructure.models.llm import AUTH, PROXY, QUOTA, RATE_LIMIT, SERVER, FakeModel
+from javmem.infrastructure.storage.ledger import connect, load_migrations, migrate, open_ledger, schema_version
+from javmem.infrastructure.storage.store import ResultStore
+from javmem.infrastructure.storage.vectors import VectorCache
+from javmem.interfaces.commands.cli import main
 
 PACKET = "2026-11-01_2330_desk-bot"
 LINE = "我：样品箱周五寄出。"
@@ -163,7 +163,7 @@ def test_a_window_with_a_leftover_secret_marks_the_packet_failed(world: World) -
 
 
 def test_a_window_too_big_to_send_marks_the_packet_failed(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr("javmem.pipeline.write.MAX_INPUT_CHARS", 10)
+    monkeypatch.setattr("javmem.application.extraction.write.MAX_INPUT_CHARS", 10)
     run_items(world, [unsent(world)])
     assert state(world) == ("failed", "too_big=1")
     assert "窗口太大" in failed_items(world)[0].message
@@ -270,7 +270,7 @@ def test_a_recheck_too_big_to_send_marks_the_packet_failed(world: World, monkeyp
     真实里是快到 6 万字的窗口加上事实那一段；这里把上限压低，走的是同一条路。"""
     deliver(world, day_packet("2026-11-01", NUMBERS))
     assert main(["extract", "--library", "prod", "--fake"]) == 0
-    monkeypatch.setattr("javmem.pipeline.recheck.MAX_RECHECK_CHARS", 10)
+    monkeypatch.setattr("javmem.application.extraction.recheck.MAX_RECHECK_CHARS", 10)
     assert main([*WRITE, "--recheck"]) == 1
     assert state(world) == ("failed", "recheck_too_big=1")
     message = failed_items(world)[0].message
@@ -335,7 +335,7 @@ def test_hints_name_retry_failed_only_where_it_helps() -> None:
 
 
 def test_a_real_recheck_truncation_marks_recheck_length(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    import javmem.cli as cli
+    import javmem.interfaces.extraction.extract as cli
 
     model = FakeModel(["ok", "length"])  # 第一次是 L3，正常回；第二次是复核，截断
     monkeypatch.setattr(cli, "FakeModel", lambda: model)
@@ -355,7 +355,7 @@ def test_a_prompt_change_takes_a_failed_packet_back_to_the_queue(world: World, m
 
 
 def test_a_verify_error_takes_a_failed_packet_back_to_the_queue(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    from javmem.pipeline import verify as verify_module
+    from javmem.application.extraction import verify as verify_module
 
     deliver(world, day_packet("2026-11-01", LINE))
     assert main(["extract", "--library", "prod", "--fake"]) == 0

@@ -1,4 +1,4 @@
-"""软变化判定调的 Claude（J4.5，javmem.soft.claude）：设置、发出去的参数、回复和出错怎么换。不连网：客户端是假的。"""
+"""软变化判定调的 Claude（J4.5，javmem.infrastructure.models.claude）：设置、发出去的参数、回复和出错怎么换。不连网：客户端是假的。"""
 
 from __future__ import annotations
 
@@ -7,9 +7,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from javmem.config import ConfigError
-from javmem.llm import AUTH, BAD_REQUEST, PROXY, QUOTA, RATE_LIMIT, REFUSAL, SERVER, TOO_LONG, TRANSPORT, ModelError
-from javmem.soft.claude import (
+from javmem.application.extraction.soft.judge import SCHEMA
+from javmem.infrastructure.models.claude import (
     DEFAULT_MODEL,
     FALLBACK_BETA,
     ClaudeModel,
@@ -17,7 +16,19 @@ from javmem.soft.claude import (
     request_kwargs,
     usage_of,
 )
-from javmem.soft.judge import SCHEMA
+from javmem.infrastructure.models.llm import (
+    AUTH,
+    BAD_REQUEST,
+    PROXY,
+    QUOTA,
+    RATE_LIMIT,
+    REFUSAL,
+    SERVER,
+    TOO_LONG,
+    TRANSPORT,
+    ModelError,
+)
+from javmem.shared.runtime.config import ConfigError
 
 KEY = "sk-test-not-a-real-key-0000"
 

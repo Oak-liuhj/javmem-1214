@@ -20,8 +20,8 @@ from pdfgen import make_pdf
 from test_attachments import MAIL_FIXTURES, PATTERNS
 from test_pdf_child import imported
 
-from javmem import attachments as reader
-from javmem.packet import parse_packet
+from javmem.domain.intake.packet import parse_packet
+from javmem.infrastructure.intake import attachments as reader
 
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"

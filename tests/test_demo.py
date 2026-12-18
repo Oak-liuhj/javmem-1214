@@ -13,8 +13,8 @@ from pathlib import Path
 import pytest
 import yaml
 
-from javmem import demo
-from javmem.cli import main
+from javmem.evaluation.examples import demo
+from javmem.interfaces.commands.cli import main
 
 REPO = Path(__file__).resolve().parents[1]
 MINI = REPO / "tests" / "fixtures" / "regress-mini"

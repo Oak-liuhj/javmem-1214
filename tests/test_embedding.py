@@ -7,8 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from javmem.config import ConfigError
-from javmem.embedding import (
+from javmem.infrastructure.models.embedding import (
     AUTH,
     BAD_REPLY,
     CONFIG,
@@ -27,7 +26,8 @@ from javmem.embedding import (
     pack_vector,
     unpack_vector,
 )
-from javmem.pipeline.vectors import VectorCache
+from javmem.infrastructure.storage.vectors import VectorCache
+from javmem.shared.runtime.config import ConfigError
 
 KEY = "test-key-not-real"
 

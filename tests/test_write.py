@@ -11,19 +11,19 @@ from pathlib import Path
 import pytest
 from helpers import CHAT_PACKET, MAIL_PACKET, World, build_packet
 
-from javmem.cli import main
-from javmem.embedding import EMBEDDING_DIM, FakeEmbeddings, unpack_vector
-from javmem.ledger import open_ledger, table_names, transaction
-from javmem.llm import FakeModel
-from javmem.pipeline.batch import load_queued
-from javmem.pipeline.extract import map_output, prepare
-from javmem.pipeline.merge import L5_VERSION, MULTI_VALUED, GroupFact, key_text, succession, usable_alias
-from javmem.pipeline.store import ResultStore
-from javmem.pipeline.vectors import VectorCache
-from javmem.pipeline.verify import NO_RESULT, Checked, verify_window
-from javmem.pipeline.window import Window, build_windows
-from javmem.pipeline.write import LedgerWriter, ledger_summary, run_write
-from javmem.redaction import default_patterns
+from javmem.application.extraction.batch import load_queued
+from javmem.application.extraction.extract import map_output, prepare
+from javmem.application.extraction.verify import NO_RESULT, Checked, verify_window
+from javmem.application.extraction.write import LedgerWriter, ledger_summary, run_write
+from javmem.domain.extraction.merge import L5_VERSION, MULTI_VALUED, GroupFact, key_text, succession, usable_alias
+from javmem.domain.extraction.window import Window, build_windows
+from javmem.domain.governance.redaction import default_patterns
+from javmem.infrastructure.models.embedding import EMBEDDING_DIM, FakeEmbeddings, unpack_vector
+from javmem.infrastructure.models.llm import FakeModel
+from javmem.infrastructure.storage.ledger import open_ledger, table_names, transaction
+from javmem.infrastructure.storage.store import ResultStore
+from javmem.infrastructure.storage.vectors import VectorCache
+from javmem.interfaces.commands.cli import main
 
 PATTERNS = default_patterns()
 Extract = Callable[[Window], Mapping[str, object] | None]
@@ -192,7 +192,7 @@ def test_who_the_claim_is_from_sits_next_to_who_said_the_evidence(world: World) 
     assert (fact["speaker"], fact["speaker_role"], fact["attributed_to"]) == ("desk-bot", "bot", "主人")
     claims = conn.execute("SELECT speaker, attributed_to FROM fact_claims ORDER BY said_from_epoch").fetchall()
     assert [tuple(row) for row in claims] == [("desk-bot", "主人"), ("desk-bot", "desk-bot")]
-    from javmem.export import facts as export_facts
+    from javmem.application.query.export import facts as export_facts
 
     assert [(item["speaker"], item["attributed_to"]) for item in export_facts(conn)] == [("desk-bot", "主人")]
 
@@ -466,7 +466,7 @@ def test_vectors_are_2560_float32_and_cached(world: World) -> None:
 
 
 def rebuild(tmp_path: Path, name: str, monkeypatch: pytest.MonkeyPatch, packets: list[str]) -> dict:
-    from javmem.config import Settings
+    from javmem.shared.runtime.config import Settings
 
     data = tmp_path / name
     data.mkdir()

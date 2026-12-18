@@ -18,7 +18,7 @@ from pathlib import Path
 import pytest
 from test_graph_neo4j import PASSWORD, URI, neo_ready, real  # noqa: F401 - 量主图那一条借这两个 fixture 清空那个图
 
-from javmem.cli import main
+from javmem.interfaces.commands.cli import main
 
 MINI = Path(__file__).resolve().parent / "fixtures" / "regress-mini"
 GRAPH = bool(URI and PASSWORD)

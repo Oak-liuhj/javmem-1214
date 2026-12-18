@@ -11,22 +11,17 @@ from pathlib import Path
 import pytest
 from helpers import MAIL_ID, MAIL_PACKET, World, build_packet
 
-from javmem.cli import main
-from javmem.ledger import open_ledger
-from javmem.llm import FakeModel
-from javmem.pipeline.batch import load_queued
-from javmem.pipeline.extract import map_output, prepare
-from javmem.pipeline.store import ResultStore
-from javmem.pipeline.vectors import VectorCache
-from javmem.pipeline.verify import Checked, verify_window
-from javmem.pipeline.window import build_windows
-from javmem.pipeline.write import LedgerWriter, run_write
-from javmem.embedding import FakeEmbeddings
-from javmem.redaction import default_patterns
-from javmem.scoring.align import add_bridges, align, gold_index, lexicon_groups, table_groups
-from javmem.scoring.common import FORMAT, Ref, ScoreInputError, When, side_from_dict
-from javmem.scoring.dates import close, interval
-from javmem.scoring.gold import (
+from javmem.application.extraction.batch import load_queued
+from javmem.application.extraction.extract import map_output, prepare
+from javmem.application.extraction.verify import Checked, verify_window
+from javmem.application.extraction.write import LedgerWriter, run_write
+from javmem.domain.comparison.common import FORMAT, Ref, ScoreInputError, When, side_from_dict
+from javmem.domain.comparison.dates import close, interval
+from javmem.domain.extraction.window import build_windows
+from javmem.domain.governance.redaction import default_patterns
+from javmem.domain.language.lexicon import load_lexicon
+from javmem.evaluation.scoring.align import add_bridges, align, gold_index, lexicon_groups, table_groups
+from javmem.evaluation.scoring.gold import (
     SentenceIndex,
     apply_review,
     gold_relations,
@@ -37,11 +32,16 @@ from javmem.scoring.gold import (
     round1_ids,
     unit_files,
 )
-from javmem.scoring.ledger import packet_costs, sentences_from_ledger, side_from_ledger
-from javmem.scoring.match import kin_ok, relation_changes
-from javmem.scoring.report import Options, bridge_groups, metrics, score, write_outputs
-from javmem.scoring.results import mail_sentences, side_from_result
-from javmem.zh.lexicon import load_lexicon
+from javmem.evaluation.scoring.ledger import packet_costs, sentences_from_ledger, side_from_ledger
+from javmem.evaluation.scoring.match import kin_ok, relation_changes
+from javmem.evaluation.scoring.report import Options, bridge_groups, metrics, score, write_outputs
+from javmem.evaluation.scoring.results import mail_sentences, side_from_result
+from javmem.infrastructure.models.embedding import FakeEmbeddings
+from javmem.infrastructure.models.llm import FakeModel
+from javmem.infrastructure.storage.ledger import open_ledger
+from javmem.infrastructure.storage.store import ResultStore
+from javmem.infrastructure.storage.vectors import VectorCache
+from javmem.interfaces.commands.cli import main
 
 P = "2026-11-01_2330_desk-bot"
 Q = "2026-11-05_2330_desk-bot"
@@ -324,7 +324,7 @@ def test_split_rows_win_over_the_combined_row_in_the_entity_table() -> None:
         {"name": "编的几张单子（合称）", "type": "订单或合同", "aliases": ["XX0001"], "from": "底表"},
         {"name": "编的单子一", "type": "订单或合同", "aliases": ["XX0001"], "from": "预标统一（一张一个）"},
     ]}
-    from javmem.scoring.gold import Gold, ReviewStats, parse_entities
+    from javmem.evaluation.scoring.gold import Gold, ReviewStats, parse_entities
 
     index = gold_index(Gold({}, parse_entities(table), ReviewStats()))
     assert index.lookup("XX0001") == {"编的单子一": 1, "编的几张单子（合称）": 2}
@@ -389,7 +389,7 @@ def test_score_one_side_against_the_gold(gold_dir: Path) -> None:
 
 
 def test_a_change_about_another_entity_in_the_same_sentence_is_not_this_change() -> None:
-    from javmem.scoring.gold import Gold, ReviewStats, parse_entities
+    from javmem.evaluation.scoring.gold import Gold, ReviewStats, parse_entities
 
     changed = item("V1-S101", "change", FAR, [ev("1.4.1", Q, role="after")], content="远帆换了联系人。",
                    change={"kind": "换人或换渠道", "soft": False, "target": "联系人", "before": "甲", "after": "乙", "is_change": True})
@@ -443,7 +443,7 @@ def test_outputs_hide_the_side_and_keep_gold_out_of_the_prompt_report(gold_dir: 
 
 
 def test_side_codes_are_drawn_fresh_and_do_not_run_out() -> None:
-    from javmem.scoring.report import side_codes
+    from javmem.evaluation.scoring.report import side_codes
 
     names = [f"边{n}" for n in range(10)]
     codes = side_codes(names)
@@ -601,7 +601,7 @@ def test_bridge_groups_take_lexicons_and_tables(tmp_path: Path) -> None:
 
 
 def _gold(units: list[dict[str, object]], table: dict[str, object] = ENTITY_TABLE):
-    from javmem.scoring.gold import Gold, ReviewStats, parse_entities
+    from javmem.evaluation.scoring.gold import Gold, ReviewStats, parse_entities
 
     return Gold({u["unit"]: parse_unit(u) for u in units}, parse_entities(table), ReviewStats())  # type: ignore[index]
 
@@ -800,7 +800,7 @@ def test_a_unit_labeled_on_another_packet_revision_is_not_scored(gold_dir: Path)
 
 
 def test_picked_units_leave_out_relations_without_evidence_and_extra_does_not_add_packets(gold_dir: Path) -> None:
-    from javmem.scoring.report import Options, merge_sides
+    from javmem.evaluation.scoring.report import Options, merge_sides
 
     data = side_dict()
     data["relations"] = [{"id": "n", "subject": "e1", "relation": "持有", "object": "e3"}]
@@ -1102,7 +1102,7 @@ def test_scores_only_prints_numbers_and_the_sides_own_mistakes_but_no_gold(gold_
 
 def test_part_of_is_a_known_relation_kind_in_the_report() -> None:
     """D210：分种类的数里隶属于单列（以前金标准里有隶属于的，合进“别的”）；不在七种里的照旧写“别的”。"""
-    from javmem.scoring.report import RELATION_KINDS, _known
+    from javmem.evaluation.scoring.report import RELATION_KINDS, _known
 
     assert RELATION_KINDS == ("持有", "托管于", "负责", "任职于", "客户是", "亲属", "隶属于")
     assert _known("隶属于", RELATION_KINDS) == "隶属于" and _known("合伙做生意", RELATION_KINDS) == "别的"

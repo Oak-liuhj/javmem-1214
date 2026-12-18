@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from javmem.pipeline.normalize import (
+from javmem.domain.extraction.normalize import (
     FORWARD_HEADER,
     FORWARDED,
     NEW,
@@ -546,7 +546,7 @@ def test_many_short_runs_of_place_suffixes_stay_fast(body: str) -> None:
 )
 def test_the_place_check_keeps_its_shape(line: str, place: bool) -> None:
     """改成小循环以后认的东西不变：1 到 5 段，每段 1 到 10 个汉字加省、市、区、开发区这类结尾。"""
-    from javmem.pipeline import normalize
+    from javmem.domain.extraction import normalize
 
     assert normalize._zh_place(line) is place
 
@@ -556,7 +556,7 @@ def test_the_place_loop_agrees_with_the_old_pattern() -> None:
     import random
     import re
 
-    from javmem.pipeline import normalize
+    from javmem.domain.extraction import normalize
 
     old = re.compile(r"(?:[一-鿿]{1,10}?(?:省|市|区|县|镇|乡|新区|开发区|工业区|工业园|园区|街道)){1,5}")
     pieces = ["示", "例", "市", "区", "县", "开发区", "工业园", "园区", "新区", "街道", "省"]

@@ -9,10 +9,10 @@ from pathlib import Path
 
 import pytest
 
-from javmem import versions
-from javmem.cli import main
-from javmem.embedding import FakeEmbeddings
-from javmem.pipeline.reljudge import FakeLocal
+from javmem.application.extraction.reljudge import FakeLocal
+from javmem.application.operations import versions
+from javmem.infrastructure.models.embedding import FakeEmbeddings
+from javmem.interfaces.commands.cli import main
 
 
 def test_a_bad_embedding_address_is_not_printed() -> None:

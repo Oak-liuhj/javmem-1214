@@ -16,12 +16,12 @@ from helpers import SHANGHAI, World, build_packet
 from test_versions import Shifted
 from test_versions_default import fake_probes, measured
 
-from javmem import probes, versions
-from javmem.cli import main
-from javmem.llm import Usage
-from javmem.patrol import patrol_report
-from javmem.pipeline.store import ResultStore
-from javmem.soft.judge import SoftStore
+from javmem.application.extraction.soft.judge import SoftStore
+from javmem.application.operations import probes, versions
+from javmem.application.operations.patrol import patrol_report
+from javmem.infrastructure.models.llm import Usage
+from javmem.infrastructure.storage.store import ResultStore
+from javmem.interfaces.commands.cli import main
 
 VERSIONS = ["served_model_changed", "probe_changed", "probe_stale"]
 CHAT_DEFAULT_ID = "2026-11-08_2330_desk-bot"  # build_packet() 默认的包号

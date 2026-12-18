@@ -15,10 +15,10 @@ from test_merging import (  # noqa: F401
     rebuild_world,
 )
 
-from javmem.cli import main
-from javmem.entities import find_proposals
-from javmem.ledger import open_ledger
-from javmem.zh import lexicon as lex
+from javmem.application.governance.entities import find_proposals
+from javmem.domain.language import lexicon as lex
+from javmem.infrastructure.storage.ledger import open_ledger
+from javmem.interfaces.commands.cli import main
 
 NO_GROUP = LEXICON_TEXT.replace("  - type: 人\n    names: [柏庭舟, 柏廷舟]\n", "")
 

@@ -226,10 +226,10 @@ javmem 自己的账本里还有一种“被取代”，是它判新旧时自己�
 
 | 卡上的 | 代码里 |
 | --- | --- |
-| 七类实体 | `javmem.scoring.common.ENTITY_TYPES`（抽取那边是 `javmem.pipeline.extract.ENTITY_TYPES`，名字在 Bot 名单上的算 Bot） |
-| 七种关系、两头允许的类型 | `javmem.pipeline.extract.RELATION_TYPES`、`javmem.pipeline.relcheck.ALLOWED` |
-| 关系的状态 | `javmem.pipeline.extract.RELATION_STATES` |
-| 事实的五类 | `javmem.scoring.gold.FACT_CLASSES` |
-| 变化的种类、别名的种类 | `javmem.scoring.report.CHANGE_KINDS`、`javmem.scoring.report.ALIAS_KINDS` |
+| 七类实体 | `javmem.domain.comparison.common.ENTITY_TYPES`（抽取那边是 `javmem.application.extraction.extract.ENTITY_TYPES`，名字在 Bot 名单上的算 Bot） |
+| 七种关系、两头允许的类型 | `javmem.application.extraction.extract.RELATION_TYPES`、`javmem.application.extraction.relcheck.ALLOWED` |
+| 关系的状态 | `javmem.application.extraction.extract.RELATION_STATES` |
+| 事实的五类 | `javmem.evaluation.scoring.gold.FACT_CLASSES` |
+| 变化的种类、别名的种类 | `javmem.evaluation.scoring.report.CHANGE_KINDS`、`javmem.evaluation.scoring.report.ALIAS_KINDS` |
 
-改了“算什么、不算什么”，抽取的提示词要跟着出新的一版（`src/javmem/pipeline/prompts/` 下，带版本号，不在老的上改），拿自己的金标准和题量过再换，见 [calibration.md](calibration.md)。
+改了“算什么、不算什么”，抽取的提示词要跟着出新的一版（`src/javmem/application/extraction/prompts/` 下，带版本号，不在老的上改），拿自己的金标准和题量过再换，见 [calibration.md](calibration.md)。

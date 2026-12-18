@@ -14,9 +14,9 @@ from pathlib import Path
 import pytest
 from test_regress import GOOD, suite_file
 
-from javmem.regress import evidence
-from javmem.regress import run as regress
-from javmem.regress.suite import GraphSpec, RetrievalLine, Suite
+from javmem.evaluation.regress import evidence
+from javmem.evaluation.regress import run as regress
+from javmem.evaluation.regress.suite import GraphSpec, RetrievalLine, Suite
 
 
 def bare_suite(tmp_path: Path, mode: str = "managed") -> Suite:
@@ -47,7 +47,7 @@ def test_windows_left_without_a_judgment_cannot_run(tmp_path: Path, monkeypatch:
 
 def test_a_graph_route_that_fell_back_is_noticed(monkeypatch: pytest.MonkeyPatch) -> None:
     """主图那一路悄悄退回了账本视图（连不上、超时、问话的向量对不上）：量出来的数不能当主图的报。"""
-    from javmem.query import tools
+    from javmem.application.query import tools
 
     pages = iter([{"items": [{"kind": "fact", "id": "F1", "content": "x"}], "degraded": ["graph"], "next_cursor": None}])
     monkeypatch.setattr(tools, "memory_search", lambda arguments, settings: next(pages))
@@ -59,7 +59,7 @@ def test_a_graph_route_that_fell_back_is_noticed(monkeypatch: pytest.MonkeyPatch
 
 def test_a_fallen_back_graph_route_cannot_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def fake(env, log, *args, module="javmem"):  # noqa: ANN001, ANN202
-        if module == "javmem.regress.evidence":
+        if module == "javmem.evaluation.regress.evidence":
             out = Path(args[args.index("--out") + 1])
             out.write_text(json.dumps({"totals": {}, "resolved": 1, "sources": 1, "routes": ["graph"], "questions": 1,
                                        "questions_sha256": "x", "graph_degraded": 3, "queries": {}}), encoding="utf-8")
@@ -88,8 +88,8 @@ def test_lines_missing_on_either_side_are_said_and_fail_under_exact(tmp_path: Pa
 
 
 def test_a_typo_in_the_suite_is_an_error(tmp_path: Path) -> None:
-    from javmem.config import ConfigError
-    from javmem.regress.suite import load_suite
+    from javmem.evaluation.regress.suite import load_suite
+    from javmem.shared.runtime.config import ConfigError
 
     (tmp_path / "suite.yaml").write_text("format: javmem-regress/1\nretrival: []\n", encoding="utf-8")
     with pytest.raises(ConfigError, match="retrival"):
@@ -100,8 +100,8 @@ def test_a_typo_in_the_suite_is_an_error(tmp_path: Path) -> None:
 
 
 def test_suite_paths_are_normalised_and_the_locked_area_is_refused(tmp_path: Path) -> None:
-    from javmem.config import ConfigError
-    from javmem.regress.suite import load_suite
+    from javmem.evaluation.regress.suite import load_suite
+    from javmem.shared.runtime.config import ConfigError
 
     (tmp_path / "q.json").write_text("{}", encoding="utf-8")
     (tmp_path / "p.md").write_text("x", encoding="utf-8")
@@ -149,7 +149,7 @@ def test_a_broken_baseline_cannot_run(tmp_path: Path) -> None:
 
 def test_work_dir_is_absolute_and_outputs_stay_outside_the_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                                                                 capsys: pytest.CaptureFixture[str]) -> None:
-    from javmem.cli import main
+    from javmem.interfaces.commands.cli import main
 
     path = suite_file(tmp_path, GOOD)
     repo = Path(__file__).resolve().parents[1]

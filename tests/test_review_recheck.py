@@ -14,11 +14,10 @@ from test_cycle import NOW, Stages, ok_extract, ok_write, run
 from test_cycle_review import summary, waiting_write
 from test_schedule import USER, FakeScheduler, files, fixed, install, plan_text, write_plan  # noqa: F401
 
-from javmem import cycle
-from javmem.config import Settings
-from javmem.schedule import cli as schedule_cli
-from javmem.schedule.windows import OsTask
-
+from javmem.application.operations import cycle
+from javmem.application.operations.schedule.windows import OsTask
+from javmem.interfaces.operations import schedule_cli as schedule_cli
+from javmem.shared.runtime.config import Settings
 
 # ---------- 一轮 ----------
 

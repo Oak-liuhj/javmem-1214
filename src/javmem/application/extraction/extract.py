@@ -1266,6 +1266,7 @@ def run_extraction(
     store.start_run(run.run_id, call_timestamp(), described)
     outcomes: dict[str, WindowOutcome] = {}
     followers: dict[str, list[tuple[Window, RenderedWindow]]] = {}  # 键 → 文字和它一样、跟着用结果的窗口
+    leader_outcomes: dict[str, WindowOutcome] = {}
     leaders: set[str] = set()
     futures: list[Future[WindowOutcome]] = []
     live = pre_b is not None  # 主线程忙着标后面的包：L3 抽完一个就报一行，不等收尾
@@ -1330,6 +1331,7 @@ def run_extraction(
             for future in futures:
                 outcome = future.result()
                 outcomes[outcome.window_id] = outcome
+                leader_outcomes[outcome.cache_key] = outcome
                 if not live:
                     run.progress(outcome, len(futures))
         except BaseException:
@@ -1347,6 +1349,13 @@ def run_extraction(
                         window.window_id, key, map_output(stored.parsed, window, rendered.redacted_refs)
                     )
                     outcomes[window.window_id] = WindowOutcome(window.window_id, key, CACHED)
+                elif (leader := leader_outcomes.get(key)) is not None:
+                    outcomes[window.window_id] = WindowOutcome(
+                        window.window_id,
+                        key,
+                        leader.status,
+                        detail=f"same_text:{leader.detail or leader.status}",
+                    )
     finally:
         counts = {
             status: sum(1 for outcome in outcomes.values() if outcome.status == status)

@@ -6,8 +6,10 @@ import sqlite3
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 
+from javmem.application.extraction.relcheck import RelationCheck
 from javmem.application.extraction.verify import Checked, WindowCheck
 from javmem.application.extraction.writing.records import WriteStats, ledger_json
+from javmem.domain.extraction.merge import L5_VERSION
 from javmem.domain.extraction.window import Window
 
 L5_RELATION_ENDS = "end_not_entity"  # 关系的一头 L5 不建实体：写不进账本（关系表两头都要是实体），进隔离表
@@ -39,6 +41,39 @@ class QuarantineWriter:
     stats: WriteStats
 
     # ---------- 隔离 ----------
+
+    def rejected_relation(
+        self, window: Window, relation: RelationCheck, reason: str, *, corrected_by: str | None = None
+    ) -> tuple[object, ...]:
+        """汇总未对齐或被当场纠正的关系。调用方在本窗口完成时批量写入。"""
+        revisions = dict(window.packets)
+        first_target = window.targets[0]
+        packet = next(
+            (
+                (proof.packet_id, revisions[proof.packet_id])
+                for proof in relation.proofs
+                if proof.packet_id in revisions
+            ),
+            (first_target.packet_id, first_target.revision),
+        )
+        payload = {
+            "window_id": window.window_id,
+            "index": relation.index,
+            "relation": relation.raw,
+            "failures": [f"L5:{reason}"],
+            "notes": relation.notes,
+            "dropped": [],
+            "proofs": [
+                {"sentence_id": proof.sentence_id, "packet_id": proof.packet_id, "revision": proof.revision}
+                for proof in relation.proofs
+            ],
+        }
+        if corrected_by is not None:
+            payload["corrected_by"] = corrected_by
+            self.stats.corrected_on_spot += 1
+        self.stats.quarantined_relations += 1
+        self.stats.relation_by_rule["L5"] = self.stats.relation_by_rule.get("L5", 0) + 1
+        return (*packet, "relation", ledger_json(payload), f"L5:{reason}", "L5", L5_VERSION)
 
     def record(
         self,

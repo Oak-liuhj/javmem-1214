@@ -268,6 +268,20 @@ def test_supported_facts_pass_and_the_result_is_cached(store: ResultStore, tmp_p
     assert len(model.calls) == 1  # 同样的窗口文字和事实不再调
 
 
+def test_same_text_recheck_failure_marks_followers_failed(store: ResultStore) -> None:
+    first = checked(window_of(*LINES, stamp="2026-11-08_2330"), GOOD)
+    second = checked(window_of(*LINES, stamp="2026-11-08_2340"), GOOD)
+    first_request = build_request(first, PATTERNS)
+    second_request = build_request(second, PATTERNS)
+    assert first_request is not None and second_request is not None
+    assert first_request.key(FAKE_NAME) == second_request.key(FAKE_NAME)
+
+    model = FakeModel(["bad_json", "bad_json"])
+    result = run_recheck([first, second], model, store, patterns=PATTERNS, options=OPTIONS)
+    assert [outcome.status for outcome in result.outcomes] == [FAILED, FAILED]
+    assert result.outcomes[1].detail.startswith("same_text:format_error")
+
+
 def test_flex_recheck_records_the_tier_in_the_ledger_and_the_run(store: ResultStore, tmp_path: Path) -> None:
     """D169：复核走 Flex 时，记账的用途是 l4_recheck_flex，这一次运行的选项里记着要的那一档（审阅第 4 条）。"""
     item = checked(window_of(*LINES), GOOD)

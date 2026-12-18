@@ -15,7 +15,8 @@
   （`result`）、用的哪一档（`answered_from`：`graph` 是主图和账本视图答的、`raw` 是回退到原文层、`null` 是哪一层都没有；
   `degraded`：这一次没用上的，`graph` 就是主图没用上、只用了账本视图）、查回来的编号（`items`：每条 `kind`、`id`、在返回的
   哪一栏 `in`，先后就是名次；事实、关系、别名另记它在账本里的全部证据句 `sentences`，在答的那个读事务里取（`Evidence`），
-  原文句的证据就是它自己；`packets` 是返回里出处写着的包号）、查回来的在哪几个分区（`partitions`）、敏感标记
+  原文句的证据就是它自己；`packets` 是返回里出处写着的包号，带证据的条目还保留 `packet_revisions` 供历史版本删除精确清理）、
+  查回来的在哪几个分区（`partitions`）、敏感标记
   （`sensitive`：查回来的这几条的合在一起；这两栏空的只说明查回来的没有，不说明问话不敏感）、用了多久（`ms`）。
   查回来的字（内容、出处的原话）不记：要看照编号去账本里取。被拒的（身份不认得、没权限）只记 `time`、`caller`、
   `tool`、`ok`、`error`，不记问话（D244 ⑤，照 query-api 第 7 节）。
@@ -269,15 +270,9 @@ def _items(result: Mapping[str, Any]) -> list[dict[str, Any]]:
 
     def visit(value: object, where: str) -> None:
         if isinstance(value, Mapping):
-            if value.get("kind") in KINDS and isinstance(value.get("id"), str):
-                packets = sorted(
-                    {
-                        str(proof["packet_id"])
-                        for proof in value.get("evidence") or []
-                        if isinstance(proof, Mapping) and isinstance(proof.get("packet_id"), str)
-                    }
-                )
-                out.append({"kind": value["kind"], "id": value["id"], "in": where, "packets": packets})
+            item = _query_item(value, where)
+            if item is not None:
+                out.append(item)
             for key, inner in value.items():
                 if key not in SKIP:
                     visit(inner, where)
@@ -289,6 +284,39 @@ def _items(result: Mapping[str, Any]) -> list[dict[str, Any]]:
         if key not in SKIP and key not in ("entity", "candidates") and isinstance(value, (list, Mapping)):
             visit(value, key)
     return out
+
+
+def _query_item(value: Mapping[str, Any], where: str) -> dict[str, Any] | None:
+    """把一个带 kind/id 的结果条目整理成查询日志引用。"""
+    kind, item_id = value.get("kind"), value.get("id")
+    if kind not in KINDS or not isinstance(item_id, str):
+        return None
+    packets, revisions = _evidence_references(value.get("evidence"))
+    item: dict[str, Any] = {"kind": kind, "id": item_id, "in": where, "packets": sorted(packets)}
+    # 彻底删除替换下来的旧版本时，包号仍可能对应一个有效的新版本。
+    # 新日志保留证据版本，清理历史数据时可以精准匹配；没有这栏的旧日志继续按包号兜底。
+    if revisions:
+        item["packet_revisions"] = [
+            {"packet_id": packet_id, "revision": revision} for packet_id, revision in sorted(revisions)
+        ]
+    return item
+
+
+def _evidence_references(value: object) -> tuple[set[str], set[tuple[str, int]]]:
+    """提取证据中的包号和有效版本号。"""
+    packets: set[str] = set()
+    revisions: set[tuple[str, int]] = set()
+    for proof in value if isinstance(value, list) else []:
+        if not isinstance(proof, Mapping):
+            continue
+        packet_id = proof.get("packet_id")
+        if not isinstance(packet_id, str):
+            continue
+        packets.add(packet_id)
+        revision = proof.get("revision")
+        if type(revision) is int and revision >= 1:
+            revisions.add((packet_id, revision))
+    return packets, revisions
 
 
 _EVIDENCE_SQL = {
@@ -438,8 +466,51 @@ def _referenced(row: Mapping[str, object]) -> tuple[set[str], set[str]]:
         sentences.update(one for one in ids if isinstance(one, str))
         shown = item.get("packets")
         packets.update(one for one in (shown if isinstance(shown, list) else []) if isinstance(one, str))
+        packets.update(packet_id for packet_id, _revision in _packet_revisions(item))
     packets |= {sentence.split("#", 1)[0] for sentence in sentences}
     return packets, sentences
+
+
+def _packet_revisions(item: Mapping[str, object]) -> set[tuple[str, int]]:
+    """读取查询日志条目中的包版本关联，兼容旧日志和人工编辑的日志。"""
+    found: set[tuple[str, int]] = set()
+    values = item.get("packet_revisions")
+    if not isinstance(values, list):
+        return found
+    for value in values:
+        if not isinstance(value, Mapping):
+            continue
+        packet_id, revision = value.get("packet_id"), value.get("revision")
+        if isinstance(packet_id, str) and type(revision) is int and revision >= 1:
+            found.add((packet_id, revision))
+    return found
+
+
+def _references(row: Mapping[str, object]) -> tuple[set[str], set[str], set[tuple[str, int]], set[str]]:
+    """返回包、句子、明确版本和旧格式条目中的包号。"""
+    packets: set[str] = set()
+    sentences: set[str] = set()
+    revisions: set[tuple[str, int]] = set()
+    legacy_packets: set[str] = set()
+    items = row.get("items")
+    for item in items if isinstance(items, list) else []:
+        if not isinstance(item, Mapping):
+            continue
+        found = item.get("sentences")
+        ids = [item.get("id")] if item.get("kind") == "raw" else []
+        sentences.update(one for one in ids + (found if isinstance(found, list) else []) if isinstance(one, str))
+        shown = (
+            {one for one in item.get("packets", []) if isinstance(one, str)}
+            if isinstance(item.get("packets"), list)
+            else set()
+        )
+        packets.update(shown)
+        item_revisions = _packet_revisions(item)
+        revisions.update(item_revisions)
+        if not item_revisions:
+            legacy_packets.update(shown)
+    packets |= {sentence.split("#", 1)[0] for sentence in sentences}
+    return packets, sentences, revisions, legacy_packets
 
 
 def _withdrawn_now(settings: Settings, row: Mapping[str, object]) -> bool:
@@ -448,7 +519,7 @@ def _withdrawn_now(settings: Settings, row: Mapping[str, object]) -> bool:
     library = row.get("library")
     if not isinstance(library, str):
         return False
-    packets, sentences = _referenced(row)
+    packets, sentences, revisions, _legacy_packets = _references(row)
     path = settings.library(library).db_path
     if not (packets or sentences) or not path.is_file():
         return False
@@ -464,10 +535,22 @@ def _withdrawn_now(settings: Settings, row: Mapping[str, object]) -> bool:
     )
     conn = connect_readonly(path)
     try:
+        for start in range(0, len(revisions), 500):
+            revision_chunk = sorted(revisions)[start : start + 500]
+            if any(
+                conn.execute(
+                    "SELECT 1 FROM packets WHERE packet_id = ? AND revision = ?"
+                    " AND (withdrawn_at IS NOT NULL OR purged_at IS NOT NULL)",
+                    reference,
+                ).fetchone()
+                is not None
+                for reference in revision_chunk
+            ):
+                return True
         for sql, ids in queries:
             for start in range(0, len(ids), 500):
-                chunk = ids[start : start + 500]
-                if conn.execute(sql.format(", ".join("?" * len(chunk))), chunk).fetchone() is not None:
+                id_chunk = ids[start : start + 500]
+                if conn.execute(sql.format(", ".join("?" * len(id_chunk))), id_chunk).fetchone() is not None:
                     return True
     finally:
         conn.close()
@@ -569,13 +652,24 @@ def record(
 # ---------- 撤回时清 ----------
 
 
-def _touches(row: Mapping[str, object], packets: Collection[str], sentences: Collection[str]) -> bool:
+def _touches(
+    row: Mapping[str, object],
+    packets: Collection[str],
+    sentences: Collection[str],
+    revisions: Collection[tuple[str, int]] = (),
+    legacy_packets: Collection[str] = (),
+) -> bool:
     """这一行查回来的东西指没指着撤回的内容：原文句、证据句是撤回了的，或者是撤回了的包里的；出处写着撤回了的包。
     样子不对的（items 不是列表、编号不是字）当没有。"""
+    target_revisions = set(revisions)
+    legacy_packets = set(legacy_packets)
     items = row.get("items")
     for item in items if isinstance(items, list) else []:
         if not isinstance(item, Mapping):
             continue
+        item_revisions = _packet_revisions(item)
+        if item_revisions & target_revisions:
+            return True
         found = item.get("sentences")
         ids = [item.get("id")] if item.get("kind") == "raw" else []
         for sentence_id in ids + (found if isinstance(found, list) else []):
@@ -583,6 +677,11 @@ def _touches(row: Mapping[str, object], packets: Collection[str], sentences: Col
                 return True
         shown = item.get("packets")
         if any(isinstance(packet, str) and packet in packets for packet in (shown if isinstance(shown, list) else [])):
+            return True
+        if not item_revisions and any(
+            isinstance(packet, str) and packet in legacy_packets
+            for packet in (shown if isinstance(shown, list) else [])
+        ):
             return True
     return False
 
@@ -597,24 +696,39 @@ def _mentions(raw: bytes, packets: Collection[str], sentences: Collection[str]) 
     return any(f'"{packet}' in text for packet in packets) or any(f'"{sentence}"' in text for sentence in sentences)
 
 
-def _doomed(raw: bytes, library: str, packets: Collection[str], sentences: Collection[str]) -> bool:
+def _doomed(
+    raw: bytes,
+    library: str,
+    packets: Collection[str],
+    sentences: Collection[str],
+    revisions: Collection[tuple[str, int]] = (),
+    legacy_packets: Collection[str] = (),
+) -> bool:
     """这一行要不要删：这个格式、这个库的，查回来的东西指着撤回的内容；写了一半的问答日志行（认不出来，开头是这个格式），
     查回来的那一截里提到撤回了的包、句子的也删。别的（不是 JSON、别的格式、别的库的）照原样留着。"""
     try:
         row = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
-        return raw.startswith(ROW_PREFIX) and _mentions(raw, packets, sentences)
+        return raw.startswith(ROW_PREFIX) and _mentions(raw, [*packets, *legacy_packets], sentences)
     return (
         isinstance(row, dict)
         and row.get("format") == FORMAT
         and row.get("library") == library
-        and _touches(row, packets, sentences)
+        and _touches(row, packets, sentences, revisions, legacy_packets)
     )
 
 
-def points_at(raw: bytes, library: str, packets: Collection[str], sentences: Collection[str] = ()) -> bool:
+def points_at(
+    raw: bytes,
+    library: str,
+    packets: Collection[str],
+    sentences: Collection[str] = (),
+    *,
+    revisions: Collection[tuple[str, int]] = (),
+    legacy_packets: Collection[str] = (),
+) -> bool:
     """一行（原样的字节）是不是撤回这些包、句子时要删的那种：查回来的东西指着它们（删除演练拿它核拷贝里的日志）。"""
-    return _doomed(raw, library, set(packets), set(sentences))
+    return _doomed(raw, library, set(packets), set(sentences), set(revisions), set(legacy_packets))
 
 
 def looks_like_log(path: Path) -> bool:
@@ -627,7 +741,14 @@ def looks_like_log(path: Path) -> bool:
     return _head_ok(head)
 
 
-def _scan(path: Path, library: str, packets: Collection[str], sentences: Collection[str]) -> tuple[bool, int]:
+def _scan(
+    path: Path,
+    library: str,
+    packets: Collection[str],
+    sentences: Collection[str],
+    revisions: Collection[tuple[str, int]] = (),
+    legacy_packets: Collection[str] = (),
+) -> tuple[bool, int]:
     """不拿锁只读地看一遍：有没有要删的行，回 (有没有, 看到哪个字节为止)。最后那一行要是还没写完（没有换行），不算看过：
     留给拿着锁再看。"""
     seen = 0
@@ -635,32 +756,40 @@ def _scan(path: Path, library: str, packets: Collection[str], sentences: Collect
         for raw in source:
             if not raw.endswith(b"\n"):
                 break
-            if _doomed(raw, library, packets, sentences):
+            if _doomed(raw, library, packets, sentences, revisions, legacy_packets):
                 return True, seen
             seen += len(raw)
     return False, seen
 
 
-def clean_file(path: Path, library: str, packets: Collection[str], sentences: Collection[str]) -> int:
+def clean_file(
+    path: Path,
+    library: str,
+    packets: Collection[str],
+    sentences: Collection[str],
+    *,
+    revisions: Collection[tuple[str, int]] = (),
+    legacy_packets: Collection[str] = (),
+) -> int:
     """一本问答日志里这个库的、查回来的东西指着撤回内容的行，整行删掉，回删了几行。先不拿锁只读地看一遍；一行都不删的
     也要拿一下锁：一问可能正拿着锁、照账本核过“没撤回”、正要追加（撤回就在这时候提交了），等它写完再看一眼那以后添的。
     一行都不删的不重写、不写临时文件。重写不成（别的程序开着、写不进去）抛错，什么都没动。"""
     if not path.is_file():
         return 0
     packets, sentences = set(packets), set(sentences)
-    found, seen = _scan(path, library, packets, sentences)
+    found, seen = _scan(path, library, packets, sentences, revisions, legacy_packets)
     temp = path.with_name(path.name + ".part")
     with _locked(path, CLEAN_WAIT):
         if not found:
             with open(path, "rb") as source:
                 source.seek(seen)
-                if not any(_doomed(raw, library, packets, sentences) for raw in source):
+                if not any(_doomed(raw, library, packets, sentences, revisions, legacy_packets) for raw in source):
                     return 0
         dropped = 0
         try:
             with open(path, "rb") as source, open(temp, "wb") as target:  # 边读边写：日志攒得再大也不占内存
                 for raw in source:
-                    if _doomed(raw, library, packets, sentences):
+                    if _doomed(raw, library, packets, sentences, revisions, legacy_packets):
                         dropped += 1
                     else:
                         target.write(raw)
@@ -677,7 +806,15 @@ class Cleaned:
     problems: list[str] = field(default_factory=list)  # 没清成的（哪一本、为什么），再撤回一次接着清
 
 
-def clean_logs(settings: Settings, library: str, packets: Collection[str], sentences: Collection[str]) -> Cleaned:
+def clean_logs(
+    settings: Settings,
+    library: str,
+    packets: Collection[str],
+    sentences: Collection[str],
+    *,
+    revisions: Collection[tuple[str, int]] = (),
+    legacy_packets: Collection[str] = (),
+) -> Cleaned:
     """撤回、彻底删除：这个数据目录里有过的每一本问答日志（log_files），把这个库的、查回来的东西指着撤回内容的行整行删掉。
     packets、sentences 是这个库里撤回了的包号、原文句（全部的，不只这一次的：上一次没清成的这一次接着清）。
     一本清不成的不影响别的几本，记一句为什么。"""
@@ -688,7 +825,14 @@ def clean_logs(settings: Settings, library: str, packets: Collection[str], sente
     deleted = 0
     for relative in files:
         try:
-            deleted += clean_file(data_dir / relative, library, packets, sentences)
+            deleted += clean_file(
+                data_dir / relative,
+                library,
+                packets,
+                sentences,
+                revisions=revisions,
+                legacy_packets=legacy_packets,
+            )
         except Exception as error:  # noqa: BLE001 - 一本清不成，照实报出来，撤回的别的几步照常做完
             reason = "可能有别的程序开着它" if isinstance(error, PermissionError) else "没清成的行还在"
             problems.append(

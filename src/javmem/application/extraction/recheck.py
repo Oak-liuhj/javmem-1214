@@ -386,6 +386,7 @@ def run_recheck(
         run.run_options(purpose=PURPOSE, model=model.cache_name, prompt=RECHECK_PROMPT_VERSION),
     )
     outcomes: dict[str, WindowOutcome] = {}
+    leader_outcomes: dict[str, WindowOutcome] = {}
     todo: list[tuple[Window, RecheckRequest, str]] = []
     followers: dict[str, list[tuple[Window, RecheckRequest]]] = {}
     leaders: set[str] = set()
@@ -431,6 +432,7 @@ def run_recheck(
             for future in futures:
                 outcome = future.result()
                 outcomes[outcome.window_id] = outcome
+                leader_outcomes[outcome.cache_key] = outcome
                 run.progress(outcome, len(todo))
         except BaseException:
             run.halt("interrupted")
@@ -440,11 +442,18 @@ def run_recheck(
             pool.shutdown(wait=True)
 
         for key, waiting in followers.items():
-            if store.recheck(key) is None:
-                continue
-            for window, request in waiting:
-                store.link_recheck(window.window_id, request.l3_key, key, request.ids, call_timestamp())
-                outcomes[window.window_id] = WindowOutcome(window.window_id, key, CACHED)
+            if store.recheck(key) is not None:
+                for window, request in waiting:
+                    store.link_recheck(window.window_id, request.l3_key, key, request.ids, call_timestamp())
+                    outcomes[window.window_id] = WindowOutcome(window.window_id, key, CACHED)
+            elif (leader := leader_outcomes.get(key)) is not None:
+                for window, _request in waiting:
+                    outcomes[window.window_id] = WindowOutcome(
+                        window.window_id,
+                        key,
+                        leader.status,
+                        detail=f"same_text:{leader.detail or leader.status}",
+                    )
     finally:
         counts = {
             status: sum(1 for outcome in outcomes.values() if outcome.status == status)

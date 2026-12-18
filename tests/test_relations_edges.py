@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import itertools
 import json
+import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -13,10 +15,10 @@ from helpers import World
 from test_relations_newold import by_bank, moved_extract
 from test_relations_write import bank_extract, resent
 from test_relcheck import BANK, BROKER, NOTE, OWNER, ZHOU, relation
-from test_write import day_packet, deliver, write
+from test_write import checked_items, day_packet, deliver, write
 
 from javmem.application.extraction.verify import Proof
-from javmem.application.extraction.write import pause_day
+from javmem.application.extraction.write import LedgerWriter, pause_day
 from javmem.application.governance.review import freeze
 from javmem.application.governance.withdraw import withdraw
 from javmem.domain.extraction.merge import entity_id_of, name_key, relation_identity
@@ -53,6 +55,31 @@ def open_pairs(world: World) -> list[list[str]]:
     return [json.loads(row["claims"])["relations"] for row in world.rows(
         "SELECT claims FROM review_queue WHERE kind = 'other' AND decided_at IS NULL"
         " AND json_extract(claims, '$.reason') = 'same_time'")]
+
+
+def test_relation_evidence_failure_rolls_back_the_whole_window_and_allows_retry(world: World) -> None:
+    """证据写到一半报错时，关系、说法、证据和包状态一起回滚。重试不会产生重复记录。"""
+    deliver(world, day_packet("2026-11-01", "我：X1 票据在海港银行。"))
+    (item,) = checked_items(world, bank_extract)
+    done = list(item.window.packets)
+    with closing(world.ledger()) as conn:
+        writer = LedgerWriter(conn, extracted_by="l3-v1 fake", embedding_model="fake")
+        conn.execute(
+            "CREATE TEMP TRIGGER interrupt_evidence AFTER INSERT ON relation_evidence "
+            "BEGIN SELECT RAISE(ABORT, 'evidence interrupted'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="evidence interrupted"):
+            writer.write_window(item, {}, done=done)
+        assert not conn.in_transaction
+        assert conn.execute("SELECT extraction FROM packets").fetchone()[0] == "queued"
+        for table in ("relations", "relation_claims", "relation_evidence"):
+            assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+
+        conn.execute("DROP TRIGGER interrupt_evidence")
+        assert writer.write_window(item, {}, done=done)
+        assert conn.execute("SELECT extraction FROM packets").fetchone()[0] == "done"
+        for table in ("relations", "relation_claims", "relation_evidence"):
+            assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 1
 
 
 # ---------- S1：冻结的和同一个位置重发 ----------

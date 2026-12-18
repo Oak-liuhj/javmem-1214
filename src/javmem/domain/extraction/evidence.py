@@ -20,6 +20,25 @@ _RULE_LINE = re.compile(r"[-—:]{3,}")  # 表格的分隔线 --- ---: :---，�
 DASHES = str.maketrans({char: "-" for char in "‐‑‒–—―−"})  # 各种横线、减号都当成 -
 
 
+_SPACES = re.compile(r"\s+")
+_MARKUP_RUN = re.compile(r"[*`|｜]+")
+
+
+def soft(text: str) -> str:
+    """G2 到 G7 按词看的写法：NFKC、引号统一、不分大小写，markdown 记号换成空格，连着的空白并成一个。"""
+    cleaned = _MARKUP_RUN.sub(" ", unicodedata.normalize("NFKC", text).translate(QUOTE_MARKS).casefold())
+    return _SPACES.sub(" ", cleaned).strip()
+
+
+_MINUS = str.maketrans({"−": "-", "－": "-"})
+
+
+def normalize_quantity(text: str) -> str:
+    """找数字、日期用的写法：全角换半角，减号统一，markdown 记号换成空格，连着的空白并成一个。"""
+    cleaned = _MARKUP_RUN.sub(" ", unicodedata.normalize("NFKC", text).translate(QUOTE_MARKS).translate(_MINUS))
+    return _SPACES.sub(" ", cleaned)
+
+
 def fold_map(text: str) -> tuple[str, list[int]]:
     """G1 比对用的写法：NFKC、不分大小写、引号和横线统一、去掉空白、markdown 记号和表格分隔线。
 

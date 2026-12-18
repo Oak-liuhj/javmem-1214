@@ -380,7 +380,9 @@ def apply(
                 code = LOCAL_NO_ANSWER
             failures = list(fact.failures)
             if code is not None:
-                failures.append(Finding(RULE, code))
+                finding = Finding(RULE, code)
+                if finding not in failures:
+                    failures.append(finding)
             facts.append(replace(fact, failures=failures, judge=info))
         if waiting:
             out.append(replace(item, check=None, skipped=NO_JUDGE))
@@ -395,7 +397,11 @@ def apply(
                 and info.get("mode") == LOCAL
                 and _no_local_answer(info)
             ):
-                relation = replace(relation, failures=[*relation.failures, Finding(RULE, LOCAL_NO_ANSWER)])
+                finding = Finding(RULE, LOCAL_NO_ANSWER)
+                failures = [*relation.failures]
+                if finding not in failures:
+                    failures.append(finding)
+                relation = replace(relation, failures=failures)
             relations.append(relation)
         out.append(replace(item, check=replace(check, facts=facts, relations=relations)))
     return out

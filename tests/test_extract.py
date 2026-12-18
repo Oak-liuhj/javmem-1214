@@ -1062,6 +1062,16 @@ def test_same_text_in_one_batch_is_called_once(store: ResultStore) -> None:
     assert summary["calls"] == 1 and summary["retries"] == 0
 
 
+def test_same_text_failure_marks_followers_failed(store: ResultStore) -> None:
+    one = windows_of(chat_packet("2026-11-08_2330", "越南那批 300 件。"))
+    two = windows_of(chat_packet("2026-11-08_2340", "越南那批 300 件。", packet_id="2026-11-08_2340_desk-bot"))
+    fake = FakeModel(["bad_json", "bad_json"], delay=0.05)
+    result = run_extraction([*one, *two], fake, store, patterns=PATTERNS, options=OPTIONS)
+    assert [outcome.status for outcome in result.outcomes] == [FAILED, FAILED]
+    assert result.outcomes[1].detail.startswith("same_text:format_error")
+    assert store.extraction(two[0].window_id, result.outcomes[1].cache_key) is None
+
+
 def test_max_minutes_zero_means_now(world: World, capsys: pytest.CaptureFixture[str]) -> None:
     world.drop("inbox/desk-bot", CHAT_PACKET)
     world.intake()

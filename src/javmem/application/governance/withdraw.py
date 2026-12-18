@@ -926,18 +926,30 @@ def _clean_soft(conn: sqlite3.Connection, settings: Settings, report: WithdrawRe
             report.soft_deleted += soft.delete_verdicts(doomed)
 
 
-def _log_targets(conn: sqlite3.Connection) -> tuple[set[str], set[str]]:
+def _log_targets(
+    conn: sqlite3.Connection,
+) -> tuple[set[str], set[str], set[tuple[str, int]], set[str]]:
     """问答日志照这些清：这个库里撤回了的包（包登记标了撤回的、彻底删除过的）、单条撤回了的句子，全部的（上一次没清成的
     这一次接着清）。和 qalog._withdrawn_now（拿到日志的锁以后照账本再核的那一步）认的是同一套。发件人撤回了、结果库还没清的
-    信只给结果库用（_withdrawn_in）：信里别的句子不是撤回的内容。"""
+    信只给结果库用（_withdrawn_in）：信里别的句子不是撤回的内容。历史版本另按 `(packet_id, revision)` 返回，避免误删当前版本的查询日志。"""
     packets = {row[0] for row in conn.execute("SELECT DISTINCT packet_id FROM packets WHERE withdrawn_at IS NOT NULL")}
     packets |= {row[0] for row in conn.execute("SELECT packet_id FROM withdrawn_packets")}
     sentences = {row[0] for row in conn.execute("SELECT sentence_id FROM raw_sentences WHERE withdrawn_at IS NOT NULL")}
-    return packets, sentences
+    revisions = {
+        (str(row[0]), int(row[1]))
+        for row in conn.execute("SELECT packet_id, revision FROM packets WHERE purged_at IS NOT NULL")
+    }
+    # 旧日志没有版本字段，只能按包号兜底清理。新日志由 qalog 按 packet_revisions 精确匹配。
+    return packets, sentences, revisions, {packet_id for packet_id, _ in revisions}
 
 
 def _clean_query_log(
-    settings: Settings, library_name: str, packets: Collection[str], sentences: Collection[str]
+    settings: Settings,
+    library_name: str,
+    packets: Collection[str],
+    sentences: Collection[str],
+    revisions: Collection[tuple[str, int]] = (),
+    legacy_packets: Collection[str] = (),
 ) -> tuple[int | None, list[str]]:
     """撤回、彻底删除：这个数据目录里有过的每一本问答日志（D243 ③；不管这个进程配没配 JAVMEM_QUERY_LOG，照
     logs/query-log-files.json 记着的）里，这个库的、查回来的东西指着撤回内容的问答整行删掉（javmem.application.query.qalog.clean_logs）。
@@ -946,7 +958,14 @@ def _clean_query_log(
     from javmem.application.query import qalog
 
     try:
-        cleaned = qalog.clean_logs(settings, library_name, packets, sentences)
+        cleaned = qalog.clean_logs(
+            settings,
+            library_name,
+            packets,
+            sentences,
+            revisions=revisions,
+            legacy_packets=legacy_packets,
+        )
     except Exception as error:  # noqa: BLE001 - 清日志出错不能让撤回停在半路（审阅 ②③ 第 2 条）
         return 0, [f"问答日志没清成（{type(error).__name__}）：再撤回一次（不写目标也行）接着清"]
     return cleaned.deleted, cleaned.problems

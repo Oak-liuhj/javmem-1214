@@ -1287,7 +1287,9 @@ def apply_judgments(
                 )
             failures = list(relation.failures)
             if code is not None:
-                failures.append(Finding(RULE, code))
+                finding = Finding(RULE, code)
+                if finding not in failures:
+                    failures.append(finding)
                 failures.sort(key=lambda finding: RULE_ORDER.index(finding.rule))
             relations.append(replace(relation, failures=failures, judge=info))
         if waiting:
@@ -1445,6 +1447,40 @@ def plan_requests(
     return plan
 
 
+def _record_judgment_summary(
+    relation: RelationCheck,
+    by_code: Counter[str],
+    local: Counter[str],
+    llm: Counter[str],
+    llm_missing: Counter[str],
+) -> tuple[int, int]:
+    """记录一条关系的判定统计，返回判定数和保留数。"""
+    info = relation.judge
+    if not isinstance(info, Mapping):
+        return 0, 0
+    codes = [finding.code for finding in relation.failures if finding.rule == RULE]
+    if codes:
+        by_code[codes[0]] += 1
+    _record_judgment_steps(info, local, llm)
+    if info.get("llm"):
+        llm_missing[str(info["llm"])] += 1
+    return 1, int(not codes and relation.passed)
+
+
+def _record_judgment_steps(info: Mapping[str, object], local: Counter[str], llm: Counter[str]) -> None:
+    """记录本机判定和第二档模型判定的结果。"""
+    steps = info.get("steps")
+    if not isinstance(steps, list):
+        return
+    for step in steps:
+        if not isinstance(step, Mapping):
+            continue
+        if step.get("tier") == TIER_LOCAL:
+            local[str(step.get("verdict"))] += 1
+        else:
+            llm[str(step.get("answer") or "")] += 1
+
+
 def summarize_judgments(items: Sequence[Checked]) -> dict[str, object]:
     """apply_judgments 以后的数：判了几条关系、留下几条、挡下几条（按原因）、本机那一档判成什么、第二档答了什么、
     第二档没判成的（没发、回不了）、还在等判的窗口。不抄原文。"""
@@ -1457,24 +1493,9 @@ def summarize_judgments(items: Sequence[Checked]) -> dict[str, object]:
         if item.check is None:
             continue
         for relation in item.check.relations:
-            info = relation.judge
-            if not isinstance(info, Mapping):
-                continue
-            judged += 1
-            codes = [finding.code for finding in relation.failures if finding.rule == RULE]
-            if codes:
-                by_code[codes[0]] += 1
-            elif relation.passed:
-                kept += 1
-            for step in info.get("steps") or []:  # type: ignore[union-attr]
-                if not isinstance(step, Mapping):
-                    continue
-                if step.get("tier") == TIER_LOCAL:
-                    local[str(step.get("verdict"))] += 1
-                else:
-                    llm[str(step.get("answer") or "")] += 1
-            if info.get("llm"):
-                llm_missing[str(info["llm"])] += 1
+            relation_judged, relation_kept = _record_judgment_summary(relation, by_code, local, llm, llm_missing)
+            judged += relation_judged
+            kept += relation_kept
     return {
         "judged": judged,
         "kept": kept,

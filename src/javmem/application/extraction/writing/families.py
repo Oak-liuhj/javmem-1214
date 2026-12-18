@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from javmem.application.extraction.relcheck import PART_OF
@@ -149,3 +150,46 @@ class RelationFamilies:
                 (*sorted(below), partitions, sensitive),
             )
         }
+
+    def affected(self, identities: Iterable[str | None]) -> tuple[dict[str, set[str]], set[tuple[str, str, str]]]:
+        """确定需要一起重算的关系，以及因雇主或部门变更受到影响的人员。"""
+        families: dict[str, set[str]] = {}
+        workers: set[tuple[str, str, str]] = set()
+        units: set[tuple[str, str, str]] = set()
+        for identity in sorted({one for one in identities if one}):
+            row = self.conn.execute(
+                "SELECT relation_type, subject_entity_id, object_entity_id, scope_partitions, scope_sensitive FROM relations"
+                " WHERE identity_key = ? LIMIT 1",
+                (identity,),
+            ).fetchone()
+            if row is None:
+                continue
+            key, members = self.resolve(row, identity)
+            families.setdefault(key, set()).update(members)
+            if row["relation_type"] == KINSHIP and members == {identity}:
+                # 同一对人的别的几种亲属各自重算（J4.6）：纠正撤回了、不再放在一起走的时候，被它顶掉的那种要回来
+                for other in sorted(self.kin_pair(row) - {identity}):
+                    families.setdefault(other, set()).add(other)
+            if row["relation_type"] == "任职于":
+                workers.add((row["scope_partitions"], row["scope_sensitive"], row["subject_entity_id"]))
+            elif row["relation_type"] == PART_OF:
+                units.add((row["scope_partitions"], row["scope_sensitive"], row["subject_entity_id"]))
+        for partitions, sensitive, unit in sorted(units):
+            workers |= {(partitions, sensitive, person) for person in self.unit_workers(unit, partitions, sensitive)}
+        # 负责要看任职于（代表哪一家）：任职于的组先算，负责的后算（第二轮审阅 G4：以前按组名排，负责有时先算、读到旧的）
+        return families, workers
+
+    def dependent(self, workers: set[tuple[str, str, str]], families: dict[str, set[str]]) -> dict[str, set[str]]:
+        """在任职和组织关系更新后重新读取受影响的负责关系。"""
+        extra: dict[str, set[str]] = {}
+        for partitions, sensitive, subject in sorted(workers):
+            for row in self.conn.execute(
+                "SELECT DISTINCT identity_key, relation_type, subject_entity_id, object_entity_id, scope_partitions, scope_sensitive"
+                " FROM relations WHERE subject_entity_id = ? AND relation_type = '负责' AND scope_partitions = ?"
+                " AND scope_sensitive = ? AND identity_key IS NOT NULL",
+                (subject, partitions, sensitive),
+            ).fetchall():
+                key, members = self.resolve(row, row["identity_key"])
+                if key not in families:
+                    extra.setdefault(key, set()).update(members)
+        return extra

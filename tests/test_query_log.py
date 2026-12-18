@@ -18,7 +18,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from helpers import MAIL_ID, World
+from helpers import MAIL_ID, World, build_packet
 from query_world import build_world
 from test_query_mcp import ask
 
@@ -218,6 +218,35 @@ def test_withdraw_and_purge_clear_the_rows_that_point_at_withdrawn_content(tmp_p
     purged = purge(settings, "prod", P0920)
     assert purged.query_log_deleted == 0 and purged.to_dict()["query_log_deleted"] == 0
     assert _touching(rows(settings), P0920) == []
+
+
+def test_purging_an_old_revision_clears_only_its_query_logs(tmp_path: Path) -> None:
+    """历史版本和当前版本共用包号时，彻底删除只清理历史版本产生的日志。"""
+    world = build_world(tmp_path / "w")
+    settings = logged(world, "qa")
+    old = call_tool("raw_search", {"query": "越南那批订单"}, settings=settings)
+    assert old["items"] and old["items"][0]["evidence"][0]["revision"] == 1
+
+    world.drop(
+        "inbox/desk-bot",
+        build_packet(
+            packet_id=P0920,
+            revision=2,
+            body="## 原话 · 10:30\n- [10:30] 我：新版本仍然有效。\n",
+        ),
+    )
+    world.intake()
+    current = call_tool("raw_search", {"query": "新版本仍然有效"}, settings=settings)
+    assert current["items"] and current["items"][0]["evidence"][0]["revision"] == 2
+
+    report = purge(settings, "prod", P0920, revision=1)
+
+    assert report.query_log_deleted == 1
+    remaining = rows(settings)
+    assert len(remaining) == 1
+    assert remaining[0]["items"][0]["packet_revisions"] == [{"packet_id": P0920, "revision": 2}]
+    call_tool("raw_search", {"query": "新版本仍然有效"}, settings=settings)
+    assert len(rows(settings)) == 2
 
 
 def test_withdrawing_one_fact_clears_the_rows_that_got_it(tmp_path: Path, capsys: pytest.CaptureFixture[str],

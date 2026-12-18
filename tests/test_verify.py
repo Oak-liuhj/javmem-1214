@@ -323,6 +323,13 @@ def test_sentence_times_month_only_and_said_day() -> None:
     assert plain.days == {date(2026, 11, 8)} and (date(2026, 11, 8), 10, 30) in plain.minutes
 
 
+def test_explicit_and_relative_dates_in_one_sentence_keep_their_own_year() -> None:
+    said = datetime(2026, 12, 31, 10, 30, tzinfo=SHANGHAI)
+    times = sentence_times("2026-12-30 已付定金，明天发货，下个月 3 号付尾款。", said)
+    assert times.days == {date(2026, 12, 30), date(2027, 1, 1), date(2027, 1, 3)}
+    assert not times.invalid
+
+
 def test_parse_occurred() -> None:
     assert parse_occurred("2026-Q4").at("quarter") == "2026-Q4"
     assert parse_occurred("2026-11-05T10:30+08:00").at("minute") == "2026-11-05T10:30+08:00"

@@ -132,7 +132,6 @@
     "D103": 1,
     "D107": 1,
     "arg-type": 1,
-    "attr-defined": 1,
     "return-value": 1
   },
   "src/javmem/application/extraction/render.py": {
@@ -158,23 +157,13 @@
     "return-value": 1
   },
   "src/javmem/application/extraction/verify.py": {
-    "C901": 9,
     "D101": 3,
-    "D102": 12,
-    "D103": 1,
-    "attr-defined": 2,
-    "var-annotated": 1
+    "D102": 6,
+    "D103": 1
   },
   "src/javmem/application/extraction/write.py": {
-    "C901": 16,
     "D101": 1,
-    "D102": 1,
-    "arg-type": 8,
-    "assignment": 4,
-    "attr-defined": 2,
-    "index": 2,
-    "misc": 1,
-    "return-value": 2
+    "D102": 1
   },
   "src/javmem/application/governance/audit.py": {
     "C901": 1

@@ -53,24 +53,30 @@ G3、G5 看引文所在的小句（按逗号、分号、句号这类切），G4 
 
 from __future__ import annotations
 
-import calendar
 import math
 import re
-import unicodedata
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import MAXYEAR, date, datetime, timedelta
+from datetime import datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from javmem.application.extraction.extract import PROMPT_VERSION, Model, prepare
 from javmem.application.extraction.render import RenderedWindow
-from javmem.domain.extraction.evidence import QUOTE_MARKS, valid_day
 from javmem.domain.extraction.evidence import Occurred as Occurred
 from javmem.domain.extraction.evidence import fold as fold
 from javmem.domain.extraction.evidence import fold_map as fold_map
+from javmem.domain.extraction.evidence import normalize_quantity
 from javmem.domain.extraction.evidence import parse_occurred as parse_occurred
+from javmem.domain.extraction.evidence import soft as soft
 from javmem.domain.extraction.normalize import QUOTED_ONLY, Scope
+from javmem.domain.extraction.time_evidence import COARSER_PRECISION as COARSER_PRECISION
+from javmem.domain.extraction.time_evidence import Times as Times
+from javmem.domain.extraction.time_evidence import date_matches, days_of, fits_time, mask_dates, strip_times
+from javmem.domain.extraction.time_evidence import matches_time as matches_time
+from javmem.domain.extraction.time_evidence import said_times as said_times
+from javmem.domain.extraction.time_evidence import sentence_times as sentence_times
+from javmem.domain.extraction.time_evidence import text_times as text_times
 from javmem.domain.extraction.window import Window, WindowBlock, WindowLine
 from javmem.domain.governance.redaction import RedactionPattern
 from javmem.domain.language import clock as zh_clock
@@ -79,10 +85,8 @@ from javmem.domain.language.grams import character_bigrams
 from javmem.domain.language.lexicon import EMPTY as EMPTY_LEXICON
 from javmem.domain.language.lexicon import Lexicon
 from javmem.infrastructure.storage.store import ResultStore
-from javmem.shared.runtime.timeutil import MAX_HOUR, MAX_MINUTE, MAX_MONTH, QUARTERS_PER_YEAR
 
 _MIN_RUN = 2
-_SHORT_YEAR_DIGITS = 2
 _MAX_AMOUNT = 1e21
 _MAX_SHORT_CLAIM_UNITS = 2
 
@@ -113,8 +117,6 @@ INFERRED = "inferred"
 # ---------- 比对用的写法 ----------
 
 _EDGE = frozenset("。，、；：！？.,;:!?…‥—–-~～·・()（）[]［］【】「」『』《》〈〉<>\"'")
-_SPACES = re.compile(r"\s+")
-_MARKUP_RUN = re.compile(r"[*`|｜]+")
 
 
 def _strip_edges(folded: str) -> str:
@@ -132,21 +134,6 @@ def _strip_edges(folded: str) -> str:
 def fold_quote(quote: str) -> str:
     """引文的比对写法。"""
     return _strip_edges(fold(quote))
-
-
-def soft(text: str) -> str:
-    """G2 到 G7 按词看的写法：NFKC、引号统一、不分大小写，markdown 记号换成空格，连着的空白并成一个。"""
-    cleaned = _MARKUP_RUN.sub(" ", unicodedata.normalize("NFKC", text).translate(QUOTE_MARKS).casefold())
-    return _SPACES.sub(" ", cleaned).strip()
-
-
-_MINUS = str.maketrans({"−": "-", "－": "-"})
-
-
-def _nfkc(text: str) -> str:
-    """找数字、日期用的写法：全角换半角，减号统一，markdown 记号换成空格，连着的空白并成一个。"""
-    cleaned = _MARKUP_RUN.sub(" ", unicodedata.normalize("NFKC", text).translate(QUOTE_MARKS).translate(_MINUS))
-    return _SPACES.sub(" ", cleaned)
 
 
 # ---------- 结果 ----------
@@ -380,7 +367,14 @@ def check_evidence(refs: dict[str, EvidenceRef], proof: Mapping[str, object]) ->
     found = _single(cited, needle)
     if found is not None:
         return [found], None
-    blocks = {}
+    return _locate_quotation(refs, cited, needle)
+
+
+def _locate_quotation(
+    refs: dict[str, EvidenceRef], cited: EvidenceRef, needle: _Needle
+) -> tuple[list[Proof], Finding | None]:
+    """同一块的跨句引文优先。只有唯一命中时才允许修正引用位置。"""
+    blocks: dict[int, list[EvidenceRef]] = {}
     for ref in refs.values():
         blocks.setdefault(id(ref.block), []).append(ref)
     spanned = _across(refs, blocks[id(cited.block)], needle, cited)
@@ -406,492 +400,6 @@ def check_evidence(refs: dict[str, EvidenceRef], proof: Mapping[str, object]) ->
 # ---------- 中文的数（javmem.domain.language.numbers，J2.14：口语的两千五、一万二也认） ----------
 
 cn_number = zh_numbers.cn_number
-
-
-def _cn_or_int(text: str) -> int | None:
-    if text.isdigit():
-        return int(text) if len(text) <= zh_numbers.MAX_LENGTH else None
-    return cn_number(text)
-
-
-# ---------- 时间（G6），G2 也要用它挡掉日期里的数 ----------
-
-_WEEKDAYS = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}
-_EN_MONTHS = {name: number for number, name in enumerate(calendar.month_abbr) if name}
-_EN_MONTH = r"(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
-
-
-@dataclass
-class Times:
-    """对得上的时间：每一级各一个集合。细的一级对上了，粗的几级也算对上。invalid：写了一个不存在的日期。"""
-
-    minutes: set[tuple[date, int, int]] = field(default_factory=set)
-    days: set[date] = field(default_factory=set)
-    months: set[tuple[int, int]] = field(default_factory=set)
-    quarters: set[tuple[int, int]] = field(default_factory=set)
-    years: set[int] = field(default_factory=set)
-    clock: set[tuple[int, int]] = field(default_factory=set)  # 只写了几点几分、没写哪天的
-    invalid: bool = False
-
-    def add_day(self, day: date) -> None:
-        self.days.add(day)
-        self.add_month(day.year, day.month)
-
-    def add_month(self, year: int, month: int) -> None:
-        self.months.add((year, month))
-        self.quarters.add((year, (month - 1) // 3 + 1))
-        self.years.add(year)
-
-    def add_quarter(self, year: int, quarter: int) -> None:
-        self.quarters.add((year, quarter))
-        self.years.add(year)
-
-    def add_minute(self, day: date, hour: int, minute: int) -> None:
-        self.minutes.add((day, hour, minute))
-        self.add_day(day)
-
-    def update(self, other: Times) -> None:
-        self.minutes |= other.minutes
-        self.days |= other.days
-        self.months |= other.months
-        self.quarters |= other.quarters
-        self.years |= other.years
-        self.clock |= other.clock
-
-    @property
-    def empty(self) -> bool:
-        return not (self.days or self.months or self.quarters or self.years)
-
-
-def _shift(day: date, days: int) -> date | None:
-    try:
-        return day + timedelta(days=days)
-    except OverflowError:
-        return None
-
-
-def _add_months(year: int, month: int, delta: int) -> tuple[int, int]:
-    index = year * 12 + month - 1 + delta
-    return index // 12, index % 12 + 1
-
-
-def _nearest_year(month: int, day: int, said: date) -> date | None:
-    """没写年份的月日：取离说话那天最近的那一年。"""
-    options = [valid_day(year, month, day) for year in (said.year - 1, said.year, said.year + 1)]
-    dates = [option for option in options if option is not None]
-    return min(dates, key=lambda option: abs((option - said).days)) if dates else None
-
-
-def _nearest_month(day: int, said: date) -> date | None:
-    """只写了几号：取离说话那天最近的那个月的这一天。"""
-    options = []
-    for shift in (-1, 0, 1):
-        year, month = _add_months(said.year, said.month, shift)
-        option = valid_day(year, month, day)
-        if option is not None:
-            options.append(option)
-    return min(options, key=lambda option: abs((option - said).days)) if options else None
-
-
-_S = r"\s?"  # 日期里允许的空白：_nfkc 已经把连着的空白并成一个
-_CN_SMALL = r"(?:\d{1,2}|[一二三四五六七八九十]{1,3})"
-# 写明了的日期，从具体到笼统排：前面认过的那一段，后面的不再认（“2026 年 11 月 9 日”里的“11 月 9 日”）
-_DATE_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("ymd", re.compile(r"(?<!\d)(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})(?:[T ](\d{1,2}):(\d{2}))?(?!\d)")),
-    ("dmy", re.compile(r"(?<![\d.])(\d{1,2})\.(\d{1,2})\.(\d{4})(?!\d)")),
-    ("en_dmy", re.compile(rf"(?<!\d)(\d{{1,2}})[- ]{_EN_MONTH}\.?[- ](\d{{4}}|\d{{2}})(?!\d)", re.I)),
-    ("cn_ymd", re.compile(rf"(\d{{4}}){_S}年{_S}({_CN_SMALL}){_S}月{_S}({_CN_SMALL}){_S}[日号]")),
-    ("cn_ym", re.compile(rf"(\d{{4}}){_S}年{_S}({_CN_SMALL}){_S}月")),
-    ("ym", re.compile(r"(?<![\d.])(\d{4})-(\d{1,2})(?![\d-])")),
-    ("yq", re.compile(rf"(?<!\d)(\d{{4}}){_S}-?{_S}[qQ]([1-4])(?!\d)")),
-    ("cn_y", re.compile(rf"(?<!\d)(\d{{4}}){_S}年")),
-    ("cn_md", re.compile(rf"(?<!\d)({_CN_SMALL}){_S}月{_S}({_CN_SMALL}){_S}[日号]")),
-    ("en_md", re.compile(rf"\b{_EN_MONTH}\.?\s(\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s(\d{{4}}))?\b(?![- ]\d)", re.I)),
-    ("en_dm", re.compile(rf"\b(\d{{1,2}})(?:st|nd|rd|th)?\s{_EN_MONTH}\b\.?(?:,?\s(\d{{4}}))?(?![- ]\d)", re.I)),
-    ("md", re.compile(r"(?<![\d./:-])(\d{1,2})[/-](\d{1,2})(?![\d/.]|-\d|:\d)")),
-    ("cn_m", re.compile(rf"(?<!\d)({_CN_SMALL}){_S}月(?:份)?")),
-    ("cn_d", re.compile(r"(?<![\d./-])(\d{1,2})\s?[日号](?![A-Za-z0-9元圆币楼])")),
-    ("q", re.compile(rf"(?<![\dA-Za-z])[qQ]([1-4])(?!\d)|第?{_S}([一二三四1-4]){_S}季度")),
-    # 只写了月份的英文：首字母大写才算，May 和情态动词撞，不认
-    (
-        "en_m",
-        re.compile(
-            r"\b(Jan|January|Feb|February|Mar|March|Apr|April|Jun|June|Jul|July|Aug|August|Sep|Sept|September|Oct|October|Nov|November|Dec|December)\b(?!\.?\s?\d)"
-        ),
-    ),
-)
-# 事实文字里查的写法。月日（11-20）、几号（20 号）、季度（Q4）可能是分数、编号、楼号，按数交给 G2 比
-_TEXT_DATE_KINDS = frozenset(kind for kind, _ in _DATE_PATTERNS) - {"md", "cn_d", "q"}
-_CLOCK = zh_clock.HHMM
-_CLOCK_RANGE_TAIL = zh_clock.RANGE_TAIL
-
-# 相对的说法，按说话那天换算
-_RELATIVE_DAYS = {
-    "大后天": 3,
-    "后天": 2,
-    "明天": 1,
-    "明日": 1,
-    "明早": 1,
-    "明晚": 1,
-    "明儿": 1,
-    "今天": 0,
-    "今日": 0,
-    "今早": 0,
-    "今晚": 0,
-    "今晨": 0,
-    "今夜": 0,
-    "今儿": 0,
-    "当天": 0,
-    "当日": 0,
-    "昨天": -1,
-    "昨日": -1,
-    "昨晚": -1,
-    "昨夜": -1,
-    "前天": -2,
-    "大前天": -3,
-    "tomorrow": 1,
-    "today": 0,
-    "tonight": 0,
-    "yesterday": -1,
-}
-# 英文的几个按 ASCII 不分大小写认：tonıght 这种土耳其字母不算
-_RELATIVE_DAY = re.compile(
-    "|".join(sorted((re.escape(word) for word in _RELATIVE_DAYS if not word.isascii()), key=len, reverse=True))
-    + r"|(?a:(?i:\b(?:tomorrow|today|tonight|yesterday)\b))"
-)
-_WEEKDAY = re.compile(r"(上个|下个|这个|上|下|本|这)?\s?(?:周|星期|礼拜)\s?([一二三四五六日天])(?![次回遍趟])")
-_WEEK = re.compile(r"(上|下|本|这)\s?个?\s?(?:周|星期|礼拜)(?![一二三四五六日天])|(?a:(?i:\b(last|this|next) week\b))")
-# “下个月底”的“底”跟着它前面的那个月（J2.14）
-_MONTH_REL = re.compile(
-    r"(?P<rel>上|下|本|这)\s?个?\s?月(?:份)?(?P<edge>底|末|初)?|(?a:(?i:\b(?P<en>last|this|next) month\b))|(?P<alone>月底|月末|月初|月中)"
-)
-_YEAR_REL = re.compile(r"(今年|明年|去年|前年|后年)|(年底|年末|年初)|(?a:(?i:\b(last|this|next) year\b))")
-_QUARTER_REL = re.compile(r"(本|这|下|上)\s?个?\s?季度")
-_YEAR_DELTA = {"今年": 0, "明年": 1, "去年": -1, "前年": -2, "后年": 2, "this": 0, "next": 1, "last": -1}
-_MONTH_DELTA = {"上": -1, "下": 1, "本": 0, "这": 0, "last": -1, "next": 1, "this": 0}
-
-
-@dataclass(frozen=True)
-class _Anchor:
-    """一句里相对的年、月：“下个月 3 号”“明年 11 月”拿它当锚。"""
-
-    year: int | None = None
-    month: tuple[int, int] | None = None
-
-
-def _anchor(text: str, day0: date, position: int | None = None) -> _Anchor:
-    """position 处的日期用哪个相对的年、月当锚：它前面离它最近的那个；前面没有，用这一句里第一个。
-    “这个月 20 号付首款，下个月 20 号付尾款”两个 20 号各有各的月。"""
-    years = [
-        (match.start(), day0.year + _YEAR_DELTA[(match.group(1) or match.group(3)).lower()])
-        for match in _YEAR_REL.finditer(text)
-        if match.group(1) or match.group(3)
-    ]
-    months = [
-        (match.start(), _add_months(day0.year, day0.month, _MONTH_DELTA[(match["rel"] or match["en"]).lower()]))
-        for match in _MONTH_REL.finditer(text)
-        if match["rel"] or match["en"]
-    ]
-
-    def pick(marks: list[tuple[int, object]]) -> object:
-        before = [value for start, value in marks if position is not None and start < position]
-        if before:
-            return before[-1]
-        return marks[0][1] if marks else None
-
-    return _Anchor(pick(years), pick(months))  # type: ignore[arg-type]
-
-
-def _explicit_dates(text: str, day0: date, times: Times) -> bool:
-    """写明了的日期加进 times。text 是 _nfkc 以后的。返回有没有。"""
-    explicit = False
-    for _, one, found in _date_matches(text, day0):
-        times.update(one)
-        times.invalid = times.invalid or one.invalid
-        explicit = explicit or found
-    return explicit
-
-
-def _date_matches(text: str, day0: date, spans: list[tuple[int, int]] | None = None) -> list[tuple[str, Times, bool]]:
-    """一句里每一处写明的日期：(写法, 能是哪些时间, 认没认出来)。text 是 _nfkc 以后的。给了 spans 的，每一处的
-    (起点, 终点) 按同样的顺序放进去。
-
-    从具体到笼统认，认过的那一段后面的写法不再认（“2026 年 11 月 9 日”里的“11 月 9 日”）。没写年月的按这一句里
-    相对的年、月算（“下个月 3 号”“明年 11 月”），没有就取离说话那天最近的；这一句里写过年份的，那几年也算。
-    写了不存在的日期，那一处的 invalid。
-    """
-    results: list[tuple[str, Times, bool]] = []
-    years = {int(year) for year in re.findall(r"(?<!\d)(20\d{2}|19\d{2})(?!\d)", text)}
-    claimed: list[tuple[int, int]] = []
-    for kind, pattern in _DATE_PATTERNS:
-        for match in pattern.finditer(text):
-            start, end = match.span()
-            if any(start < other_end and other_start < end for other_start, other_end in claimed):
-                continue
-            claimed.append((start, end))
-            if spans is not None:
-                spans.append((start, end))  # 下面每一处正好放一个结果
-            anchor = _anchor(text, day0, start)
-            times = Times()
-            explicit = False
-            groups = match.groups()
-            found: list[date] = []
-            invalid = False
-            if kind == "ymd":
-                day = valid_day(int(groups[0]), int(groups[1]), int(groups[2]))
-                invalid = day is None
-                if day is not None:
-                    found.append(day)
-                    if groups[3] is not None and int(groups[3]) <= MAX_HOUR and int(groups[4]) <= MAX_MINUTE:
-                        times.minutes.add((day, int(groups[3]), int(groups[4])))
-            elif kind == "dmy":
-                first, second, year = int(groups[0]), int(groups[1]), int(groups[2])
-                found = [
-                    option
-                    for day, month in {(first, second), (second, first)}
-                    if (option := valid_day(year, month, day))
-                ]
-                invalid = not found
-            elif kind == "en_dmy":
-                month = _EN_MONTHS.get(groups[1][:3].title())
-                year = int(groups[2]) + (2000 if len(groups[2]) == _SHORT_YEAR_DIGITS else 0)
-                day = valid_day(year, month, int(groups[0])) if month else None
-                invalid = day is None
-                found = [day] if day else []
-            elif kind == "cn_ymd":
-                day = valid_day(int(groups[0]), _cn_or_int(groups[1]) or 0, _cn_or_int(groups[2]) or 0)
-                invalid = day is None
-                found = [day] if day else []
-            elif kind in ("cn_md", "md", "en_md", "en_dm"):
-                if kind in ("cn_md", "md"):
-                    month, day_number, year_text = _cn_or_int(groups[0]), _cn_or_int(groups[1]), None
-                elif kind == "en_md":
-                    month, day_number, year_text = _EN_MONTHS.get(groups[0][:3].title()), int(groups[1]), groups[2]
-                else:
-                    month, day_number, year_text = _EN_MONTHS.get(groups[1][:3].title()), int(groups[0]), groups[2]
-                if not month or not day_number or not 1 <= month <= MAX_MONTH:
-                    invalid = kind == "cn_md"
-                else:
-                    candidates = {int(year_text)} if year_text else ({anchor.year} if anchor.year else set()) | years
-                    options = [option for year in candidates if (option := valid_day(year, month, day_number))]
-                    if not year_text and anchor.year is None:
-                        near = _nearest_year(month, day_number, day0)
-                        if near is not None:
-                            options.append(near)
-                    invalid = not options and kind != "md"
-                    found = options
-
-            elif kind in ("cn_ym", "ym"):
-                month = _cn_or_int(groups[1])
-                if month and 1 <= month <= MAX_MONTH:
-                    times.add_month(int(groups[0]), month)
-                    explicit = True
-                else:
-                    times.invalid = True
-                results.append((kind, times, explicit))
-                continue
-            elif kind == "yq":
-                times.add_quarter(int(groups[0]), int(groups[1]))
-                results.append((kind, times, True))
-                continue
-            elif kind == "cn_y":
-                times.years.add(int(groups[0]))
-                results.append((kind, times, True))
-                continue
-            elif kind in ("cn_m", "en_m"):
-                month = _cn_or_int(groups[0]) if kind == "cn_m" else _EN_MONTHS.get(groups[0][:3].title())
-                if not month or not 1 <= month <= MAX_MONTH:
-                    times.invalid = kind == "cn_m"
-                    results.append((kind, times, False))
-                    continue
-                if anchor.year is not None:
-                    times.add_month(anchor.year, month)
-                else:
-                    near = _nearest_year(month, 1, day0)
-                    if near is not None:
-                        times.add_month(near.year, month)
-                results.append((kind, times, True))
-                continue
-            elif kind == "cn_d":
-                number = int(groups[0])
-                if anchor.month is not None:
-                    day = valid_day(anchor.month[0], anchor.month[1], number)
-                else:
-                    day = _nearest_month(number, day0)
-                found = [day] if day else []
-                invalid = not found
-            elif kind == "q":
-                quarter = _cn_or_int(groups[0] or groups[1])
-                if quarter and 1 <= quarter <= QUARTERS_PER_YEAR:
-                    for year in {anchor.year} if anchor.year else {day0.year, day0.year + 1}:
-                        times.add_quarter(year, quarter)
-                    explicit = True
-                results.append((kind, times, explicit))
-                continue
-            if invalid:
-                times.invalid = True
-            for day in found:
-                times.add_day(day)
-                explicit = True
-            results.append((kind, times, explicit))
-    return results
-
-
-def _relative_dates(text: str, day0: date, times: Times) -> bool:
-    """相对的说法按说话那天换算，加进 times。返回有没有。"""
-    explicit = False
-    for match in _RELATIVE_DAY.finditer(text):
-        shift = _RELATIVE_DAYS.get(match.group(0).lower())
-        day = _shift(day0, shift) if shift is not None else None
-        if day is not None:
-            explicit = True
-            times.add_day(day)
-    start_of_week = _shift(day0, -day0.weekday())
-    for match in _WEEKDAY.finditer(text):
-        prefix, name = match.group(1) or "", match.group(2)
-        shifts = {"上": (-7,), "上个": (-7,), "下": (7,), "下个": (7,), "本": (0,), "这": (0,), "这个": (0,)}.get(
-            prefix, (-7, 0, 7)
-        )
-        for shift in shifts:
-            day = _shift(start_of_week, shift + _WEEKDAYS[name]) if start_of_week else None
-            if day is not None:
-                explicit = True
-                times.add_day(day)
-    for match in _WEEK.finditer(text):
-        word = (match.group(1) or match.group(2) or "").lower()
-        start = (
-            _shift(start_of_week, {"上": -7, "last": -7, "下": 7, "next": 7}.get(word, 0)) if start_of_week else None
-        )
-        for offset in range(7):
-            day = _shift(start, offset) if start else None
-            if day is not None:
-                explicit = True
-                times.add_day(day)
-    for match in _MONTH_REL.finditer(text):
-        explicit = True
-        word = (match["rel"] or match["en"] or "").lower()
-        if word:
-            year, month = _add_months(day0.year, day0.month, _MONTH_DELTA[word])
-        else:
-            year, month = _anchor(text, day0, match.start()).month or (day0.year, day0.month)
-        if not 1 <= year <= MAXYEAR:
-            continue
-        times.add_month(year, month)
-        edge = match["alone"] or (f"月{match['edge']}" if match["edge"] else None)
-        if edge in ("月底", "月末"):
-            last = calendar.monthrange(year, month)[1]
-            for offset in range(3):
-                times.add_day(date(year, month, last - offset))
-        elif edge == "月初":
-            for offset in range(3):
-                times.add_day(date(year, month, 1 + offset))
-    for match in _YEAR_REL.finditer(text):
-        explicit = True
-        word = (match.group(1) or match.group(3) or "").lower()
-        if word:
-            times.years.add(day0.year + _YEAR_DELTA[word])
-            continue
-        anchor = _anchor(text, day0, match.start())
-        year = anchor.year if anchor.year is not None else day0.year  # “明年年底”是明年的年底
-        if 1 <= year <= MAXYEAR:
-            times.add_month(year, 12 if match.group(2) in ("年底", "年末") else 1)
-    for match in _QUARTER_REL.finditer(text):
-        explicit = True
-        index = day0.year * 4 + (day0.month - 1) // 3 + {"下": 1, "上": -1}.get(match.group(1), 0)
-        times.add_quarter(index // 4, index % 4 + 1)
-    return explicit
-
-
-def _clock_pairs(text: str) -> set[tuple[int, int]]:
-    """事实里写成 HH:MM 的时刻，时间段 10:00-12:00 的后一个也算（它前面的 - 是连接号）。"""
-    return zh_clock.hhmm(text)
-
-
-def _clocks(text: str) -> set[tuple[int, int]]:
-    """原文里的时刻：HH:MM（带 PM、“下午”的也算加 12 小时的那个）、三点一刻、3 点 15、六点半……（javmem.domain.language.clock）。"""
-    return zh_clock.clocks(text)
-
-
-def sentence_times(text: str, said: datetime, *, said_day: bool = True) -> Times:
-    """一句话对得上的时间：写明了的日期、相对的说法；都没有就是说话那天（said_day 是 False 时不算）。
-
-    写了几点几分的配上这几天。
-    """
-    times = Times()
-    day0 = said.date()
-    clean = _nfkc(text)
-    explicit = _explicit_dates(clean, day0, times)
-    explicit = _relative_dates(clean, day0, times) or explicit
-    clocks = _clocks(clean)
-    times.clock = set(clocks)
-    if not explicit and not said_day:
-        return times
-    if not explicit:
-        times.add_day(day0)
-        if not clocks:
-            times.add_minute(day0, said.hour, said.minute)
-    for hour, minute in clocks:
-        for known in list(times.days):
-            times.minutes.add((known, hour, minute))
-    return times
-
-
-def said_times(moments: Iterable[datetime]) -> Times:
-    """说话的那一天、那一刻。只到天：事实写“2026 年 11 月交货”不能因为是 11 月说的就算对上。"""
-    times = Times()
-    for moment in moments:
-        times.days.add(moment.date())
-        times.minutes.add((moment.date(), moment.hour, moment.minute))
-    return times
-
-
-def text_times(text: str, said: datetime) -> list[Times]:
-    """事实文字里每一处写明的日期、相对的说法各自能是哪些时间。认法和原文的一样。"""
-    clean = _nfkc(text)
-    found = [
-        times
-        for kind, times, _ in _date_matches(clean, said.date())
-        if kind in _TEXT_DATE_KINDS and (times.invalid or not times.empty)
-    ]
-    for pattern in (_RELATIVE_DAY, _WEEKDAY):
-        for match in pattern.finditer(clean):
-            times = Times()
-            _relative_dates(match.group(0), said.date(), times)
-            if not times.empty:
-                found.append(times)
-    return found
-
-
-def _fits(one: Times, allowed: Times) -> bool:
-    """文字里的一处日期（可能是几种）至少有一种在允许的里面，按它自己最细的一级比。不存在的日期对不上。"""
-    if one.invalid:
-        return False
-    if one.days:
-        return bool(one.days & allowed.days)
-    if one.months:
-        return bool(one.months & allowed.months)
-    if one.quarters:
-        return bool(one.quarters & allowed.quarters)
-    return bool(one.years & allowed.years)
-
-
-COARSER_PRECISION = {"minute": "day", "day": "month", "month": "year", "quarter": "year", "year": None}
-
-
-def matches_time(value: Occurred, precision: str, times: Times) -> bool:
-    """按声明的时间精度比对原文证据。"""
-    if precision == "minute":
-        moment = valid_day(value.year, value.month or 1, value.day or 1)
-        return moment is not None and (moment, value.hour, value.minute) in times.minutes
-    if precision == "day":
-        moment = valid_day(value.year, value.month or 1, value.day or 1)
-        return moment is not None and moment in times.days
-    if precision == "month":
-        return (value.year, value.month) in times.months
-    if precision == "quarter":
-        quarter = value.quarter or ((value.month or 1) - 1) // 3 + 1
-        return (value.year, quarter) in times.quarters
-    return value.year in times.years
 
 
 # ---------- 窗口：证据之外，“窗口里别处有”用 ----------
@@ -927,7 +435,9 @@ def _window_facts(refs: Mapping[str, EvidenceRef], extras: Sequence[str]) -> _Wi
     everything = texts + list(extras)
     return _WindowFacts(
         numbers=_source_numbers(everything),
-        currencies=set().union(*(_currency_codes(_nfkc(text)) for text in everything)) if everything else set(),
+        currencies=set().union(*(_currency_codes(normalize_quantity(text)) for text in everything))
+        if everything
+        else set(),
         times=times,
         spoken=spoken,
         folded=fold(" ".join(everything)),
@@ -1056,19 +566,10 @@ def _mask(text: str, spans: Iterable[tuple[int, int]]) -> str:
 
 
 def _values(text: str, *, skip_dates: bool, skip: Sequence[tuple[int, int]] = ()) -> list[_Value]:
-    """text 是 _nfkc 以后的。skip_dates：G6 查的那几种日期写法、时刻里的数不算；skip 里的那几段也不算。"""
+    """text 是 normalize_quantity 以后的。skip_dates：G6 查的那几种日期写法、时刻里的数不算；skip 里的那几段也不算。"""
     masked = _mask(text, skip)
     if skip_dates:
-        for kind, pattern in _DATE_PATTERNS:
-            if kind in _TEXT_DATE_KINDS:
-                for match in pattern.finditer(masked):
-                    masked = masked[: match.start()] + " " * (match.end() - match.start()) + masked[match.end() :]
-        for match in _CLOCK.finditer(masked):
-            end = match.end()
-            tail = _CLOCK_RANGE_TAIL.match(masked, end)  # 10:00-12:00 的后一个时刻
-            if tail is not None:
-                end = tail.end()
-            masked = masked[: match.start()] + " " * (end - match.start()) + masked[end:]
+        masked = mask_dates(masked)
     found = []
     for match in _NUMBER.finditer(masked):
         digits = match.group(2)
@@ -1106,7 +607,7 @@ def _source_numbers(texts: Iterable[str]) -> _Numbers:
     三点五万、百分之三十；几个字连着的只有“九十月份”“三四天”这种才一个字一个数）。"""
     numbers = _Numbers(set(), set())
     for text in texts:
-        clean = _nfkc(text)
+        clean = normalize_quantity(text)
         for value in _values(clean, skip_dates=False):
             for item in (value.number, value.scaled, *value.alternatives):
                 if item is not None:
@@ -1151,7 +652,7 @@ def _has(numbers: _Numbers, value: _Value, texts: Sequence[str] = ()) -> bool:
         return any(
             Decimal(match.group(1)) == wanted
             for text in texts
-            for match in pattern.finditer(_nfkc(text).replace(",", ""))
+            for match in pattern.finditer(normalize_quantity(text).replace(",", ""))
         )
     return value.number in pool or any(item in pool for item in value.alternatives)
 
@@ -1170,11 +671,13 @@ def _fitting_dates(claim: str, proofs: Sequence[Proof], window: _WindowFacts) ->
         allowed.update(sentence_times(proof.shown, proof.said_at))
     allowed.update(said_times(proof.said_at for proof in proofs))
     spans: list[tuple[int, int]] = []
-    found = _date_matches(claim, min(proof.said_at for proof in proofs).date(), spans)
+    found = date_matches(claim, min(proof.said_at for proof in proofs).date(), spans)
     return [
         span
         for (kind, times, _), span in zip(found, spans, strict=True)
-        if kind in _DATES_AS_NUMBERS and not times.empty and (_fits(times, allowed) or _fits(times, window.spoken))
+        if kind in _DATES_AS_NUMBERS
+        and not times.empty
+        and (fits_time(times, allowed) or fits_time(times, window.spoken))
     ]
 
 
@@ -1189,7 +692,7 @@ def check_numbers(
     """
     evidence = [proof.shown for proof in proofs] + list(names)
     plain = _source_numbers(evidence)
-    claim = _nfkc(str(fact.get("text") or "")) + "\n" + _nfkc(str(fact.get("value") or ""))
+    claim = normalize_quantity(str(fact.get("text") or "")) + "\n" + normalize_quantity(str(fact.get("value") or ""))
     findings: list[Finding] = []
     notes: list[str] = []
     for value in _claim_values(claim, _fitting_dates(claim, proofs, window)):
@@ -1200,7 +703,7 @@ def check_numbers(
             continue
         findings.append(Finding("G2", "number_mismatch"))
         break
-    added = _currency_codes(claim) - set().union(*(_currency_codes(_nfkc(text)) for text in evidence))
+    added = _currency_codes(claim) - set().union(*(_currency_codes(normalize_quantity(text)) for text in evidence))
     if added:
         if added <= window.currencies:
             notes.append("G2:currency_elsewhere")
@@ -1593,22 +1096,8 @@ def _flipped(clause: str, claim: str, quote: str = "") -> str | None:
     fact = soft(claim)
     cleaned = _negations(text, comparatives=False)
     double = _DOUBLE_NEGATION.search(cleaned)
-    if double is not None:  # 双重否定：当肯定看，事实里那一小句带着否定的是说反了（J2.14）
-        content = text[: double.start()] + " " + text[double.end() :]
-        if _about(content, fact):
-            closest = _closest(content, fact)
-        elif len(_content_units(content)) <= _MAX_SHORT_CLAIM_UNITS and text in soft(quote):
-            closest = _fact_clauses(fact)  # “他不会不来的”这种很短的：看整条事实
-        else:
-            return None
-        for word in _predicates(text[double.end() :]):
-            for start, piece in closest:
-                if not _mentions(word, piece) or not _negated_clause(fact, start):
-                    continue
-                if _DOUBLE_NEGATION.search(_negations(piece, comparatives=False)):
-                    continue  # 事实那一小句也是双重否定（照抄的）：算留着
-                return NEGATION_ADDED
-        return None
+    if double is not None:
+        return _double_negation(text, fact, quote, double)
     cues = list(_NEGATION_CUE.finditer(cleaned))
     if len(cues) > 1:  # “不发货也不退款”：几件事各有各的否定，切开一件一件查；切不开的不查
         pieces = [piece for piece in _COORDINATOR.split(text) if piece.strip()]
@@ -1619,7 +1108,28 @@ def _flipped(clause: str, claim: str, quote: str = "") -> str | None:
         return None
     if len(cues) != 1:
         return None
-    match = cues[0]
+    return _single_negation(text, fact, quote, cues[0])
+
+
+def _double_negation(text: str, fact: str, quote: str, double: re.Match[str]) -> str | None:
+    content = text[: double.start()] + " " + text[double.end() :]
+    if _about(content, fact):
+        closest = _closest(content, fact)
+    elif len(_content_units(content)) <= _MAX_SHORT_CLAIM_UNITS and text in soft(quote):
+        closest = _fact_clauses(fact)  # “他不会不来的”这种很短的：看整条事实
+    else:
+        return None
+    for word in _predicates(text[double.end() :]):
+        for start, piece in closest:
+            if not _mentions(word, piece) or not _negated_clause(fact, start):
+                continue
+            if _DOUBLE_NEGATION.search(_negations(piece, comparatives=False)):
+                continue  # 事实那一小句也是双重否定（照抄的）：算留着
+            return NEGATION_ADDED
+    return None
+
+
+def _single_negation(text: str, fact: str, quote: str, match: re.Match[str]) -> str | None:
     content = text[: match.start()] + " " + text[match.end() :]
     if len(_grams(content)) <= 1:
         if not text or text not in soft(quote):
@@ -1720,36 +1230,15 @@ _SHORT_CLAUSE_UNITS = 6  # 这么短的小句才一个字一个字比：长的�
 _PARENTHESES = re.compile(r"[()（）]")
 
 
-def _days_of(text: str, said: datetime) -> set[date]:
-    """一段话里写的日子（写明的、月日、几号、相对的说法），按说话那天换算。"""
-    clean = _nfkc(text)
-    times = Times()
-    for _, one, _ in _date_matches(clean, said.date()):
-        times.update(one)
-    _relative_dates(clean, said.date(), times)
-    return times.days
-
-
 def _times_differ(one: str, other: str, said: datetime) -> bool:
     """判“说的是不是一件事”时，两边都写了日子、却一天都对不上的，不是一件事（“周五可能到货”和“周六一定发货”）；
     按说话那天换算以后比，“可能下周三发货”和“11/18 发货”是同一天。"""
-    mine, theirs = _days_of(one, said), _days_of(other, said)
+    mine, theirs = days_of(one, said), days_of(other, said)
     return bool(mine) and bool(theirs) and not mine & theirs
 
 
-_TIME_SPANS = tuple(pattern for _, pattern in _DATE_PATTERNS) + (_RELATIVE_DAY, _WEEKDAY, _WEEK, _MONTH_REL, _YEAR_REL)
-
-
-def _strip_times(text: str) -> str:
-    """去掉写日子的那几段（写明的、月日、相对的说法），比别的内容用。"""
-    clean = _nfkc(text)
-    for pattern in _TIME_SPANS:
-        clean = pattern.sub(lambda match: " " * len(match.group(0)), clean)
-    return clean
-
-
 def _same_days(one: str, other: str, said: datetime) -> bool:
-    return bool(_days_of(one, said) & _days_of(other, said))
+    return bool(days_of(one, said) & days_of(other, said))
 
 
 def _alike(part: str, fact_text: str) -> bool:
@@ -1773,8 +1262,8 @@ def _hedged_about(texts: Iterable[tuple[str, datetime]], fact_text: str) -> list
                 if _alike(plain, fact_text):
                     found.append(clause)
                 elif _same_days(plain, fact_text, said):  # 日子对上了（“明天”写成了“11/11”）：去掉日子再比别的
-                    rest = _strip_times(plain)
-                    if not _content_units(rest) or _alike(rest, _strip_times(fact_text)):
+                    rest = strip_times(plain)
+                    if not _content_units(rest) or _alike(rest, strip_times(fact_text)):
                         found.append(clause)
     return found
 
@@ -1834,6 +1323,11 @@ def _parts(text: str) -> list[tuple[str, str]]:
             parts.append([tail.strip(), COND])
             if not head:
                 parts.append(["", "pending"])  # 结果在下一段
+    return _resolve_conditions(parts)
+
+
+def _resolve_conditions(parts: list[list[str]]) -> list[tuple[str, str]]:
+    """没有显式结果词时，条件只约束紧邻的下一小句。"""
     resolved: list[tuple[str, str]] = []
     waiting = False
     for text_part, kind in parts:
@@ -1877,16 +1371,15 @@ def is_question(clause: str) -> bool:
     return text.endswith(("呢", "嘛", "么")) and bool(_QUESTION_WORDS.search(text))
 
 
-def check_polarity(
-    fact: Mapping[str, object], proofs: Sequence[Proof], window: _WindowFacts
-) -> tuple[list[Finding], list[str]]:
-    """G3、G4、G5，看证据所在的那一小句。返回 (没过的, notes)。"""
-    claim = str(fact.get("text") or "") + " " + str(fact.get("value") or "")
-    own = _contexts(proofs)
-    wide = _contexts(proofs, before=1, conditions=True)
-    findings: list[Finding] = []
-    notes: list[str] = []
-    # G3：原文里被否定的那件事，事实里没了否定；或者原文那几小句里一处否定都没有，事实里却有
+def _check_negations(
+    proofs: Sequence[Proof],
+    own: Sequence[str],
+    claim: str,
+    window: _WindowFacts,
+    findings: list[Finding],
+    notes: list[str],
+) -> None:
+    """先核对证据本身是否反转原意，再查否定词是否只出现在窗口其他位置。"""
     flipped = next(
         (
             reason
@@ -1908,6 +1401,19 @@ def check_polarity(
             notes.append("G3:negation_elsewhere")
         else:
             findings.append(Finding("G3", "negation_added"))
+
+
+def check_polarity(
+    fact: Mapping[str, object], proofs: Sequence[Proof], window: _WindowFacts
+) -> tuple[list[Finding], list[str]]:
+    """G3、G4、G5，看证据所在的那一小句。返回 (没过的, notes)。"""
+    claim = str(fact.get("text") or "") + " " + str(fact.get("value") or "")
+    own = _contexts(proofs)
+    wide = _contexts(proofs, before=1, conditions=True)
+    findings: list[Finding] = []
+    notes: list[str] = []
+    # G3：原文里被否定的那件事，事实里没了否定；或者原文那几小句里一处否定都没有，事实里却有
+    _check_negations(proofs, own, claim, window, findings, notes)
     # G4：带条件的原文，事实说的是条件以外的那几段，条件却没了
     if (
         not has_condition(claim)
@@ -1961,51 +1467,61 @@ def check_time(
     都对不上的再看窗口里别的行。
     """
     evidence = Times()
-    clocks: set[tuple[int, int]] = set()
-    seen: set[tuple[str, datetime]] = set()
-    for proof in proofs:
-        if (proof.shown, proof.said_at) not in seen:
-            seen.add((proof.shown, proof.said_at))
-            found = sentence_times(proof.shown, proof.said_at)
-            evidence.update(found)
-            clocks |= found.clock
-    spoken = said_times(proof.said_at for proof in proofs)
-    for_text = Times()
-    for_text.update(evidence)
-    for_text.update(spoken)
-    findings: list[Finding] = []
+    moments = sorted({proof.said_at for proof in proofs})
+    for shown, said in dict.fromkeys((proof.shown, proof.said_at) for proof in proofs):
+        evidence.update(sentence_times(shown, said))
+
+    # 事实正文可以提及发言时刻，但不能据此补写事件发生时间。
+    claim_times = Times()
+    claim_times.update(evidence)
+    claim_times.update(said_times(moments))
     notes: list[str] = []
     claim = str(fact.get("text") or "") + " " + str(fact.get("value") or "")
-    said_moments = sorted({proof.said_at for proof in proofs})
-    unsupported = False
-    for said in said_moments[:1]:
-        for one in text_times(claim, said):
-            if _fits(one, for_text):
-                continue
-            if _fits(one, window.spoken):
-                notes.append("G6:time_elsewhere")
-                continue
-            unsupported = True
-            break
-    allowed_clocks = clocks | {(moment.hour, moment.minute) for moment in said_moments}
-    for hour, minute in _clock_pairs(_nfkc(claim)):
-        if (hour, minute) in allowed_clocks:
+    dates_ok = _supported_dates(claim, moments, claim_times, window, notes)
+    clocks_ok = _supported_clocks(claim, moments, claim_times, window, notes)
+    findings = [] if dates_ok and clocks_ok else [Finding("G6", "time_unsupported")]
+    occurred_at, precision = _event_time(fact, proofs, evidence, window, notes)
+    return findings, notes, occurred_at, precision
+
+
+def _supported_dates(
+    claim: str, moments: Sequence[datetime], allowed: Times, window: _WindowFacts, notes: list[str]
+) -> bool:
+    if not moments:
+        return True
+    for candidate in text_times(claim, moments[0]):
+        if fits_time(candidate, allowed):
             continue
-        if (hour, minute) in window.clocks:
-            notes.append("G6:time_elsewhere")
+        if not fits_time(candidate, window.spoken):
+            return False
+        notes.append("G6:time_elsewhere")
+    return True
+
+
+def _supported_clocks(
+    claim: str, moments: Sequence[datetime], allowed: Times, window: _WindowFacts, notes: list[str]
+) -> bool:
+    clocks = allowed.clock | {(moment.hour, moment.minute) for moment in moments}
+    for clock in zh_clock.hhmm(normalize_quantity(claim)):
+        if clock in clocks:
             continue
-        unsupported = True
-        break
-    if unsupported:
-        findings.append(Finding("G6", "time_unsupported"))
+        if clock not in window.clocks:
+            return False
+        notes.append("G6:time_elsewhere")
+    return True
+
+
+def _event_time(
+    fact: Mapping[str, object], proofs: Sequence[Proof], evidence: Times, window: _WindowFacts, notes: list[str]
+) -> tuple[str | None, str]:
     raw_value = fact.get("occurred_at")
     if raw_value is None or (isinstance(raw_value, str) and not raw_value.strip()):
-        return findings, notes, None, "unknown"
+        return None, "unknown"
     parsed = parse_occurred(raw_value)
     value = parsed.local(proofs[0].said_at.utcoffset()) if parsed is not None else None
     if value is None:
         notes.append("G6:time_dropped")
-        return findings, notes, None, "unknown"
+        return None, "unknown"
     if fact.get("time_precision") != value.precision:
         notes.append("G6:precision_fixed")
     precision: str | None = value.precision
@@ -2014,15 +1530,15 @@ def check_time(
         if matches_time(value, precision, evidence):
             if lowered:
                 notes.append("G6:precision_lowered")
-            return findings, notes, value.at(precision), precision
+            return value.at(precision), precision
         if matches_time(value, precision, window.times):
             notes.append("G6:time_elsewhere")
             if lowered:
                 notes.append("G6:precision_lowered")
-            return findings, notes, value.at(precision), precision
+            return value.at(precision), precision
         precision = COARSER_PRECISION[precision]
     notes.append("G6:time_dropped")
-    return findings, notes, None, "unknown"
+    return None, "unknown"
 
 
 # ---------- G7 改写 ----------
@@ -2083,7 +1599,8 @@ def _entity_names(
     fact: Mapping[str, object], entities: Mapping[str, Mapping[str, object]], window: _WindowFacts
 ) -> list[str]:
     """这条事实涉及的实体的写法，要在窗口里写着才算原文：名字是模型写的。"""
-    keys = [str(role.get("key")) for role in fact.get("entities") or [] if isinstance(role, Mapping)]
+    roles = fact.get("entities")
+    keys = [str(role.get("key")) for role in roles if isinstance(role, Mapping)] if isinstance(roles, list) else []
     if fact.get("subject") is not None:
         keys.append(str(fact["subject"]))
     names = []
@@ -2108,15 +1625,7 @@ def _shape_problem(fact: Mapping[str, object]) -> str | None:
     return None
 
 
-def check_fact(
-    index: int,
-    fact: Mapping[str, object],
-    refs: dict[str, EvidenceRef],
-    entities: Mapping[str, Mapping[str, object]],
-    window: _WindowFacts,
-) -> FactCheck:
-    result = FactCheck(index=index, raw=fact)
-    result.status = VERIFIED if fact.get("certainty") == "stated" else INFERRED
+def _validate_fact_input(fact: Mapping[str, object], result: FactCheck) -> None:
     raw_problems = fact.get("problems") or []
     if isinstance(raw_problems, str):
         problems = [raw_problems]
@@ -2126,17 +1635,20 @@ def check_fact(
         problems = ["bad_shape"]
     if problems:  # L3 换编号时就标了问题的，直接隔离
         result.failures.extend(Finding("L3", problem) for problem in problems)
-        return result
+        return
     shape = _shape_problem(fact)
     if shape is not None:
         result.failures.append(Finding("L3", shape))
-        return result
+        return
     if not str(fact.get("text") or "").strip():  # 结构上允许空字符串，可它什么都没说
         result.failures.append(Finding("G7", "empty_text"))
-        return result
+        return
+
+
+def _collect_proofs(fact: Mapping[str, object], refs: dict[str, EvidenceRef], result: FactCheck) -> list[str]:
     seen: set[str] = set()
     notes: list[str] = []
-    for proof in fact.get("evidence") or []:
+    for proof in cast(Sequence[object], fact.get("evidence") or []):
         assert isinstance(proof, Mapping)
         found, failure = check_evidence(refs, proof)
         if failure is not None:
@@ -2152,9 +1664,27 @@ def check_fact(
     if not result.proofs:
         failures = [failure for _, failure in result.dropped] or [Finding("G1", "quote_not_found")]
         result.failures.append(next((failure for failure in failures if failure.rule == "G1"), failures[0]))
-        return result
-    if all(proof.kind == QUOTED_ONLY for proof in result.proofs):  # 证据全是只在引用里看到过的话（D101）：一律推断
+        return notes
+    if all(item.kind == QUOTED_ONLY for item in result.proofs):  # 证据全是只在引用里看到过的话（D101）：一律推断
         result.status = INFERRED
+    return notes
+
+
+def check_fact(
+    index: int,
+    fact: Mapping[str, object],
+    refs: dict[str, EvidenceRef],
+    entities: Mapping[str, Mapping[str, object]],
+    window: _WindowFacts,
+) -> FactCheck:
+    result = FactCheck(index=index, raw=fact)
+    result.status = VERIFIED if fact.get("certainty") == "stated" else INFERRED
+    _validate_fact_input(fact, result)
+    if result.failures:
+        return result
+    notes = _collect_proofs(fact, refs, result)
+    if result.failures:
+        return result
     names = _entity_names(fact, entities, window)
     for check in (
         lambda: check_numbers(fact, result.proofs, names, window),

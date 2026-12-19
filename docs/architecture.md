@@ -11,6 +11,22 @@
 | `domain` | 记忆包、可见范围、实体与关系规则、证据归一、人工裁决 | 公共 |
 | `shared` | 路径、时间、配置和用量记录 | 本层 |
 
+## 与通用 Python 项目模板的对应关系
+
+桌面参考模板使用 `app/controllers`、`app/services`、`app/models`、`config` 和 `resources`。JavMem 的业务包含收件、抽取、账本、权限查询、撤回、图投影和评测，直接套用一个 `app` 包会把不同生命周期的代码重新混在一起。因此按实际职责做如下对应：
+
+| 参考模板角色 | JavMem 实际位置 | 说明 |
+| --- | --- | --- |
+| `controllers` | `interfaces` | CLI、MCP、参数解析、退出码和输出格式。 |
+| `services` | `application` | 用例编排和事务协调，按 `intake`、`extraction`、`query`、`governance` 等业务归类。 |
+| `models` | `domain` | 记忆包、证据、时间、可见范围、实体关系和领域规则。 |
+| `database`、外部适配 | `infrastructure` | SQLite、文件锁、模型客户端、Neo4j、附件转换和进程适配。 |
+| `config`、`utils` | `shared/runtime` | 配置、路径、时间和用量等跨业务公共能力。 |
+| `tests`、演示和回归工具 | `tests`、`evaluation` | `evaluation` 中的命令属于可安装的本地评测能力，生产用例不能反向依赖它。 |
+| `resources` | 资源与所属包同置 | 提示词、迁移、Neo4j 触发器和演练样本跟随使用它们的包发布。 |
+
+根包只保留已发布的兼容入口 `cli.py`、`config.py`、`packet.py`、`sources.py`、`regress` 和 `schedule`。它们只能转发到分层包，不能新增业务类、业务函数或数据库操作。目录边界由 `tools/check_architecture.py` 检查，层间依赖由 `pyproject.toml` 的 Import Linter 契约检查。
+
 同层可协作。层间规则在 [pyproject.toml](../pyproject.toml) 中声明。评测与接口并列，因为删除和投毒演练需要调用真实命令。生产用例不得依赖这两处。安装包仍包含评测命令和样本。
 
 ## 本地版业务入口
@@ -80,7 +96,8 @@ python -m pip install --no-deps --no-build-isolation -e .
 python -m ruff format --check src tools
 python -m ruff check src tools
 python -m ruff check tests --select I
-python -m mypy --strict tools/check_quality.py
+python -m mypy --strict tools/check_quality.py tools/check_architecture.py
+python tools/check_architecture.py
 lint-imports --no-cache
 python tools/check_quality.py
 python -m pytest

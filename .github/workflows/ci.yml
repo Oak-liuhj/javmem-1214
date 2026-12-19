@@ -47,7 +47,8 @@ jobs:
           python -m ruff format --check src tools
           python -m ruff check src tools
           python -m ruff check tests --select I
-          python -m mypy --strict tools/check_quality.py
+          python -m mypy --strict tools/check_quality.py tools/check_architecture.py
+          python tools/check_architecture.py
           lint-imports --no-cache
           python tools/check_quality.py
       # 照 README 跑一遍不要密钥的演示（U3 戊，11-20）：两种机器都跑，空的 Windows 上 README 那一圈也走一遍；

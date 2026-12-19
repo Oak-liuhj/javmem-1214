@@ -38,7 +38,7 @@
 | 记忆采集 | [intake/commands.py](../src/javmem/interfaces/intake/commands.py) | `application/intake` 处理标准包、旧格式及邮件。格式约束在 `domain/intake/packet`，附件解析在 `infrastructure/intake` |
 | 记忆加工 | [extraction](../src/javmem/interfaces/extraction) 按 windows、extract、verify、write 分文件 | `application/extraction` 编排处理批次。实体与关系词表在 `domain/extraction/schema.py`，模型适配在 `infrastructure/models` |
 | 记忆存储 | [写账命令](../src/javmem/interfaces/extraction/write.py) | [LedgerWriter](../src/javmem/application/extraction/write.py) 负责事务，协作者在 [writing](../src/javmem/application/extraction/writing)。数据库连接、迁移、索引、结果库和写锁在 `infrastructure/storage` |
-| 记忆检索 | [query/commands.py](../src/javmem/interfaces/query/commands.py) 和 [query/mcp.py](../src/javmem/interfaces/query/mcp.py) | [query/tools.py](../src/javmem/application/query/tools.py) 注册并分发五个工具。可见范围由 `domain/governance/access.py` 定义 |
+| 记忆检索 | [query/commands.py](../src/javmem/interfaces/query/commands.py) 和 [query/mcp.py](../src/javmem/interfaces/query/mcp.py) | [query/tools.py](../src/javmem/application/query/tools.py) 注册并分发五个工具。可见范围由 `domain/governance/access.py` 定义，事实和关系还必须存在当前身份可见的未撤回原文证据 |
 | 记忆治理 | [governance](../src/javmem/interfaces/governance) 按审核、实体、撤回、导出和图同步分文件 | `application/governance` 执行审核与修订，`domain/governance` 提供判断规则。全库导出仅在管理命令中注册 |
 | 本地运维 | [operations/commands.py](../src/javmem/interfaces/operations/commands.py) 和 `schedule_cli.py` | `application/operations` 负责巡检、周期任务、备份与恢复。预算共用 `shared/runtime/usage.py` 中的用量账路径 |
 | 可选扩展与评测 | `interfaces/graph`、`interfaces/comparison` 和 `interfaces/evaluation` | `application/graph` 处理图投影和检索，`application/comparison` 处理对照。样例、回放、评分和演练在 `evaluation` |
@@ -49,7 +49,7 @@
 - 改动具体查询时直接进入 `application/query` 下与工具同名的模块。综合检索 `memory_search` 在 `search.py`。账本查询的身份检查、读事务和证据收集在 `execution.py`，重名解析在 `targets.py`，日期精度和时间区间在 `periods.py`。原文检索独立打开只读连接。
 - [抽取报告](../src/javmem/interfaces/extraction/report.py) 汇总各阶段结果，生成调度读取的 JSON 和命令退出码。修改时要区分未启用的阶段和被前序失败中断的阶段。模型致命错误、账本错误各有专门的退出码。
 - [关系时间线](../src/javmem/domain/extraction/timeline.py) 只处理分段、冻结、纠正和冲突。应用层的[分段编号](../src/javmem/application/extraction/writing/segment_ids.py) 读取已有记录，优先保留冻结编号。两者共用发言顺序，实际写入仍在同一个窗口事务内。
-- 新增写账规则时，先明确是否需要窗口事务。关系证据由 `RelationEvidence` 根据当前连接上的原话构造 `PreparedRelation`，分开保留核验通过和被纠正剔除的证据。引用归属写入复用调用方事务。批次补向量先访问模型，再用短事务复查事实内容。统计模块只读取账本。
+- 新增写账规则时，先明确是否需要窗口事务。关系证据由 `RelationEvidence` 根据当前连接上的原话构造 `PreparedRelation`，分开保留核验通过和被纠正剔除的证据。`writing/contracts.py` 固化窗口写账输入，`writing/rules.py` 集中登记算法规则和别名表指纹。引用归属写入复用调用方事务。批次补向量先访问模型，再用短事务复查事实内容。统计模块只读取账本。
 - 修改工具时同时检查命令行、MCP 描述、权限、日志和跨页行为。若调整写账协作者，需要验证重发、撤回、回滚、重复处理和模型失败后续跑。
 
 ### 控制拆分粒度
@@ -69,11 +69,46 @@
 ### 关键约束
 
 - **查询权限**由部署身份决定。请求中的分区只会缩小结果范围。先过滤，再排序和分页。stdio 协议与只读查询包都受不开端口的测试约束。
+- **查询可信度**由 `application/query/view.py` 的统一条件守住。事实和关系没有当前身份可见的未撤回原文证据时，不进入账本、主图回查、实体卡片或时间线结果。
 - **写账并发**由 `infrastructure/storage/write_lock.py` 管理。每个窗口由 `LedgerWriter` 控制事务。实体解析、证据、关系重算和隔离共用调用方的连接，子操作不能自行提交。
 - **证据来源**从原文与包版本确定。对齐别名时只查可见范围内的候选，外部邮件的显示名不能证明发件人身份。
 - **转人工**按当前窗口传递。事实和关系经过不同的核验流程，已转人工的说法不得重复隔离。分类和到期策略由查询、写账和人工处理共同使用。
 - **撤回与彻底删除**有不同的作用范围。撤回先移除可见性并重算派生记录。彻底删除按包号或指定历史版本清理文件、索引和缓存，保留防止错误重收所需的记录。
 - **资源路径**随所属模块移动。修改 SQL、提示词或演练资源时需同时检查包数据声明和安装后的读取路径。不要修改已发布迁移的内容。
+
+### 状态转换与可执行不变量
+
+抽取状态和记忆状态统一定义在 [`domain/extraction/states.py`](../src/javmem/domain/extraction/states.py)。状态值仍以字符串保存，
+业务代码通过枚举和转换检查访问它们。写账的每个窗口在同一个 SQLite 事务中完成写入和检查，检查失败会触发事务回滚。
+
+```mermaid
+stateDiagram-v2
+    [*] --> queued
+    queued --> running
+    running --> done
+    running --> failed
+    running --> queued
+    done --> queued: 重抽或撤回后重建
+    failed --> queued: 修复失败原因后重试
+
+    state "记忆状态" as memory {
+        active --> paused
+        paused --> active
+        active --> ended
+        paused --> ended
+        ended --> active: 新证据恢复
+    }
+```
+
+账本检查位于 [`infrastructure/storage/ledger/invariants.py`](../src/javmem/infrastructure/storage/ledger/invariants.py)，目前覆盖以下规则。
+
+- 每个包号最多一个 `current` 版本。
+- 事实说法和关系说法必须有对应的事实或关系。
+- 事实证据、关系证据必须关联到仍登记的来源包版本。原文句子被撤回或历史版本被清理后，证据快照仍可保留。
+- `pending` 事实或关系必须有 `pending_reason`。
+- `paused` 关系及关系说法必须有 `pause_condition`。
+
+新增跨表写入时，先把不变量放进该检查器，再决定是否需要迁移数据库约束。这样可以把领域规则、数据库约束和事务回滚的职责分开。
 
 ### 稳定入口
 

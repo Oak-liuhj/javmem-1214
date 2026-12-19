@@ -58,6 +58,7 @@ from javmem.domain.extraction.schema import RELATION_CERTAINTIES as RELATION_CER
 from javmem.domain.extraction.schema import RELATION_STATES as RELATION_STATES
 from javmem.domain.extraction.schema import RELATION_TYPES as RELATION_TYPES
 from javmem.domain.extraction.schema import ROLES as ROLES
+from javmem.domain.extraction.states import ExtractionState
 from javmem.domain.extraction.window import Window, WindowLine
 from javmem.domain.governance.redaction import RedactionPattern
 from javmem.infrastructure.models.llm import RATE_LIMIT, SERVER, TRANSPORT, UNAVAILABLE, ModelError, ModelReply, Usage
@@ -544,8 +545,8 @@ class Model(Protocol):
 
 
 CACHED = "cached"
-DONE = "done"
-FAILED = "failed"
+DONE = ExtractionState.DONE.value
+FAILED = ExtractionState.FAILED.value
 PRIVATE = "private"
 NOT_STARTED = "not_started"
 
@@ -1416,7 +1417,7 @@ def summarize(
             missing += 1
         else:
             done += 1
-            extraction = store.extraction(window.window_id, key) or {}
+            extraction: Mapping[str, object] = store.extraction(window.window_id, key) or {}
             window_facts = extraction.get("facts", [])
             assert isinstance(window_facts, list)
             facts += len(window_facts)

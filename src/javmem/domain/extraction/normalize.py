@@ -39,10 +39,11 @@ from __future__ import annotations
 
 import re
 from collections import deque
-from collections.abc import Collection, Iterator, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from functools import lru_cache
+from types import MappingProxyType
 
 from javmem.domain.intake.packet.model import ROLE_BOT, Address, ChatSection, MailSection, Packet, PacketHeader
 from javmem.domain.intake.quotations import copy_form, copy_key
@@ -216,11 +217,43 @@ class NormalizedPacket:
     scope: Scope
     units: tuple[Unit, ...]
     attachment_notes: int = 0  # 附件小节有几句，不进窗口
-    kinds: dict[str, int] = field(default_factory=dict)  # 每种标签几句
+    kinds: Mapping[str, int] = field(default_factory=dict)  # 每种标签几句
+
+    def __post_init__(self) -> None:
+        """冻结标签统计，避免下游在窗口切分后悄悄修改 L1 结果。"""
+
+        object.__setattr__(self, "kinds", MappingProxyType(dict(self.kinds)))
 
     @property
     def packet_id(self) -> str:
         return self.header.packet_id
+
+    def invariant_errors(self) -> tuple[str, ...]:
+        """返回 L1 结果的结构性问题，供收件和测试在边界处执行检查。"""
+
+        errors: list[str] = []
+        sentence_ids: set[str] = set()
+        counts: dict[str, int] = {}
+        for unit in self.units:
+            if unit.packet_id != self.header.packet_id or unit.revision != self.header.revision:
+                errors.append(f"unit {unit.unit_id} 不属于当前包版本")
+            for line in unit.lines:
+                if line.sentence_id in sentence_ids:
+                    errors.append(f"句子编号重复：{line.sentence_id}")
+                sentence_ids.add(line.sentence_id)
+                if line.kind not in ALL_KINDS:
+                    errors.append(f"未知 L1 标签：{line.kind}")
+                counts[line.kind] = counts.get(line.kind, 0) + 1
+        if dict(self.kinds) != counts:
+            errors.append("kinds 统计与 units 中的标签数量不一致")
+        return tuple(errors)
+
+    def assert_valid(self) -> None:
+        """执行 L1 结果不变量检查。"""
+
+        errors = self.invariant_errors()
+        if errors:
+            raise ValueError("规整后的原文包不满足不变量：" + "；".join(errors))
 
 
 # ---------- 对话 ----------
@@ -2000,6 +2033,8 @@ def normalize(
     for unit in units:
         for line in unit.lines:
             kinds[line.kind] = kinds.get(line.kind, 0) + 1
-    return apply_quote_evidence(
+    result = apply_quote_evidence(
         NormalizedPacket(packet.header, Scope.of(packet.header), units, notes, kinds), quote_evidence
     )
+    result.assert_valid()
+    return result

@@ -206,12 +206,37 @@ class LedgerView:
         """挑事实的条件（看得到、没撤回）。所有查事实的地方都用它；J5.3 只在这里加它的条件：开了进图前检查的，不是待确认的
         要谁认过（judged_by），和进图的口子一样（javmem.application.extraction.precheck.view_condition）。"""
         conditions, params = self.scope_conditions(f"{fact}.scope_partitions", f"{fact}.scope_sensitive")
-        return [f"{fact}.withdrawn_at IS NULL", *conditions, *self._precheck(fact)], params
+        evidence, evidence_params = self._visible_evidence_condition("evidence", "fact_id", fact)
+        return [f"{fact}.withdrawn_at IS NULL", evidence, *conditions, *self._precheck(fact)], [
+            *evidence_params,
+            *params,
+        ]
 
     def relation_conditions(self, relation: str = "r") -> tuple[list[str], list[object]]:
         """挑关系的条件（看得到、没撤回）。所有查关系的地方都用它；J5.3 只在这里加它的条件（和事实一样）。"""
         conditions, params = self.scope_conditions(f"{relation}.scope_partitions", f"{relation}.scope_sensitive")
-        return [f"{relation}.withdrawn_at IS NULL", *conditions, *self._precheck(relation)], params
+        evidence, evidence_params = self._visible_evidence_condition("relation_evidence", "relation_id", relation)
+        return [f"{relation}.withdrawn_at IS NULL", evidence, *conditions, *self._precheck(relation)], [
+            *evidence_params,
+            *params,
+        ]
+
+    def _visible_evidence_condition(self, table: str, item_column: str, item_alias: str) -> tuple[str, list[object]]:
+        """要求记忆项至少有一条当前身份可见、原文未撤回的证据。
+
+        事实和关系由写账事务产生，正常情况下都会有证据。这个条件是读侧的最后一道保护，
+        用来隔离历史损坏数据、主图残留节点和人工导入的无证据记录，避免它们进入回答。
+        """
+
+        packet_conditions, packet_params = self.packet_conditions("p")
+        return (
+            f"EXISTS (SELECT 1 FROM {table} AS v"
+            " JOIN raw_sentences AS s ON s.sentence_id = v.sentence_id AND s.revision = v.revision"
+            " JOIN packets AS p ON p.packet_id = s.packet_id AND p.revision = s.revision"
+            f" WHERE v.{item_column} = {item_alias}.{item_column}"
+            f" AND s.withdrawn_at IS NULL AND {' AND '.join(packet_conditions)})",
+            packet_params,
+        )
 
     def _precheck(self, alias: str) -> list[str]:
         """进图前检查（J5.3，JAVMEM_PRECHECK=on）的条件；没开的一条都不加，和以前一字不差。"""

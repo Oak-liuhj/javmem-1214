@@ -82,6 +82,8 @@ from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from javmem.domain.extraction.contracts import ExtractionPayload
+from javmem.domain.extraction.states import FailureReason
 from javmem.infrastructure.models.llm import Usage
 from javmem.shared.runtime.config import ConfigError
 
@@ -113,7 +115,7 @@ class Doomed:
 
 STORE_FILE = "l3.db"
 # 重调多半还是一样的失败：输出被截断、模型拒绝回答、窗口太长、内容被接口挡了、重试过还是格式错
-PERMANENT_FAILURES = frozenset({"length", "refusal", "too_long", "content_rejected", "format_error"})
+PERMANENT_FAILURES = frozenset(reason.value for reason in FailureReason)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS results (
@@ -699,11 +701,18 @@ class ResultStore:
                 ),
             )
 
-    def save_extraction(self, window_id: str, cache_key: str, extraction: Mapping[str, object]) -> None:
+    def save_extraction(
+        self, window_id: str, cache_key: str, extraction: Mapping[str, object] | ExtractionPayload
+    ) -> None:
+        """保存已将引用换成原文句子编号的抽取结果。"""
+
+        payload = extraction.as_dict() if isinstance(extraction, ExtractionPayload) else dict(extraction)
+        if payload.get("window_id") != window_id:
+            raise ValueError(f"抽取结果窗口编号不匹配：期望 {window_id!r}")
         with self._lock:
             self._conn.execute(
                 "UPDATE windows SET extraction = ? WHERE window_id = ? AND cache_key = ?",
-                (json.dumps(extraction, ensure_ascii=False), window_id, cache_key),
+                (json.dumps(payload, ensure_ascii=False), window_id, cache_key),
             )
 
     def record_call(self, row: Mapping[str, object]) -> None:
@@ -1032,13 +1041,15 @@ class ResultStore:
             rows = self._conn.execute("SELECT * FROM calls ORDER BY call_id").fetchall()
         return [row for row in rows if cache_keys is None or row["cache_key"] in cache_keys]
 
-    def extraction(self, window_id: str, cache_key: str) -> dict[str, object] | None:
-        """这个窗口换成原文句子编号的结果。"""
+    def extraction(self, window_id: str, cache_key: str) -> ExtractionPayload | None:
+        """读取并校验这个窗口换成原文句子编号的结果。"""
         with self._lock:
             row = self._conn.execute(
                 "SELECT extraction FROM windows WHERE window_id = ? AND cache_key = ?", (window_id, cache_key)
             ).fetchone()
-        return json.loads(row["extraction"]) if row is not None and row["extraction"] is not None else None
+        if row is None or row["extraction"] is None:
+            return None
+        return ExtractionPayload.from_mapping(json.loads(row["extraction"]), expected_window_id=window_id)
 
     def windows(self) -> Iterator[sqlite3.Row]:
         with self._lock:

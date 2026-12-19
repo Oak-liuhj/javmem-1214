@@ -44,20 +44,18 @@ from typing import TypedDict, cast
 
 from javmem.application.extraction import precheck
 from javmem.application.extraction.extract import ExtractOptions
-from javmem.application.extraction.relcheck import DECIDED_BY as RELATION_DECIDED_BY
-from javmem.application.extraction.relcheck import RULES as RELATION_RULES
 from javmem.application.extraction.relcheck import RelationCheck
 from javmem.application.extraction.reljudge import write_audit
 from javmem.application.extraction.verify import (
     L4_VERSION,
     NO_RECHECK,
     NOT_SENT,
-    RULES,
     Checked,
     FactCheck,
     Proof,
     sentence_times,
 )
+from javmem.application.extraction.writing.contracts import WindowWriteRequest
 from javmem.application.extraction.writing.embeddings import fill_vectors as fill_vectors
 from javmem.application.extraction.writing.embeddings import missing_vectors as missing_vectors
 from javmem.application.extraction.writing.entities import EntityResolver
@@ -76,6 +74,7 @@ from javmem.application.extraction.writing.records import (
 from javmem.application.extraction.writing.relation_evidence import PreparedRelation, RelationEvidence
 from javmem.application.extraction.writing.relation_evidence import proof_order as _proof_order
 from javmem.application.extraction.writing.relations import RelationRewrite
+from javmem.application.extraction.writing.rules import LEXICON_RULE, RuleRegistry, ledger_lexicon, register_lexicon  # noqa: F401
 from javmem.application.extraction.writing.summary import ledger_summary as ledger_summary
 from javmem.domain.extraction.merge import (
     DIRECTIVE_PREFIX,
@@ -84,7 +83,6 @@ from javmem.domain.extraction.merge import (
     L5_VERSION,
     ONE_AT_A_TIME,
     OWNER_NAME,
-    RELATION_RULE_PREFIX,
     ClaimView,
     GroupFact,
     RelationClaimView,
@@ -107,6 +105,7 @@ from javmem.domain.extraction.normalize import Scope
 from javmem.domain.extraction.soft import rules as soft_rules
 from javmem.domain.extraction.soft import words as soft_words
 from javmem.domain.extraction.soft.cases import Case, OldItem
+from javmem.domain.extraction.states import ExtractionState, PacketState
 from javmem.domain.extraction.window import Window, WindowLine
 from javmem.domain.governance import answers, correct
 from javmem.domain.governance.review_policy import (
@@ -142,6 +141,7 @@ from javmem.infrastructure.models.embedding import (
     embed_all,
 )
 from javmem.infrastructure.storage.ledger import transaction
+from javmem.infrastructure.storage.ledger.invariants import assert_ledger_invariants
 from javmem.infrastructure.storage.raw_index import sentence_hash
 from javmem.infrastructure.storage.store import ResultStore
 from javmem.infrastructure.storage.vectors import VectorCache, text_sha256
@@ -169,45 +169,6 @@ def _judge_hold(relation: RelationCheck) -> str | None:
     if len(failures) == 1 and failures[0].rule == "C" and failures[0].code in JUDGE_HOLD:
         return failures[0].code
     return None
-
-
-L5_RULES = {
-    "L5-merge": "同一可见范围、主体、属性和值的说法合成一条事实，证据合在一起；值里数的标点留着；值只是一个金额或日期的按统一写法比",
-    "L5-supersede": "同一可见范围、主体、属性，值不同：按每一句，后说的替代先说的；同一时刻的、多值属性的、冻结的不替代；"
-    "外部内容后来说的不替代主人原话说的，进待确认（D204）",
-    "L5-entity": "实体按名字加类型对齐，对不上的按同一可见范围的别名，再按名字里拆出来的叫法、别名表里同组的名字，"
-    "对上几个的进待确认；泛称不建实体；别名表第二版的组对到标准名算出来的编号，不建实体的名字照泛称办，"
-    "按别名找到的候选里去掉记成不是同一个的",
-    # 关系（J4.4）：规则编号都以 RELATION_RULE_PREFIX 开头，打分认这几条看这本账是不是写关系的代码写的
-    f"{RELATION_RULE_PREFIX}-merge": "同一可见范围、主体、关系、客体（亲属还有具体说法）的说法合成一条关系，证据合在一起；"
-    "两头照事实的实体对齐；一头不建实体（泛称、一个字的名字、别名表里不建实体的）、两头对成同一个的进隔离表",
-    f"{RELATION_RULE_PREFIX}-segment": "中间写了结束的，后来又说起是另一段（D115、卡 3 的 D101）；后来说起的开始日子不晚于前一段的"
-    "结束，归那一段；说的是现在这一段开始以前就结束了的，另起一段；没写开始日子又说它结束了的，结束日子写法和已经结束的哪一段一样，"
-    "归那一段（J4.6）",
-    # J4.6 对话里纠正关系（D7；主人 11-17 选择卡定的五题）
-    f"{RELATION_RULE_PREFIX}-correction": "主人在对话里纠正记着的关系（原话、纠正词，软变化优先）：纠正掉的那一段记着是哪一句，原话"
-    "没写哪天的结束、开始日子空着；财务投资分区里的先挡住问主人，30 天没人管接着挡着；Bot 当场说错、主人紧接着纠正的不记"
-    "（R05；和主人的纠正给成同一处说它结束了的说法的，Bot 那句不算证据）；同一对人纠正成另一种亲属的旧的结束；抽取没抽出来、对得上唯一一条现行关系的问主人",
-}
-LEXICON_RULE = "L5-lexicon"  # 写账时用的别名表的指纹（版本那一列是指纹的前 16 位），巡检拿它和配置里的比
-
-
-def register_lexicon(conn: sqlite3.Connection, lexicon: Lexicon, now: str) -> None:
-    """记下写账时用的别名表（指纹的前 16 位，登记在规则表里）。同一份又用了一次，时间改成这一次的：巡检看最后一次。
-    不自己开事务。"""
-    conn.execute(
-        "INSERT INTO rules (rule_id, version, layer, from_questions, description, created_at) VALUES (?, ?, 'L5', '[]', ?, ?)"
-        " ON CONFLICT (rule_id, version) DO UPDATE SET created_at = excluded.created_at",
-        (LEXICON_RULE, lexicon.fingerprint[:16], "写账时用的别名表（人写的那份加合并记录）的指纹", now),
-    )
-
-
-def ledger_lexicon(conn: sqlite3.Connection) -> str | None:
-    """这本账最后一次写账时用的别名表的指纹（前 16 位）。没写过账的是 None。"""
-    row = conn.execute(
-        "SELECT version FROM rules WHERE rule_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1", (LEXICON_RULE,)
-    ).fetchone()
-    return str(row[0]) if row is not None else None
 
 
 class WriterOptions(TypedDict):
@@ -296,7 +257,11 @@ def _message_of(sentence_id: str) -> tuple[str, str, str] | None:
 
 
 class LedgerWriter:
-    """写一个库的账本。conn 是 ledger.open_ledger 打开的。register：登记规则（自己开一个事务）。"""
+    """写一个库的账本。
+
+    LedgerWriter 只协调一个窗口的事务。实体、证据、关系、隔离和规则登记分别由协作者处理，所有协作者
+    复用 ``conn``，并且不允许自行提交事务。
+    """
 
     def __init__(
         self,
@@ -310,6 +275,7 @@ class LedgerWriter:
         lexicon: Lexicon = EMPTY_LEXICON,
         strict_partitions: Collection[str] | None = None,
         precheck_on: bool | None = None,
+        validate_invariants: bool = True,
     ) -> None:
         """owner_names 是主人的名字的比对写法（merge.load_owner_names，D62）。checked_by 是核的方式：只用规则是
         L4_VERSION，加了模型复核是 recheck.checked_by(模型)；说法的 l4_version、隔离表的 rule_version 写它，
@@ -322,6 +288,7 @@ class LedgerWriter:
         self.conn = conn
         self.checked_by = checked_by
         self.precheck_on = precheck.enabled() if precheck_on is None else precheck_on
+        self.validate_invariants = validate_invariants
         self.owner_names = frozenset(owner_names)
         self.lexicon = lexicon
         self.strict_partitions = (
@@ -351,6 +318,7 @@ class LedgerWriter:
         # 有没有没处理的、进图前检查转人工的事实（J5.3）：关掉以后重写窗口，开着时留下的要清（审阅第 7 条；待确认表改了就作废）
         self._fact_holds_open: bool | None = None
         # 窗口是事务边界。各协作者复用同一连接，任何一步失败都与本窗口一起回滚。
+        self.rule_registry = RuleRegistry(conn)
         self.evidence = EvidenceRepository(conn)
         self.entities = EntityResolver(conn, lexicon, self.owner_names, self.stats, self.evidence)
         self.families = RelationFamilies(conn)
@@ -362,28 +330,7 @@ class LedgerWriter:
     # ---------- 规则表 ----------
 
     def _register_rules(self) -> None:
-        now = _now()
-        rows = [(rule, L4_VERSION, "L4", text) for rule, text in RULES.items()]
-        rows += [(rule, L5_VERSION, "L5", text) for rule, text in L5_RULES.items()]
-        with transaction(self.conn):
-            self.conn.executemany(
-                "INSERT OR IGNORE INTO rules (rule_id, version, layer, from_questions, description, created_at)"
-                " VALUES (?, ?, ?, '[]', ?, ?)",
-                [(*row, now) for row in rows],
-            )
-            # 关系的 R1 到 R6（J4.3，javmem.application.extraction.relcheck），带上谁定的（04 p8：规则记下谁定的）
-            self.conn.executemany(
-                "INSERT OR IGNORE INTO rules (rule_id, version, layer, from_questions, description, created_at, decided_by)"
-                " VALUES (?, ?, 'L4', '[]', ?, ?, ?)",
-                [(rule, L4_VERSION, text, now, RELATION_DECIDED_BY.get(rule)) for rule, text in RELATION_RULES.items()],
-            )
-            if self.precheck_on:  # 进图前检查（J5.3）：事实也照 C 判，另登记一行（版本是提示词 f1），关着的一行不多写
-                self.conn.execute(
-                    "INSERT OR IGNORE INTO rules (rule_id, version, layer, from_questions, description, created_at, decided_by)"
-                    " VALUES ('C', ?, 'L4', '[]', ?, ?, ?)",
-                    (precheck.FACT_PROMPT_VERSION, precheck.RULE_TEXT, now, precheck.RULE_DECIDED_BY),
-                )
-            register_lexicon(self.conn, self.lexicon, now)
+        self.rule_registry.register(lexicon=self.lexicon, precheck_on=self.precheck_on, now=_now())
 
     # ---------- 写之前：这个窗口可能用到哪些文字的向量 ----------
 
@@ -412,8 +359,10 @@ class LedgerWriter:
         窗口正文的包在取窗口以后换了版本或者撤回了，什么都不写，返回 False：收件已经清掉了旧版本写的东西，
         不能再写回去。
         """
-        check = item.check
+        request = WindowWriteRequest.create(item, vectors, tuple(done))
+        check = request.item.check
         assert check is not None
+        item = request.item
         window = item.window
         now = _now()
         with transaction(self.conn):
@@ -435,7 +384,7 @@ class LedgerWriter:
                 if hold is not None:
                     self.moved_facts.add((window.window_id, fact.index))
             identities |= self._relation_claims(item, keys, now)
-            self.refresh_facts(affected, vectors, ambiguous, now)
+            self.refresh_facts(affected, request.vectors, ambiguous, now)
             self.refresh_relations(identities, ambiguous, now)
             # D83：主人在对话里答了 Bot 问的哪一条待确认，认得出就照答的定。排在“抽取没抽出来的纠正”前面：回答那一句又是否定
             # 的（“对，改吧，他根本没负责过”），定完那一条已经结束了，不再对上它多问一条（第 2 段审阅第 3 条）
@@ -450,7 +399,10 @@ class LedgerWriter:
             if self.precheck_on:  # 进图前检查判事实的每一档、转人工的（J5.3）
                 precheck.write_audit(self.conn, item, now)
             self.drop_orphan_entities(touched | {entity_id for entity_id in keys.values() if entity_id is not None})
-            self._mark_done(done)
+            self._mark_done(request.done)
+            if self.validate_invariants:
+                # 在同一个事务中检查，任何违规都会随窗口一起回滚，避免留下半写入账本。
+                assert_ledger_invariants(self.conn, window_id=window.window_id)
         self.stats.windows += 1
         return True
 
@@ -477,9 +429,9 @@ class LedgerWriter:
         分两个事务的话，中间断了包已经 done、不会再写，旧窗口的说法就一直留着。"""
         for packet_id, revision in done:
             cursor = self.conn.execute(
-                "UPDATE packets SET extraction = 'done', extraction_note = NULL"
-                " WHERE packet_id = ? AND revision = ? AND state = 'current'",
-                (packet_id, revision),
+                f"UPDATE packets SET extraction = '{ExtractionState.DONE.value}', extraction_note = NULL"
+                " WHERE packet_id = ? AND revision = ? AND state = ?",
+                (packet_id, revision, PacketState.CURRENT.value),
             )
             if cursor.rowcount and self.batch_windows is not None:
                 self.stats.stale_claims += self.drop_stale_windows(packet_id, self.batch_windows)
@@ -488,8 +440,8 @@ class LedgerWriter:
     def _current(self, packet_id: str, revision: int) -> bool:
         return (
             self.conn.execute(
-                "SELECT 1 FROM packets WHERE packet_id = ? AND revision = ? AND state = 'current' AND withdrawn_at IS NULL",
-                (packet_id, revision),
+                "SELECT 1 FROM packets WHERE packet_id = ? AND revision = ? AND state = ? AND withdrawn_at IS NULL",
+                (packet_id, revision, PacketState.CURRENT.value),
             ).fetchone()
             is not None
         )

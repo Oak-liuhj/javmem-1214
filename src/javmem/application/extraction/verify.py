@@ -63,6 +63,7 @@ from typing import TYPE_CHECKING, cast
 
 from javmem.application.extraction.extract import PROMPT_VERSION, Model, prepare
 from javmem.application.extraction.render import RenderedWindow
+from javmem.domain.extraction.contracts import ExtractionPayload
 from javmem.domain.extraction.evidence import Occurred as Occurred
 from javmem.domain.extraction.evidence import fold as fold
 from javmem.domain.extraction.evidence import fold_map as fold_map
@@ -70,6 +71,7 @@ from javmem.domain.extraction.evidence import normalize_quantity
 from javmem.domain.extraction.evidence import parse_occurred as parse_occurred
 from javmem.domain.extraction.evidence import soft as soft
 from javmem.domain.extraction.normalize import QUOTED_ONLY, Scope
+from javmem.domain.extraction.states import MemoryStatus
 from javmem.domain.extraction.time_evidence import COARSER_PRECISION as COARSER_PRECISION
 from javmem.domain.extraction.time_evidence import Times as Times
 from javmem.domain.extraction.time_evidence import date_matches, days_of, fits_time, mask_dates, strip_times
@@ -111,8 +113,8 @@ RULES: dict[str, str] = {
 }
 RULE_ORDER = tuple(RULES)
 
-VERIFIED = "verified"
-INFERRED = "inferred"
+VERIFIED = MemoryStatus.VERIFIED.value
+INFERRED = MemoryStatus.INFERRED.value
 
 # ---------- 比对用的写法 ----------
 
@@ -1706,7 +1708,7 @@ def check_fact(
 def verify_window(
     window: Window,
     rendered: RenderedWindow,
-    extraction: Mapping[str, object],
+    extraction: Mapping[str, object] | ExtractionPayload,
     *,
     lexicon: Lexicon = EMPTY_LEXICON,
     owner_names: Collection[str] = (),
@@ -1717,12 +1719,20 @@ def verify_window(
         check_relations,  # relcheck 借这里的比对、日子换算，放在这里引免得互相引
     )
 
+    if isinstance(extraction, ExtractionPayload):
+        payload = extraction
+    else:
+        # 旧的内存调用方只传实体、事实和关系。持久化结果必须带 window_id，
+        # 这里仅为仍在使用的内存调用补上当前窗口，已有编号仍然要严格比对。
+        legacy_data = dict(extraction)
+        legacy_data.setdefault("window_id", window.window_id)
+        payload = ExtractionPayload.from_mapping(legacy_data, expected_window_id=window.window_id)
+    data = payload.as_dict()
     refs = _refs(window, rendered)
     entities: dict[str, Mapping[str, object]] = {}
     kept: list[Mapping[str, object]] = []
     bad: list[tuple[Mapping[str, object], Finding]] = []
-    raw_entities = extraction.get("entities")
-    for entity in raw_entities if isinstance(raw_entities, list) else []:
+    for entity in payload.entities:
         if not isinstance(entity, Mapping) or not isinstance(entity.get("key"), str):
             bad.append(
                 (entity if isinstance(entity, Mapping) else {"entity": str(entity)[:0]}, Finding("L3", "bad_shape"))
@@ -1750,13 +1760,12 @@ def verify_window(
     ]
     extras += sorted({block.speaker for block in window.blocks}) + [window.source]
     context = _window_facts(refs, [extra for extra in extras if extra])
-    raw_facts = extraction.get("facts")
     facts = [
         check_fact(index, fact, refs, entities, context)
-        for index, fact in enumerate(raw_facts if isinstance(raw_facts, list) else [])
+        for index, fact in enumerate(payload.facts)
         if isinstance(fact, Mapping)
     ]
-    relations = check_relations(window, rendered, extraction, refs, entities, lexicon=lexicon, owner_names=owner_names)
+    relations = check_relations(window, rendered, data, refs, entities, lexicon=lexicon, owner_names=owner_names)
     return WindowCheck(window.window_id, window.scope, facts, kept, bad, relations)
 
 
@@ -1818,7 +1827,7 @@ class Checked:
     window: Window
     rendered: RenderedWindow
     cache_key: str
-    extraction: Mapping[str, object] | None
+    extraction: Mapping[str, object] | ExtractionPayload | None
     check: WindowCheck | None
     skipped: str | None = None
     error: str | None = None  # skipped 是 ERROR 时：异常的类型名，不带内容

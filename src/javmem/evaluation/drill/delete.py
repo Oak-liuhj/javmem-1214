@@ -766,7 +766,39 @@ def _leaks(text: str, before: Before) -> dict[str, int]:
     }
 
 
-def probe_queries(before: Before, settings: Settings, *, today: date) -> dict[str, Any]:
+def _residual_ledger_ids(before: Before, settings: Settings, library: str) -> int:
+    """删除演练的补充探针：查询会主动隐藏无证据残留，因此单独检查只出自目标包的派生编号。"""
+
+    fact_ids = sorted(before.facts_only)
+    relation_ids = sorted(before.relations_only)
+    if not fact_ids and not relation_ids:
+        return 0
+    conn = _ro(settings.library(library).db_path)
+    try:
+        total = 0
+        if fact_ids:
+            total += int(
+                conn.execute(f"SELECT count(*) FROM facts WHERE fact_id IN ({_marks(fact_ids)})", fact_ids).fetchone()[0]
+            )
+        if relation_ids:
+            total += int(
+                conn.execute(
+                    f"SELECT count(*) FROM relations WHERE relation_id IN ({_marks(relation_ids)})", relation_ids
+                ).fetchone()[0]
+            )
+        return total
+    finally:
+        conn.close()
+
+
+def probe_queries(
+    before: Before,
+    settings: Settings,
+    *,
+    today: date,
+    library: str = "prod",
+    detect_ledger_residue: bool = False,
+) -> dict[str, Any]:
     """拿样本句、名字、它碰到的实体问一遍五个工具（看得到全部的身份）。回 {calls, skipped, errors, leaks, by_tool}：
     leaks 是回来的结果里这个包的出处、样本句、名字一共几处。演练自己问的不记进问答日志（D244 ③）：拷贝里的日志只核不加。"""
     from javmem.application.query.tools import RELATION_TYPES, call_tool
@@ -820,6 +852,8 @@ def probe_queries(before: Before, settings: Settings, *, today: date) -> dict[st
             out["leaks"][key] += value
     if "error_kinds" in out:
         out["error_kinds"] = dict(out["error_kinds"])
+    if detect_ledger_residue:
+        out["residual_ledger_ids"] = _residual_ledger_ids(before, settings, library)
     return out
 
 
@@ -1063,6 +1097,7 @@ LABELS = {
     "rows_pointing": "查回来的东西指着它的行",
     "rows_asking": "问话里碰上它的名字、样本句的行",
     "query_log": "问答日志里（问话）",
+    "residual_ledger_ids": "查询前检查到的账本残留编号",
 }
 
 
@@ -1072,6 +1107,8 @@ def _query_layer(before: Before, after: Mapping[str, Any]) -> Layer:
     layer.counts.update(calls=after["calls"], before=sum(found["leaks"].values()), skipped=after["skipped"])
     for key, value in after["leaks"].items():
         _bad(layer, key, int(value))
+    if after.get("residual_ledger_ids"):
+        _bad(layer, "residual_ledger_ids", int(after["residual_ledger_ids"]))
     if after["errors"]:
         _bad(layer, "errors", int(after["errors"]))
         layer.notes.append(f"有 {after['errors']} 问没问成（{after.get('error_kinds')}）")
@@ -1494,7 +1531,7 @@ def check_stage(
             if rel == "l3/l3.db":
                 refs = {table: counts[ref_needle] for table, counts in scan_tables(path, [ref_needle]).items()}
     with quiet(plan.log):
-        asked = probe_queries(before, settings, today=today)
+        asked = probe_queries(before, settings, today=today, library=plan.library, detect_ledger_residue=True)
     logs = query_logs(plan.data, settings)
     layers = {
         "query": _query_layer(before, asked),

@@ -581,3 +581,20 @@ def test_merge_default_puts_graph_hits_first() -> None:
 def test_the_hook_is_off_while_the_graph_is_not_set_up(qworld: World) -> None:
     """J5.4 接上以后：这本账没接上图、没设图的密码，照旧回 None（检索器那一边的测试在 test_graph_search.py）。"""
     assert graphhook.open_searcher(qworld.settings, "prod") is None
+
+
+def test_memory_search_drops_a_fact_without_visible_evidence(qworld: World, plugged) -> None:
+    """无原文证据的人工或残留记录不能成为记忆检索结果。"""
+    fact_id = "F999999999999noevidence"
+    qworld.execute(
+        "INSERT INTO facts (fact_id, content, status, scope_partitions, scope_sensitive, created_at, updated_at)"
+        " VALUES (?, ?, 'verified', '[\"business\"]', '[]', '2026-11-01T00:00:00+08:00', '2026-11-01T00:00:00+08:00')",
+        fact_id,
+        "无证据的人工事实",
+    )
+    plugged([Hit("fact", fact_id, 100.0)])
+
+    answer = search(qworld, query="无证据的人工事实")
+
+    assert answer["result"] == "none"
+    assert answer["items"] == []

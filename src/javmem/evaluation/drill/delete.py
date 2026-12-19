@@ -778,7 +778,9 @@ def _residual_ledger_ids(before: Before, settings: Settings, library: str) -> in
         total = 0
         if fact_ids:
             total += int(
-                conn.execute(f"SELECT count(*) FROM facts WHERE fact_id IN ({_marks(fact_ids)})", fact_ids).fetchone()[0]
+                conn.execute(f"SELECT count(*) FROM facts WHERE fact_id IN ({_marks(fact_ids)})", fact_ids).fetchone()[
+                    0
+                ]
             )
         if relation_ids:
             total += int(

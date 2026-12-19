@@ -69,7 +69,9 @@ class ExtractionPayload(Mapping[str, object]):
 
         result = dict(self._data)
         for name in ("entities", "facts", "relations"):
-            result[name] = [dict(item) if isinstance(item, Mapping) else item for item in cast(tuple[object, ...], self._data[name])]
+            result[name] = [
+                dict(item) if isinstance(item, Mapping) else item for item in cast(tuple[object, ...], self._data[name])
+            ]
         return result
 
     def __getitem__(self, key: str) -> object:

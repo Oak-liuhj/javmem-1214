@@ -75,6 +75,10 @@ def fill_norm(conn: sqlite3.Connection) -> int:
 
 
 ANYONE = "\n"  # 记录里“不分是谁说的”：人名里没有换行，撞不上真的说话人
+# 撤回记录的 cause 记它的：批注跨来源挪了格、删了重写（隔轮撤回，D482、D496、D500），旧包那一份撤下来，主人这一批别处还说着。不算点名撤回，不记 Bot 比对的
+# 指纹（Bot 以后原样复述不挡）；别的包里引用它的行不跟着标，也不当跟着别的包标上的引用放回来；不是哪个包、哪条事实的编号，解除撤回哪个
+# 包都不会放它。可那条批注是删了、挪走的，它带的附件跟点名撤回一样一起撤（javmem.pipeline.normalize._with_attachments）
+MOVED_CAUSE = "moved"
 
 
 def _fingerprint(speaker: str, text: str) -> str:
@@ -152,17 +156,20 @@ def _renamed(conn: sqlite3.Connection, packet_id: str, sentences: Collection[Sen
     """点名撤回过的话，这个包的新一版里换了说话人、写法稍微动了的（标点、空白、加个 [语音]，javmem.raw.said）：(哪封信, 新的指纹) → 什么时候
     撤回的。同一个包、同一封信里，原来撤回了的那句话，照原样的少了几处，别的地方一样的话就是它；原来就有别人说过一样的、没撤回的，不动。记录
     补上新的写法，以后再换版本、整本重建都认得出；新一版里整句没了、也没有别人还说着的，补一条不分是谁说的（ANYONE），哪一版又带回来也认得
-    出。跟着别的包标上的（cause 不是空的：引用行，Bot 又说了一遍挡下的）不跟着走，收件时照新的说话人再认。"""
-    named = {(row["message_id"], row["sentence_hash"]): row["withdrawn_at"] for row in records if row["cause"] is None}
-    if not named:
+    出。挪走撤的（MOVED_CAUSE：批注挪了格、删了重写，D496、D500）也跟着走，补的记录照旧记 moved（不挡 Bot 复述）：它是照撤回记录导进来的，
+    收件时认不出来（D500 复审 B：整本重建带补包改了说话人，原来停在核撤回那一步）。同一句点名撤回的、挪走撤的都有，照点名撤回。跟着别的包
+    标上的（cause 是包号、事实：引用行，Bot 又说了一遍挡下的）不跟着走，收件时照新的说话人再认。"""
+    carried = {(row["message_id"], row["sentence_hash"]): (row["withdrawn_at"], row["cause"]) for row in records
+               if row["cause"] is None or row["cause"] == MOVED_CAUSE}
+    if not carried:
         return {}
 
-    def stamp(mail: str, speaker: str, text: str) -> str | None:
+    def stamp(mail: str, speaker: str, text: str) -> tuple[str, str | None] | None:
         digest = _fingerprint(speaker, text)
-        return named.get((mail, digest)) or named.get(("", digest))
+        return carried.get((mail, digest)) or carried.get(("", digest))
 
     gone: Counter[tuple[str, str]] = Counter()  # (哪封信, 归一以后的话) → 撤回了几处，新一版里找着一处减一处
-    stamps: dict[tuple[str, str], str] = {}
+    stamps: dict[tuple[str, str], tuple[str, str | None]] = {}  # → (什么时候撤回的, 原因：点名撤回的是空的，挪走撤的是 moved)
     kept: set[tuple[str, str, str]] = set()  # 没撤回的 (哪封信, 归一以后的话, 谁说的)
     for mail, text, speaker, withdrawn_at in conn.execute(
         "SELECT coalesce(message_id, ''), text, speaker, withdrawn_at FROM raw_sentences WHERE packet_id = ? AND quoted = 0", (packet_id,)
@@ -172,7 +179,8 @@ def _renamed(conn: sqlite3.Connection, packet_id: str, sentences: Collection[Sen
             kept.add((*where, speaker))
         elif (found := stamp(mail, speaker, text)) is not None:
             gone[where] += 1
-            stamps[where] = found
+            if where not in stamps or stamps[where][1] is not None:  # 点名撤回的先于挪走撤的
+                stamps[where] = found
     renamed: dict[tuple[str, str], set[tuple[str, str]]] = {}  # (哪封信, 归一以后的话) → 新的 (谁说的, 原话)
     still: set[tuple[str, str]] = set()  # 别人说的、没撤回的那一句还在
     for sentence in sentences:
@@ -195,18 +203,18 @@ def _renamed(conn: sqlite3.Connection, packet_id: str, sentences: Collection[Sen
         for speaker, text in sorted(renamed.get(where) or (set() if where in still else {(ANYONE, where[1])}))
     }
     conn.executemany(
-        "INSERT INTO withdrawn_sentences (packet_id, message_id, sentence_hash, withdrawn_at, cause) VALUES (?, ?, ?, ?, NULL)"
-        " ON CONFLICT (packet_id, message_id, sentence_hash) DO UPDATE SET cause = NULL",
-        [(packet_id, mail, digest, when) for (mail, digest), when in added.items()],
+        "INSERT INTO withdrawn_sentences (packet_id, message_id, sentence_hash, withdrawn_at, cause) VALUES (?, ?, ?, ?, ?)"
+        " ON CONFLICT (packet_id, message_id, sentence_hash) DO UPDATE SET cause = CASE WHEN excluded.cause IS NULL THEN NULL ELSE cause END",
+        [(packet_id, mail, digest, when, cause) for (mail, digest), (when, cause) in added.items()],
     )
-    return added
+    return {key: when for key, (when, _) in added.items()}
 
 
 def replace_packet_sentences(conn: sqlite3.Connection, packet: Packet) -> int:
     """把这个包的原文索引换成这一版的，返回有几行。要在调用方的事务里跑。
 
-    单条撤回的内容不会因为替换又回来：按 withdrawn_sentences 的记录，新版本里的这些句子也标上（邮件只标同一封信的）。点名撤回的，
-    说话人变了、标点空白动了也照样算（_renamed）。
+    单条撤回的内容不会因为替换又回来：按 withdrawn_sentences 的记录，新版本里的这些句子也标上（邮件只标同一封信的）。点名撤回的、
+    挪走撤的，说话人变了、标点空白动了也照样算（_renamed）。
     """
     header = packet.header
     records = conn.execute(

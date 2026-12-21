@@ -230,6 +230,35 @@ def test_m4_gave_up_busy_says_how_many_tries_and_how_long(tmp_path: Path, fixed:
     assert "试了 9 回" in "\n".join(describe(found))
 
 
+def test_query_service_exit_3_is_said_as_not_started_not_yielded(tmp_path: Path, fixed: Path) -> None:
+    """12-18 重启后常驻查询程序口开不了、退出码 3，status 说成“让开了：一直有别的拿着锁”，把人带偏。常驻查询程序的 3 是它自己
+    起不来（javmem.query.service.main）：照实说起不来、口开不了，叫人看它的日志；不说让开、不说锁，也不说启动脚本没起来。
+    别的那几条的 3 照旧说让开了（上面两条钉着）。"""
+    log_dir = tmp_path / "sched"
+    _record(log_dir, installed_at="2031-03-01T12:00:00+08:00", user=USER, source=MINE, tasks=[{
+        "name": "query-service", "when": ["登录时（等 2 分钟）"], "triggers": [{"kind": "logon", "at": None, "day": None,
+                                                                          "delay_minutes": 2}],
+        "command": ["query-service"], "timeout_minutes": 0, "busy_retry_minutes": 0, "execute": "pythonw.exe", "arguments": "a"}])
+    run = {"started_at": "2031-03-05T13:25:00+08:00", "finished_at": "2031-03-05T13:25:11+08:00", "running": False,
+           "exit": 3, "tries": 1, "busy_tries": 1, "waited_seconds": 0.0, "log": "qs.log"}
+    (log_dir / "status.json").write_bytes(json.dumps({"format": runlog.STATUS_FORMAT, "tasks": {"query-service": run}}).encode("utf-8"))
+
+    class Fake:
+        def list(self, folder: str) -> list[OsTask]:
+            return [OsTask("query-service", True, "ready", MINE, "", "pythonw.exe", "a",
+                           datetime(2031, 3, 5, 13, 25, 0, tzinfo=SHANGHAI), 3, None)]
+
+    found = gather(log_dir, scheduler=Fake(), folder=None, now=datetime(2031, 3, 5, 14, 0, tzinfo=SHANGHAI))  # type: ignore[arg-type]
+    problems = found["problems"]
+    assert len(problems) == 1, problems  # type: ignore[arg-type]
+    assert "起不来" in problems[0] and "口开不了" in problems[0] and "qs.log" in problems[0]  # type: ignore[index]
+    assert "query-service.log" in problems[0]  # type: ignore[index]
+    for wrong in ("让开", "拿着锁", "启动脚本没起来"):
+        assert wrong not in problems[0], wrong  # type: ignore[index]
+    text = "\n".join(describe(found))
+    assert "退出码 3（起不来：口开不了）" in text and "让开" not in text
+
+
 def test_m4_tried_again_and_done_is_fine(tmp_path: Path, fixed: Path) -> None:
     run = {"started_at": "2031-03-05T06:30:00+08:00", "finished_at": "2031-03-05T08:00:00+08:00", "running": False,
            "exit": 0, "tries": 3, "busy_tries": 2, "waited_seconds": 180.0, "log": "r.log"}

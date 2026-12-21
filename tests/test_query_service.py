@@ -16,7 +16,7 @@ import threading
 import time
 from collections.abc import Iterator
 from dataclasses import replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 from helpers import REPO_ROOT, World, as_json, needs_ops
@@ -30,6 +30,8 @@ KEY = ("made-up-key-for-tests-only-" * 3)[:64]  # 跟 --make-key 生成的一个
 OWN = "S-1-5-21-2031-0307-0001-1001"  # 编的账户
 WAKE_CHAIN = ["python.exe", "qodercli-wake.exe", "qoderwake.exe"]
 GROK_CHAIN = ["python.exe", "powershell.exe", "grok bot.exe"]
+# JavBot（OpenMausBot）开机自启起来、机器人跑 Codex 起的连接器（D400；12-18 那回从终端起的多了 claude.exe，这里不靠它）
+JAVBOT_CHAIN = ["python.exe", "python.exe", "codex.exe", "node.exe", "openmausbot.exe", "openmausbot.exe", "explorer.exe"]
 UUID = "00000000-0000-4000-8000-0000000000a1"  # 编的 Grok 对话编号
 ALLOW = {"startup": "Q:\\javmem\\bin\\javmem-prod.ps1", "allowed": [], "grok_bots": {UUID: "desk-bot"},
          "wake": ["desk-bot", "books-bot", "owner-console"]}
@@ -330,6 +332,38 @@ def test_grok_and_qbot_callers_must_be_on_the_list(qworld: World) -> None:
         one.stop()
 
 
+def test_javbot_callers_use_their_own_list_and_never_the_wake_list(qworld: World) -> None:
+    """D400：JavBot（OpenMausBot）来的照 ask.json 的 javbot 一栏，不看 wake 那一栏；说自己是别处来的对不上；链上同时有 Grok
+    的，算 JavBot。javbot 一栏没写的当空名单，一律拒（403，不像 wake 没写那样 503 走老路）；写坏了的当配置不全（503），客户端那头
+    名单读不了也拒（ops/tests/test_javmem_serve.py 钉着）。"""
+    one = Running(qworld, JAVBOT_CHAIN, allow={**ALLOW, "javbot": ["books-bot"]})
+    try:
+        assert one.ask({**GOOD, "via": "javbot", "caller": "books-bot"})[0] == 200
+        assert one.ask({**GOOD, "via": "javbot"}) == (403, {"refused": "not_allowed"})  # desk-bot 在 wake、Grok 的名单上，不在这一栏
+        for via in ("wake", "grok", "qbot"):
+            assert one.ask({**GOOD, "via": via, "caller": "books-bot"}) == (403, {"refused": "origin_mismatch"})
+        assert refused_rows(qworld)[-1]["via"] == "qbot"
+        one.allow_file.write_text(json.dumps(ALLOW), encoding="utf-8")  # 没写 javbot 这一栏
+        assert one.ask({**GOOD, "via": "javbot", "caller": "books-bot"}) == (403, {"refused": "not_allowed"})
+        row = refused_rows(qworld)[-1]
+        assert (row["reason"], row["via"], row["identity"]) == ("not_allowed", "javbot", "books-bot")
+        assert row["chain"] == JAVBOT_CHAIN
+        one.allow_file.write_text(json.dumps({**ALLOW, "javbot": "books-bot"}), encoding="utf-8")
+        assert one.ask({**GOOD, "via": "javbot", "caller": "books-bot"}) == (503, {"unavailable": "allow_list"})
+        one.allow_file.write_text(json.dumps({**ALLOW, "javbot": ["books-bot"]}), encoding="utf-8")
+        one.chain = ["python.exe", "openmausbot.exe", "grok bot.exe"]  # 两样都有：算 JavBot
+        assert one.ask({**GOOD, "via": "grok"}) == (403, {"refused": "origin_mismatch"})
+        assert one.ask({**GOOD, "via": "javbot", "caller": "books-bot"})[0] == 200
+    finally:
+        one.stop()
+    one = Running(qworld, WAKE_CHAIN, allow={**ALLOW, "javbot": ["books-bot"]})
+    try:  # Wake 来的照旧只看 wake 那一栏
+        assert one.ask({**GOOD, "via": "javbot", "caller": "books-bot"}) == (403, {"refused": "origin_mismatch"})
+        assert one.ask(GOOD)[0] == 200
+    finally:
+        one.stop()
+
+
 def test_a_missing_wake_list_or_a_broken_allow_list_means_the_client_takes_the_old_path(qworld: World) -> None:
     """名单没写全、读不了：不是身份的事，回 503，客户端走老路（审阅 12-14 第 4 条）。"""
     one = Running(qworld, allow={k: v for k, v in ALLOW.items() if k != "wake"})
@@ -456,7 +490,10 @@ def test_settings_from_env(tmp_path: Path) -> None:
     got = qs.ServiceSettings.from_env({"JAVMEM_QUERY_SERVICE_KEY_FILE": str(key), "JAVMEM_QUERY_SERVICE_ALLOW_FILE": str(allow)})
     assert (got.port, got.key_file, got.allow_file) == (qs.DEFAULT_PORT, key, allow)
     assert qs.AllowList(allow).current() == {peers.QBOT: frozenset(), peers.GROK: frozenset({"desk-bot"}),
-                                             peers.WAKE: frozenset({"desk-bot", "books-bot", "owner-console"})}
+                                             peers.WAKE: frozenset({"desk-bot", "books-bot", "owner-console"}),
+                                             peers.JAVBOT: frozenset()}  # 没写 javbot：空名单，谁都不给
+    allow.write_text(json.dumps({**ALLOW, "javbot": ["books-bot"]}), encoding="utf-8")
+    assert qs.AllowList(allow).current()[peers.JAVBOT] == frozenset({"books-bot"})
     for env in ({}, {"JAVMEM_QUERY_SERVICE_KEY_FILE": str(tmp_path / "missing")},
                 {"JAVMEM_QUERY_SERVICE_KEY_FILE": str(key), "JAVMEM_QUERY_SERVICE_PORT": "80"},
                 {"JAVMEM_QUERY_SERVICE_KEY_FILE": str(key), "JAVMEM_QUERY_SERVICE_ALLOW_FILE": str(tmp_path / "missing.json")}):
@@ -468,8 +505,119 @@ def test_settings_from_env(tmp_path: Path) -> None:
 
 
 def test_the_default_port_is_below_the_dynamic_range() -> None:
-    """审阅 12-14 第 10 条：49152 以上是 Windows 随手分配、开机时还会被保留一段段的；口放在它下面。"""
-    assert 1024 < qs.DEFAULT_PORT < 49152
+    """审阅 12-14 第 10 条：49152 以上是 Windows 随手分配、开机时还会被保留一段段的；口放在它下面。12-18：WSL（镜像联网）开机时
+    在 Windows 这边整段占走 Linux 随手分配的那一段（ip_local_port_range，从 32768 起；那回是 44620–48715），原来的 47611 正在里面，
+    重启后起不来。默认放到 32768 以下，跟正式库换上的 17611 一样。"""
+    assert 1024 < qs.DEFAULT_PORT < 32768
+    assert not 44620 <= qs.DEFAULT_PORT <= 48715
+    assert qs.DEFAULT_PORT == 17611
+
+
+def _service_env(qworld: World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    key = tmp_path / "query-service.key"
+    key.write_text(KEY, encoding="utf-8")
+    s = qworld.settings
+    for name, value in {"JAVMEM_DATA_DIR": str(s.data_dir), "JAVMEM_SOURCES_FILE": str(s.sources_file),
+                        "JAVMEM_ACCESS_FILE": str(s.access_file), "JAVMEM_QUERY_SERVICE_KEY_FILE": str(key),
+                        "JAVMEM_QUERY_SERVICE_PORT": str(free_port())}.items():
+        monkeypatch.setenv(name, value)
+
+
+def _cannot_bind(monkeypatch: pytest.MonkeyPatch, error: OSError, listening: object) -> list[float]:
+    """绑不上：make_server 一直抛 error；口上谁在听照 listening（第一回问是看有没有通配地址的，只给它空的）。回等过的那几回。"""
+    calls = {"n": 0}
+
+    def listeners(port: int) -> object:
+        calls["n"] += 1
+        return [] if calls["n"] == 1 else listening
+
+    def refuse(service: object) -> object:
+        raise error
+
+    slept: list[float] = []
+    monkeypatch.setattr(peers, "listeners", listeners)
+    monkeypatch.setattr(peers, "process_image", lambda pid: "C:\\编的\\python.exe" if pid == 4242 else None)
+    monkeypatch.setattr(qs, "make_server", refuse)
+    monkeypatch.setattr(qs.time, "sleep", slept.append)
+    return slept
+
+
+def _not_started_row(qworld: World) -> dict[str, object]:
+    rows = [json.loads(line) for line in (qworld.data / qs.LOG_FILE).read_text(encoding="utf-8").splitlines()]
+    assert rows[-1]["kind"] == "not_started"
+    return rows[-1]
+
+
+def test_a_port_someone_listens_on_says_who(qworld: World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                            capsys: pytest.CaptureFixture[str]) -> None:
+    """12-18：口开不了时原来只说“多半另一个已经开着”。有程序在听的，报是哪个进程（进程号、程序名），记进日志 port_in_use。"""
+    _service_env(qworld, monkeypatch, tmp_path)
+    slept = _cannot_bind(monkeypatch, OSError(10048, "在用"), [("127.0.0.1", 4242), ("127.0.0.1", 977)])
+    try:
+        assert qs.main([]) == 3
+    finally:
+        segment.share_base(False)
+    said = capsys.readouterr().err
+    assert "已经有进程在听" in said and "4242（python.exe）" in said and "977" in said and "多半另一个常驻查询程序已经开着" in said
+    assert "WSL" not in said and len(slept) == 9  # 上一个刚停、口还没放：照旧等着再绑
+    row = _not_started_row(qworld)
+    assert row["reason"] == "port_in_use" and row["pids"] == [977, 4242]
+
+
+def test_the_program_name_is_read_by_windows_rules_whatever_path_the_machine_uses(monkeypatch: pytest.MonkeyPatch) -> None:
+    """12-19 PR #14 的 Linux CI：程序名拿本机的 Path 取，Linux 的 Path 不认反斜杠，报成“4242（C:\\编的\\python.exe）”。
+    程序文件是 Windows 给的路径（QueryFullProcessImageNameW），照 Windows 的规矩取名字；这里把 Path 换成 Linux 那种来模拟。"""
+    monkeypatch.setattr(qs, "Path", PurePosixPath)
+    monkeypatch.setattr(peers, "listeners", lambda port: [("127.0.0.1", 4242)])
+    monkeypatch.setattr(peers, "process_image", lambda pid: "C:\\编的\\python.exe")
+    reason, said, _ = qs.port_trouble(qs.DEFAULT_PORT, OSError(10048, "在用"))
+    assert reason == "port_in_use" and "4242（python.exe）" in said and "编的" not in said
+
+
+def test_a_port_nobody_listens_on_says_it_was_taken_by_the_system_or_wsl(qworld: World, monkeypatch: pytest.MonkeyPatch,
+                                                                         tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """12-18 那回：WSL 开机占走了那一段，口上没有谁在听，却绑不上，原来说“多半另一个已经开着”把人带偏。现在说多半被系统或 WSL
+    划走了，叫人看保留的口段，或者换口；不说另一个开着。"""
+    _service_env(qworld, monkeypatch, tmp_path)
+    _cannot_bind(monkeypatch, OSError(10048, "在用"), [])
+    try:
+        assert qs.main([]) == 3
+    finally:
+        segment.share_base(False)
+    said = capsys.readouterr().err
+    assert "没有谁在听" in said and "WSL" in said and "excludedportrange" in said and "JAVMEM_QUERY_SERVICE_PORT" in said
+    assert "另一个" not in said
+    assert _not_started_row(qworld)["reason"] == "port_blocked"
+
+
+def test_access_denied_on_the_port_does_not_wait(qworld: World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                                 capsys: pytest.CaptureFixture[str]) -> None:
+    """10013（系统自动划的保留段里）：等也没用，头一回就不起，照没人在听说。"""
+    _service_env(qworld, monkeypatch, tmp_path)
+    error = OSError(13, "拒绝")
+    error.winerror = 10013  # type: ignore[attr-defined]
+    slept = _cannot_bind(monkeypatch, error, [])
+    try:
+        assert qs.main([]) == 3
+    finally:
+        segment.share_base(False)
+    assert slept == [] and "WSL" in capsys.readouterr().err
+    row = _not_started_row(qworld)
+    assert row["reason"] == "port_blocked" and row["error"] == 10013
+
+
+def test_when_it_cannot_see_who_listens_it_names_both(qworld: World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                                      capsys: pytest.CaptureFixture[str]) -> None:
+    """TCP 表拿不到（listeners 回 None）：不当“没有谁在听”，两种都提。"""
+    _service_env(qworld, monkeypatch, tmp_path)
+    _cannot_bind(monkeypatch, OSError(10048, "在用"), None)
+    try:
+        assert qs.main([]) == 3
+    finally:
+        segment.share_base(False)
+    said = capsys.readouterr().err
+    assert "看不出有没有谁在听" in said and "另一个已经开着" in said and "WSL" in said
+    assert _not_started_row(qworld)["reason"] == "port_unclear"
 
 
 @needs_ops
@@ -824,7 +972,7 @@ def test_see_all_says_which_part_of_ask_json_has_the_wrong_shape(qworld: World, 
     ask_json = tmp_path / "ask.json"
     for key, wrong in (("grok_bots", ["desk-bot"]), ("grok_bots", "desk-bot"), ("grok_bots", {UUID: "two words"}),
                        ("allowed", "desk-bot"), ("allowed", ["two words"]), ("allowed", [1]), ("wake", "desk-bot"),
-                       ("wake", ["desk-bot", None])):
+                       ("wake", ["desk-bot", None]), ("javbot", "desk-bot"), ("javbot", ["two words"])):
         ask_json.write_text(json.dumps({**ALLOW, key: wrong}), encoding="utf-8")
         assert qs.main(["--see-all", str(ask_json)]) == 2, (key, wrong)
         assert key in capsys.readouterr().err
@@ -832,5 +980,181 @@ def test_see_all_says_which_part_of_ask_json_has_the_wrong_shape(qworld: World, 
     assert qs.main(["--see-all", str(ask_json)]) == 2 and "allowed" in capsys.readouterr().err
     ask_json.write_text(json.dumps({**ALLOW, "wake": [" owner-console "]}), encoding="utf-8")
     assert qs.main(["--see-all", str(ask_json)]) == 1  # 两头的空白不算：照样认出来
+    capsys.readouterr()
+    ask_json.write_text(json.dumps({**ALLOW, "wake": ["desk-bot"], "javbot": ["owner-console"]}), encoding="utf-8")
+    assert qs.main(["--see-all", str(ask_json)]) == 1 and "javbot" in capsys.readouterr().out  # javbot 那一栏也核（D400）
     monkeypatch.delenv("JAVMEM_ACCESS_FILE")
     assert qs.main(["--see-all"]) == 2 and "JAVMEM_ACCESS_FILE" in capsys.readouterr().err
+
+
+def test_it_warms_up_each_identity_once_without_the_query_log(qworld: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """查一句慢一倍查的结果（12-18）：刚重启、刚起的头一两问要等几秒（图没读进内存、向量服务、切词词典都是冷的）。起来以后先给
+    ask.json 名单上每个身份空问一句 memory_search：不记问答日志，看全部的身份不问，在锁里一问一问地来（真问最多等一问），出错的
+    记个数照常开着；query-service.log 记一行 warm（几个身份、几个没成、几秒）。"""
+    key = tmp_path / "query-service.key"
+    key.write_text(KEY, encoding="utf-8")
+    allow = tmp_path / "ask.json"
+    allow.write_text(json.dumps({**ALLOW, "allowed": ["books-bot", "cc", "gone-bot"], "javbot": ["jav-bot"]}), encoding="utf-8")
+    calls: list[tuple[str, dict, str | None, object, bool]] = []
+    paused: list[tuple[float, bool]] = []
+    service: qs.QueryService
+
+    def call(tool: str, arguments: dict, *, settings: object) -> dict:
+        calls.append((tool, dict(arguments), settings.caller, settings.query_log, service.lock.locked()))  # type: ignore[attr-defined]
+        if settings.caller == "jav-bot":  # type: ignore[attr-defined]
+            raise RuntimeError("编的：这一问出错")
+        if settings.caller == "gone-bot":  # type: ignore[attr-defined]  # 工具自己回的没答成（身份不认、账本连不上）：也算没成
+            return {"ok": False, "tool": tool, "error": {"code": "unavailable", "message": "编的"}}
+        return {"ok": True}
+
+    monkeypatch.setattr(qs.time, "sleep", lambda seconds: paused.append((seconds, service.lock.locked())))
+
+    service = qs.QueryService(replace(qworld.settings, caller=None, query_log=Path("logs/query-log.jsonl")),
+                              qs.ServiceSettings(free_port(), key, allow), call=call)
+
+    def lines(path: Path) -> int:
+        return len(path.read_text(encoding="utf-8").splitlines()) if path.exists() else 0
+
+    before = lines(qworld.data / "logs" / "query-log.jsonl")
+    try:
+        service.warm()
+    finally:
+        segment.share_base(False)
+    assert sorted(caller for _, _, caller, _, _ in calls) == ["books-bot", "desk-bot", "gone-bot", "jav-bot"]  # cc、owner-console（看全部）不问
+    assert all(tool == "memory_search" and arguments == {"query": qs.WARM_QUERY} for tool, arguments, _, _, _ in calls)
+    assert all(log is None and locked for _, _, _, log, locked in calls)  # 不记问答日志；在锁里问
+    assert lines(qworld.data / "logs" / "query-log.jsonl") == before  # 问答日志一行没多
+    rows = [json.loads(line) for line in (qworld.data / qs.LOG_FILE).read_text(encoding="utf-8").splitlines()]
+    warm = [row for row in rows if row.get("kind") == "warm"][-1]
+    assert (warm["identities"], warm["failed"]) == (4, 2) and isinstance(warm["seconds"], float)  # 抛出来的、回 ok 是假的都算没成
+    assert paused == [(qs.WARM_PAUSE, False)] * 4  # 每问放了锁以后让一下：Windows 的锁不排队，不然真问会被接着的热身抢在前面
+
+
+def test_warming_up_stops_when_asked_and_survives_an_unreadable_list(qworld: World, tmp_path: Path) -> None:
+    """停的时候不接着热；ask.json 读不了的不热（记一行 warm，identities 0、why allow_list），程序照常开着。"""
+    key = tmp_path / "query-service.key"
+    key.write_text(KEY, encoding="utf-8")
+    allow = tmp_path / "ask.json"
+    allow.write_text(json.dumps(ALLOW), encoding="utf-8")
+    stop = threading.Event()
+    calls: list[str] = []
+
+    def call(tool: str, arguments: dict, *, settings: object) -> dict:
+        calls.append(settings.caller)  # type: ignore[attr-defined]
+        stop.set()
+        return {"ok": True}
+
+    service = qs.QueryService(replace(qworld.settings, caller=None), qs.ServiceSettings(free_port(), key, allow), call=call)
+    try:
+        service.warm(stop)
+        assert len(calls) == 1
+        allow.write_text("{坏的", encoding="utf-8")
+        service.warm()
+    finally:
+        segment.share_base(False)
+    rows = [json.loads(line) for line in (qworld.data / qs.LOG_FILE).read_text(encoding="utf-8").splitlines()]
+    assert [row for row in rows if row.get("kind") == "warm"][-1]["why"] == "allow_list"
+
+
+def test_main_warms_up_after_the_port_is_held(qworld: World, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """main() 绑上口以后才热（口先占住），热在旁边的线程里，不挡着答。"""
+    _service_env(qworld, monkeypatch, tmp_path)
+    order: list[str] = []
+    monkeypatch.setattr(peers, "listeners", lambda port: [])
+
+    class FakeServer:
+        def serve_forever(self, poll_interval: float) -> None:
+            order.append("serve")
+            raise KeyboardInterrupt
+
+        def server_close(self) -> None:
+            pass
+
+    def bind(service: object) -> FakeServer:
+        order.append("bind")
+        return FakeServer()
+
+    warmed = threading.Event()
+
+    def warm(self: object, stop: object = None) -> None:
+        order.append("warm")
+        warmed.set()
+
+    monkeypatch.setattr(qs, "make_server", bind)
+    monkeypatch.setattr(qs.QueryService, "warm", warm)
+    monkeypatch.setattr(qs, "_heartbeat", lambda service, stop: None)
+    try:
+        assert qs.main([]) == 0
+    finally:
+        segment.share_base(False)
+    assert warmed.wait(10) and order[0] == "bind" and "warm" in order  # 热在旁边的线程里：等它跑过再看
+
+
+def test_a_real_warm_up_answers_and_writes_no_query_log(qworld: World, tmp_path: Path) -> None:
+    """不换掉工具，真问一遍：都答得了（failed 0），问答日志一行不多。"""
+    key = tmp_path / "query-service.key"
+    key.write_text(KEY, encoding="utf-8")
+    allow = tmp_path / "ask.json"
+    allow.write_text(json.dumps(ALLOW), encoding="utf-8")
+    log = qworld.data / "logs" / "query-log.jsonl"
+    before = log.read_bytes() if log.exists() else b""
+    service = qs.QueryService(replace(qworld.settings, caller=None, query_log=Path("logs/query-log.jsonl")),
+                              qs.ServiceSettings(free_port(), key, allow))
+    try:
+        service.warm()
+    finally:
+        segment.share_base(False)
+    assert (log.read_bytes() if log.exists() else b"") == before
+    rows = [json.loads(line) for line in (qworld.data / qs.LOG_FILE).read_text(encoding="utf-8").splitlines()]
+    warm = [row for row in rows if row.get("kind") == "warm"][-1]
+    assert (warm["identities"], warm["failed"]) == (2, 0)  # desk-bot、books-bot；owner-console 看全部不问
+
+
+def test_a_warm_up_for_a_name_the_identity_config_does_not_know_writes_no_denied_log(qworld: World, tmp_path: Path) -> None:
+    """名单上有、身份配置里没有的名字（比如先占着的 javbot 那一栏）：热身那一问工具回“不认识这个身份”，原来照常写进 query-denied.log，
+    巡检的 query_refused 会数它。热身的不记被拒日志，只算没成；真问照旧记。"""
+    key = tmp_path / "query-service.key"
+    key.write_text(KEY, encoding="utf-8")
+    allow = tmp_path / "ask.json"
+    allow.write_text(json.dumps({**ALLOW, "javbot": ["nobody-bot"]}), encoding="utf-8")
+    denied = qworld.data / "logs" / "query-denied.log"
+    before = denied.read_bytes() if denied.exists() else b""
+    service = qs.QueryService(replace(qworld.settings, caller=None), qs.ServiceSettings(free_port(), key, allow))
+    try:
+        service.warm()
+    finally:
+        segment.share_base(False)
+    assert (denied.read_bytes() if denied.exists() else b"") == before
+    rows = [json.loads(line) for line in (qworld.data / qs.LOG_FILE).read_text(encoding="utf-8").splitlines()]
+    warm = [row for row in rows if row.get("kind") == "warm"][-1]
+    assert (warm["identities"], warm["failed"]) == (3, 1)
+    from javmem.query import tools
+
+    assert tools.call_tool("memory_search", {"query": "最近"}, settings=replace(qworld.settings, caller="nobody-bot"))["ok"] is False
+    assert denied.read_bytes() != before  # 真问照旧记
+
+
+def test_a_slow_warm_up_is_written_down_once_and_answers_go_on(qworld: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """热一遍超过 WARM_SLOW（20 秒）：不拖着不答（热在旁边的线程里，真问照常进来，最多等一问），query-service.log 记一行 warm_slow（热到
+    第几个、几秒），只记一回，接着热完再记 warm。"""
+    key = tmp_path / "query-service.key"
+    key.write_text(KEY, encoding="utf-8")
+    allow = tmp_path / "ask.json"
+    allow.write_text(json.dumps({**ALLOW, "allowed": ["a-bot", "b-bot", "c-bot"]}), encoding="utf-8")
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(qs.time, "monotonic", lambda: clock["now"])
+
+    def call(tool: str, arguments: dict, *, settings: object) -> dict:
+        clock["now"] += 15.0  # 一问 15 秒：第二问就过了 20 秒
+        return {"ok": True}
+
+    service = qs.QueryService(replace(qworld.settings, caller=None), qs.ServiceSettings(free_port(), key, allow), call=call)
+    try:
+        service.warm()
+    finally:
+        segment.share_base(False)
+    rows = [json.loads(line) for line in (qworld.data / qs.LOG_FILE).read_text(encoding="utf-8").splitlines()]
+    kinds = [row["kind"] for row in rows if row.get("kind", "").startswith("warm")]
+    assert kinds[-2:] == ["warm_slow", "warm"]
+    slow = [row for row in rows if row.get("kind") == "warm_slow"][-1]
+    assert (slow["done"], slow["identities"], slow["seconds"]) == (2, 5, 30.0)  # a、b、c 三个 bot 加 books-bot、desk-bot：热了两个、30 秒

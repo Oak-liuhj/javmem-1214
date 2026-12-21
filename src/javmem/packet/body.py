@@ -207,6 +207,8 @@ def _parse_chat(blocks: list[_Block], header: PacketHeader, warnings: list[Parse
     for block in blocks:
         if block.kind != _RAW:
             continue
+        if header.section_by is not None:
+            previous = None  # 包头写了 section_by（一个小节一段会话）：时间倒退只在小节里比，小节之间本来就交错（第 5 节）
         utterances = _parse_chat_block(block, header, warnings)
         for utterance in utterances:
             if previous is not None and utterance.said_at < previous:

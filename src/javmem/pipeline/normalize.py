@@ -45,7 +45,7 @@ from datetime import datetime, timedelta
 
 from javmem import extra_missing
 from javmem.packet.model import ROLE_BOT, ChatSection, Packet, PacketHeader
-from javmem.raw.index import copy_form, copy_key
+from javmem.raw.index import MOVED_CAUSE, copy_form, copy_key
 from javmem.raw.sentences import SECTION_ATTACHMENT, Sentence, iter_sentences, split_sentences
 
 # l1-v7：认网易邮箱的回复抬头、转发抬头（旧信头不带冒号），原始邮件块里套着的转发块也是旧信；
@@ -513,8 +513,10 @@ def _with_attachments(
     全文（source_text）也接上附件的每一行，打码时跨行的密码照样认得出。那句话、那封信每一句都撤回了的
     （引用行不算），附件也算撤回了：主人撤回的是这条消息，不该留下它带的文件。写着附件名的那一句撤回了的也是。
     找不到那个 Unit 的（那句话没有一句原文）不进窗口。因为 Bot 又说了一遍才挡下的句子不算：它的附件是新的（见 normalize）。
+    批注跨来源挪了格撤下来的（cause 是 MOVED_CAUSE，D496）算撤回了：那条批注带着它的附件挪走了，附件跟点名撤回一样一起撤。
     """
-    blocked = {one for one, cause in withdrawn.items() if cause is not None} if isinstance(withdrawn, Mapping) else set()
+    blocked = ({one for one, cause in withdrawn.items() if cause is not None and cause != MOVED_CAUSE}
+               if isinstance(withdrawn, Mapping) else set())
     by_owner: dict[tuple[int, int | None], int] = {
         (unit.section_no, unit.line_no): index for index, unit in enumerate(units)
     }

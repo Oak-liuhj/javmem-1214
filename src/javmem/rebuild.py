@@ -361,6 +361,7 @@ def child_env(target: Path, environ: Mapping[str, str] | None = None) -> dict[st
            if not key.startswith(DROPPED_ENV_PREFIXES) and key not in DROPPED_ENV}
     env.update({ENV_DATA_DIR: str(target), "JAVMEM_GRAPH_SYNC": "off", "PYTHONUTF8": "1",
                 "PYTHONDONTWRITEBYTECODE": "1"})
+    env.pop("JAVMEM_OUTWARD_REBUILD", None)  # 老版本用的开关：现在收件不看它，也不往子进程带（复审 5-2）
     src = str(_src_dir())
     env["PYTHONPATH"] = src + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     return env
@@ -568,15 +569,18 @@ def withdrawn_lines_back(snapshot_db: Path, new_db: Path, corrected: Collection[
     也算。三，补包（corrected）里没撤回的话，现行那一版里没有的，不能是这个包里以前单条撤回过的（老版本里撤回的、现行那一版里已经没有了）：
     照撤回了的话的指纹认，不带说话人；指纹没记是哪个包的（以前的代码记的），当是这个包。
 
-    因为 Bot 又说了一遍才挡下的、跟着它标上的不在里头：它们照规矩认（javmem.repeats），新账本已经整个认过一遍，补包改成主人说的就该放回来。"""
-    from javmem.raw.index import covered, sentence_hash
+    因为 Bot 又说了一遍才挡下的、跟着它标上的不在里头：它们照规矩认（javmem.repeats），新账本已经整个认过一遍，补包改成主人说的就该放回来。
+    挪走撤的（MOVED_CAUSE：批注挪了格、删了重写，新的那条还说着，D496、D500）在里头：它是照撤回记录导进来标的，新账本不会自己重认，
+    跟主人点名撤回的一样要原样在（D482 第十五节第 4 条：原来带 cause 的一律不算，导丢了也不停）。"""
+    from javmem.raw.index import MOVED_CAUSE, covered, sentence_hash
     from javmem.raw.said import said
     from javmem.withdraw import _quote_key, withdrawn_text_hash
 
     def lines(db: sqlite3.Connection) -> tuple[Counter, Counter, Counter, dict]:  # type: ignore[type-arg]
-        """(主人撤回的、引用行，标着撤回的全部, 没撤回的 (包号, 话), 补包里没撤回的 (包号, 话) → 原话)。"""
-        caused: dict[str, set[tuple[str, str]]] = {}
-        for packet_id, mail, hashed in db.execute("SELECT packet_id, message_id, sentence_hash FROM withdrawn_sentences WHERE cause IS NOT NULL"):
+        """(主人撤回的（连挪走撤的）、引用行，标着撤回的全部, 没撤回的 (包号, 话), 补包里没撤回的 (包号, 话) → 原话)。"""
+        caused: dict[str, set[tuple[str, str]]] = {}  # 照规矩认、新账本会重认的（Bot 复述挡下的、跟着标的）；挪走撤的不算
+        for packet_id, mail, hashed in db.execute("SELECT packet_id, message_id, sentence_hash FROM withdrawn_sentences"
+                                                  " WHERE cause IS NOT NULL AND cause != ?", (MOVED_CAUSE,)):
             caused.setdefault(packet_id, set()).add((mail, hashed))
         owners, marked, live, texts = Counter(), Counter(), Counter(), {}  # type: ignore[var-annotated]
         for packet_id, when, text, speaker, mail, quoted, gone in db.execute(
@@ -829,7 +833,7 @@ def _collect(plan: Plan, state: dict[str, object], env: Mapping[str, str], log: 
         for index in range(max((len(items) for items in versions.values()), default=0)):
             # 一轮一轮收：先每个包最早留着的那一版，收完再放下一版（替换下来的照正式库当初那样让位、登记成旧版本）
             place_round(versions, index, library.inbox)
-            code, _ = javmem(env, log, "intake")
+            code, _ = javmem(env, log, "intake", "--outward-rebuild")  # 明说才放的小包照归档收（放出清单导回以后每一轮照指纹核）
             if code == EXIT_BUSY:
                 _check(code, "收件", name)
             # 旧版本（不是这个包最后那一版）照今天的登记表、今天的代码收，被拒了的不停整本重建（第六轮审阅新M）：它当初是照当时的
@@ -944,7 +948,7 @@ def carry_acks(snapshot_db: Path, settings: Settings, name: str) -> AckCarry:
     """巡检标的“看过了”从快照那一本（只读）带进新账本（patrol.carry_acks，新账本这边一个事务）。快照里没有这个库的账本的，
     没有要带的。"""
     from javmem.ledger import connect_readonly, open_ledger, transaction
-    from javmem.patrol import AckCarry
+    from javmem.patrol import AckCarry, hidden_kinds
     from javmem.patrol import carry_acks as carry
     from javmem.timeutil import iso
 
@@ -955,7 +959,7 @@ def carry_acks(snapshot_db: Path, settings: Settings, name: str) -> AckCarry:
         new = open_ledger(settings.library(name))
         try:
             with transaction(new):
-                return carry(old, new, iso(settings.now()))
+                return carry(old, new, iso(settings.now()), hidden_kinds(settings))
         finally:
             new.close()
     finally:

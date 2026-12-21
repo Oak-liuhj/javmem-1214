@@ -13,6 +13,7 @@
 | previous_package_id | continues，只有上一包也在这一批里、是同一个来源才写 |
 | summaries、fact_candidates、不是原话的记录 | 摘要小节，不算证据，不进原文索引 |
 | attachments | 附件小节，一个附件一块：名字、类型、大小，of 指着 source_refs 那句话，读得了的写正文 |
+| 顶层 section_by: native_session | 先照每条记录的 native_session_id 分开再分小节（D387 乙）；不写的照旧 |
 
 附件的文件按 relative_path 找：相对这个 1.2 包所在的目录，给了 attachments_dir 就相对
 attachments_dir/<1.2 包号>/。找不到、路径跑到外面去了、指纹或大小和 1.2 写的对不上的，不读，
@@ -29,7 +30,7 @@ import hashlib
 import json
 import re
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone, tzinfo
 from pathlib import Path
@@ -47,7 +48,7 @@ from javmem.attachments import (
     read_attachment,
 )
 from javmem.config import ConfigError
-from javmem.packet import Rejected, validate_packet
+from javmem.packet import Packet, Rejected, parse_packet, validate_packet
 from javmem.packet.model import OWNER_SPEAKER, TEXT_NONE
 from javmem.packet.render import (
     MAX_RAW_CHARS,
@@ -60,9 +61,10 @@ from javmem.packet.render import (
     front_matter,
     next_packet_id,
 )
+from javmem.raw import iter_sentences, sentence_hash
 from javmem.redaction import RedactionPattern, redact
 from javmem.sources import Registry
-from javmem.timeutil import parse_aware
+from javmem.timeutil import iso, parse_aware
 from javmem.yamlio import load_yaml
 
 SCHEMA_12 = "1.2"
@@ -72,6 +74,10 @@ KINDS = ("daily", "adhoc", "backfill")
 DEFAULT_SYSTEM_SPEAKER = "系统"
 UNKNOWN_BOT = "不明的 Bot"
 SECTION_GAP = timedelta(minutes=30)  # 规范第 2 节：中间停了 30 分钟以上就算两段
+# 包顶层写了 section_by: native_session 的（Wake 打包，D387 乙）：先照每条记录的 native_session_id 分开，一段会话一段会话地分小节。
+# 不写的照旧只按时间分，一个字节都不变（feed12 每回连上一包一起重转，跟当初投的要一样）
+SECTION_BY_KEY = "section_by"
+SECTION_BY_SESSION = "native_session"
 
 # 行首的外部标记（规范第 5 节）。认不出的 content_type 当普通消息
 _EXTERNAL_BY_CONTENT_TYPE = {"document_excerpt": "文件"}
@@ -107,6 +113,20 @@ NOTE_UNKNOWN_SPEAKER = "unknown_speaker"
 NOTE_SUPERSEDES_ELSEWHERE = "supersedes_not_in_batch"
 NOTE_AMBIGUOUS_TARGET = "ambiguous_target"  # 要改的那条 record_id 在包里不止一条，不知道改哪条，都留着
 NOTE_PREVIOUS_ELSEWHERE = "previous_not_in_batch"
+# 隔批的撤回、改正（D482）：目标在 --refs 的参照里（投过的包），写成撤回单的一项（ConvertReport.retractions）；认不出、不写的原因
+# （ConvertReport.unresolved 的 reason）
+RETRACT_NOT_FOUND = "not_found"  # 目标那个 1.2 包不在这一批、也不在参照里，或者包里没有这个 record_id
+RETRACT_AMBIGUOUS = "ambiguous"  # 目标那个包里这个 record_id 不止一条：不知道撤哪条，谁都不动（跟一批里的规矩一样）
+RETRACT_OTHER_SOURCE = "other_source"  # 目标是别的来源的：一个来源只撤自己的
+RETRACT_OTHER_SPEAKER = "other_speaker"  # 撤回、改正那条和目标那条转出来不是同一个说话人：只撤同一个人的话
+RETRACT_NOT_WRITTEN = "not_written"  # 目标那条当初就没写进包（草稿、空的、不是原话、带回来的旧内容）
+RETRACT_ALREADY = "already_superseded"  # 目标那条在它自己那个包里、当初跟它一批转的包里就被撤回、改过了，当初没写进包
+RETRACT_NOTHING_LEFT = "nothing_left"  # 改正：旧的每一小句这一批里同一个人都还说着（只往后加了一句这种），没有要撤的（删了的整条撤，D500）
+RETRACT_UNREADABLE = "ref_unreadable"  # 参照的包读不了（不是 JSON、不是 1.2、没有规则、没有时区），或者那一句转出来认不了
+RETRACT_CHAIN_TOO_LONG = "chain_too_long"  # 改了又改，往前找到 CHAIN_DEPTH 版还没到头：更早的那几版没写进撤回单（正好超过的那一回报一次）
+# 这几种没什么要撤的，不算要看的（feed12 只打一行数，D482 复审第 5 条）
+RETRACT_QUIET = frozenset({RETRACT_NOTHING_LEFT, RETRACT_ALREADY, RETRACT_NOT_WRITTEN})
+CHAIN_DEPTH = 500  # 改正的链往前最多找这么多版（feed12 拷参照拷这么多版再多一版，看链到没到头；D482 复审二第 3 条从 32 放宽）
 NOTE_PREVIOUS_MISMATCH = "previous_other_source"  # 上一包是别的来源或者就是它自己，不写 continues
 NOTE_QUOTE_LIKE = "quote_like_lines"  # 多行消息里 > 开头的行，收件会认成引用行
 # 附件：读不到文件的几种（packet-spec 里都写 reason: missing），和找不到它属于哪句话的
@@ -122,6 +142,7 @@ NO_RULE = "no_rule"
 NO_TIME_ZONE = "no_time_zone"
 DUPLICATE = "duplicate_package_id"  # 同一批里两个文件是同一个包号，后面那个不转
 NO_RECORDS = "no_records"  # 没有内容不发空包，这不算错
+SESSION_MISSING = "session_missing"  # 写了照会话分小节，却有一条要录的记录没带会话号：不转，宁可不收，也不混进别人那一段
 
 
 @dataclass(frozen=True)
@@ -283,6 +304,13 @@ class ConvertReport:
     records: list[dict[str, object]] = field(default_factory=list)
     # 每个附件进了哪个包的第几块、属于哪句话、收了多少字。不抄内容
     attachments: list[dict[str, object]] = field(default_factory=list)
+    # --refs（D482）：上一包这一回照当初的样子编出来的新包号（拿来跟当初投的比），不写出来
+    refs: list[dict[str, object]] = field(default_factory=list)
+    # 隔批的撤回、改正，目标在参照里的：一条撤回、改正指着的一条一张撤回单，versions 是目标那条连同它一路改过来的每一版（说话人、
+    # 说话时刻、那一句每一小句的指纹、要撤的小句指纹）。只有编号、时刻、指纹，不抄原文
+    retractions: list[dict[str, object]] = field(default_factory=list)
+    # 隔批的撤回、改正，没写成撤回单的、链上有一版认不出的：为什么（RETRACT_*）
+    unresolved: list[dict[str, object]] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -296,6 +324,9 @@ class ConvertReport:
             "rejected": self.rejected,
             "records": self.records,
             "attachments": self.attachments,
+            "refs": self.refs,
+            "retractions": self.retractions,
+            "unresolved": self.unresolved,
         }
 
 
@@ -305,6 +336,7 @@ class _Line:
     speaker: str
     text: str
     record_id: str | None
+    session: str | None = None  # 照会话分小节的包才有：1.2 记录的 native_session_id
 
 
 @dataclass(frozen=True)
@@ -333,6 +365,7 @@ class _Package:
     lines: list[_Line]
     summaries: list[str]
     attachments: list[_Attachment]
+    by_session: bool = False  # 包顶层写了 section_by: native_session
 
 
 @dataclass
@@ -507,22 +540,37 @@ def _package_zone(data: Mapping) -> tuple[tzinfo | None, datetime | None, dateti
     return zone, window_start, window_end, packaged_at
 
 
+@dataclass(frozen=True)
+class _Elsewhere:
+    """一条撤回、改正，目标不在这一批要投的包里（D482）：照参照认，写成撤回单的一项，或者说为什么不写。"""
+
+    package_id: str  # 撤回、改正那条所在的 1.2 包
+    record: Mapping
+    rule: Rule
+    target_package: str
+    target_id: str
+
+
 @dataclass
 class _Targets:
     superseded: set[tuple[str, str]]
     notes: dict[str, Counter]  # 1.2 包号 → 要记的笔记
+    elsewhere: list[_Elsewhere] = field(default_factory=list)  # 给了 --refs 时：目标不在这一批的
+    # 这一批里被改过的 (1.2 包号, record_id) → 改它的那几条改正（撤回不记）：认一条改正后来是不是又删了（_gone_in_batch，D500 复审 A）
+    corrected_by: dict[tuple[str, str | None], list[tuple[str, str | None]]] = field(default_factory=dict)
 
 
-def _supersede_targets(loaded: Sequence[tuple[Path, Mapping, Rule]]) -> _Targets:
+def _supersede_targets(loaded: Sequence[tuple[Path | None, Mapping, Rule]], *, refs: bool = False) -> _Targets:
     """这一批里被撤回或者被改过的记录。它们可能在别的包里，所以要先看完一批。
 
     撤回一律算。改正只有它自己写得进包才算。要改的 record_id 在那个包里不止一条时谁都不动。
+    refs（给了 --refs）：目标不在这一批的不只记一笔 supersedes_not_in_batch，记进 elsewhere，回头照参照认（_resolve_elsewhere）。
     """
     ids: dict[str, Counter] = {}
     for _, data, _ in loaded:
         ids[data["package_id"]] = Counter(_record_id(record) for record in _records(data) if _record_id(record) is not None)
     found = _Targets(set(), {})
-    for _, data, _ in loaded:
+    for _, data, rule in loaded:
         package_id = data["package_id"]
         zone = _package_zone(data)[0]
         notes = found.notes.setdefault(package_id, Counter())
@@ -535,13 +583,32 @@ def _supersede_targets(loaded: Sequence[tuple[Path, Mapping, Rule]]) -> _Targets
                 continue
             for target_package, target_id in targets:
                 count = ids.get(target_package, Counter())[target_id]
-                if count == 0:
+                if count == 0 and refs and target_package not in ids and zone is not None:
+                    found.elsewhere.append(_Elsewhere(package_id, record, rule, target_package, target_id))
+                elif count == 0:
                     notes[NOTE_SUPERSEDES_ELSEWHERE] += 1  # 目标不在这一批，转换器够不着
                 elif count > 1:
                     notes[NOTE_AMBIGUOUS_TARGET] += 1
                 else:
                     found.superseded.add((target_package, target_id))
+                    if record.get("operation") == "correct":
+                        found.corrected_by.setdefault((target_package, target_id), []).append(itself)
     return found
+
+
+def _gone_in_batch(key: tuple[str, str | None], targets: _Targets) -> bool:
+    """这一条这一批里后来又删了：它被划掉了，改它的那几条（改了又改的一路往后）也都划掉了，最后的样子里没有它（D500 复审 A：两回
+    打包落进同一批 feed12，头一回改了、后一回又删了）。没被划掉的，改出来的那一版留到最后的，都不算。"""
+    walk, seen = [key], set()
+    while walk:
+        one = walk.pop()
+        if one in seen:
+            continue
+        seen.add(one)
+        if one not in targets.superseded:
+            return False
+        walk.extend(targets.corrected_by.get(one, ()))
+    return True
 
 
 def _convert_record(
@@ -726,6 +793,11 @@ def _prepare(
         return result, None
     for note, count in targets.notes.get(package_id, Counter()).items():
         result.note(note, count)
+    marker = data.get(SECTION_BY_KEY)
+    if marker is not None and marker != SECTION_BY_SESSION:  # 认不出的分法：不猜
+        result.error = BAD_SCHEMA
+        return result, None
+    by_session = marker == SECTION_BY_SESSION
 
     summaries = _summary_items(data, patterns, result)
     lines: list[_Line] = []
@@ -744,6 +816,12 @@ def _prepare(
             summaries=summaries,
         )
         if line is not None:
+            if by_session:
+                session = record.get("native_session_id")
+                if not isinstance(session, str) or not session.strip():
+                    result.error = SESSION_MISSING
+                    return result, None
+                line.session = session
             lines.append(line)
     result.written = len(lines)
     if not lines:
@@ -779,11 +857,20 @@ def _prepare(
         lines=lines,
         summaries=summaries,
         attachments=attachments,
+        by_session=by_session,
     )
 
 
-def _sections(lines: Sequence[_Line]) -> list[list[_Line]]:
-    """一段对话一个小节，中间停了 30 分钟以上就算两段。顺序照 1.2 的 sequence，不重排。"""
+def _sections(lines: Sequence[_Line], by_session: bool = False) -> list[list[_Line]]:
+    """一段对话一个小节，中间停了 30 分钟以上就算两段。顺序照 1.2 的 sequence，不重排。
+
+    by_session（包顶层写了 section_by: native_session）：先照会话号分开，各段会话照它头一句出现的先后排，每一段里面再照上面
+    的规矩分。几个人的私聊交错打进一个包时，一段私聊一个小节，不再混在一起（D387 乙）。"""
+    if by_session:
+        groups: dict[str | None, list[_Line]] = {}
+        for line in lines:
+            groups.setdefault(line.session, []).append(line)
+        return [section for group in groups.values() for section in _sections(group)]
     sections: list[list[_Line]] = []
     for line in lines:
         if sections and abs(line.said_at - sections[-1][-1].said_at) < SECTION_GAP:
@@ -835,7 +922,7 @@ def _parts(package: _Package, limit: int) -> list[_Part]:
     只有一种例外：顺序照 1.2 不重排，后一包开头的话可能比前一包最后一句早一两分钟。
     这时 covers_from 往前挪到那句话，和前一包重一点。
     """
-    groups = _group(_sections(package.lines), limit)
+    groups = _group(_sections(package.lines, package.by_session), limit)
     parts = []
     reached = _floor_minute(package.covers_from)
     for number, sections in enumerate(groups, 1):
@@ -888,6 +975,7 @@ def _render(part: _Part, *, env: str, revision: int) -> str:
             sensitive=package.rule.sensitive,
             continues=part.continues,
             revision=revision,
+            section_by="session" if package.by_session else None,  # 照会话分了小节的：包头写上，收件时时间倒退只在小节里比
         )
     ]
     for section in part.sections:
@@ -1004,6 +1092,211 @@ def _link(packages: Sequence[_Package], planned: Sequence[list[_Part]]) -> None:
             previous = part.packet_id
 
 
+def _line_digests(line: _Line, rule: Rule) -> tuple[str, datetime, list[str]] | None:
+    """这一句写进包、收件断句以后的说话人、说话时刻（到分钟，跟账本里的 said_at 一样）和每一小句的指纹（javmem.raw.sentence_hash）：
+    单独拼一个只有这一句的包，照收件的解析、断句认，跟账本里收下的一模一样（续行、引用行、[外部:…] 这些记号都照收件的规矩）。
+    认不了的（解析不过）返回 None：一句认不了只是这一条不写撤回单，不拖垮整批（D482 复审第 8 条）。"""
+    covers_from = _floor_minute(line.said_at)
+    stub = _Package(result=PackageResult(""), rule=rule, kind=DEFAULT_KIND, timezone=line.said_at.tzinfo or timezone.utc,
+                    created_at=line.said_at, covers_from=covers_from, covers_to=line.said_at, previous=None, lines=[line],
+                    summaries=[], attachments=[])
+    part = _Part(stub, 1, [[line]], covers_from, line.said_at)
+    try:
+        part.packet_id = next_packet_id(line.said_at, rule.source, set())
+        packet = parse_packet(_render(part, env="test", revision=1).encode("utf-8"), filename=f"{part.packet_id}.md")
+        sentences = list(iter_sentences(packet))
+    except (Rejected, ValueError, OverflowError, UnicodeError):
+        return None
+    if not sentences:
+        return line.speaker, line.said_at, []
+    return sentences[0].speaker, sentences[0].said_at, [sentence_hash(one.speaker, one.text) for one in sentences]
+
+
+def _version(
+    package_id: str,
+    record_id: str,
+    *,
+    source: str,
+    speaker: str,
+    refs: Mapping[str, tuple[Mapping, Rule] | None],
+    away: Callable[[str], set[tuple[str, str]]],
+    kept: Collection[str],
+    moved: Collection[str],
+    config: ConvertConfig,
+    patterns: Sequence[RedactionPattern],
+) -> tuple[str | None, dict[str, object] | None, list[tuple[str, str]]]:
+    """参照里的一条（撤回、改正指着的那一版，或者顺着改正往前找到的更早的一版）：(没写成一项的原因, 撤回单的一项, 它改的那几条)。
+
+    它是改正、当初又能写进包的（_usable），它改的那几条就是更早的版本，顺着往前找（第三项）。当初就没写进包的（在它自己的包里、
+    在当初跟它一批转的包里被撤回、改过了：away）没有要撤的，可照样往前找：更早的那一版当初是照它撤的。要撤的小句是那一句的每一小句
+    减去 kept（_resolve_elsewhere 给：改正是这一批里同一个来源还说着的，这一批这个来源写进包的每一小句的指纹，指纹里带着说话人，D482
+    复审第 1、4 条，D496 只算同一个来源；删了的是空的，D500）。要撤的里面在 moved 里的（改正是同一个人在这一批别的来源里还说着的，批注
+    跨来源挪了格；删了的是这一批哪个来源里还说着的都算，D500）记进这一版的 moved，照单撤时不算点名撤回。"""
+    if package_id not in refs:
+        return RETRACT_NOT_FOUND, None, []
+    entry = refs[package_id]
+    if entry is None:
+        return RETRACT_UNREADABLE, None, []
+    data, rule = entry
+    if rule.source != source:
+        return RETRACT_OTHER_SOURCE, None, []
+    found = [record for record in _records(data) if _record_id(record) == record_id]
+    if len(found) != 1:
+        return (RETRACT_AMBIGUOUS if found else RETRACT_NOT_FOUND), None, []
+    record = found[0]
+    zone = _package_zone(data)[0]
+    if zone is None:
+        return RETRACT_UNREADABLE, None, []
+    earlier: list[tuple[str, str]] = []
+    if record.get("operation") == "correct" and _usable(record, zone):
+        earlier = [target for target in _targets_of(record, package_id) if target != (package_id, record_id)]
+    if (package_id, record_id) in away(package_id):
+        return RETRACT_ALREADY, None, earlier
+    scratch = PackageResult("")  # 只为了认：数不进哪个包的报告
+    line = _convert_record(record, source=rule.source, zone=zone, config=config, patterns=patterns, result=scratch, summaries=[])
+    if line is None:
+        return RETRACT_NOT_WRITTEN, None, earlier
+    if line.speaker != speaker:
+        return RETRACT_OTHER_SPEAKER, None, []
+    parsed = _line_digests(line, rule)
+    if parsed is None:
+        return RETRACT_UNREADABLE, None, []
+    head, said_at, digests = parsed
+    wanted = [digest for digest in digests if digest not in kept]
+    if not wanted:
+        return RETRACT_NOTHING_LEFT, None, earlier
+    return None, {"target_package": package_id, "target_record": record_id, "speaker": head, "said_at": iso(said_at),
+                  "line": digests, "digests": wanted, "kept": len(digests) - len(wanted),
+                  "moved": [digest for digest in dict.fromkeys(wanted) if digest in moved]}, earlier
+
+
+def _has_earlier(package_id: str, record_id: str, refs: Mapping[str, tuple[Mapping, Rule] | None]) -> bool:
+    """参照里这一条是不是改正、还指着更早的一条（链没到头）。参照里没有的算到头了。"""
+    entry = refs.get(package_id)
+    if entry is None:
+        return False
+    found = [record for record in _records(entry[0]) if _record_id(record) == record_id]
+    return len(found) == 1 and found[0].get("operation") == "correct" and any(
+        target != (package_id, record_id) for target in _targets_of(found[0], package_id))
+
+
+def _resolve_elsewhere(
+    targets: _Targets,
+    refs: Mapping[str, tuple[Mapping, Rule] | None],
+    *,
+    batches: Mapping[str, str],
+    kept: Mapping[str, Collection[str]],
+    results: Mapping[str, PackageResult],
+    config: ConvertConfig,
+    patterns: Sequence[RedactionPattern],
+) -> tuple[list[dict[str, object]], list[dict[str, object]]]:
+    """目标不在这一批的撤回、改正，照参照（投过的 1.2 包）认（D482）。一条撤回、改正指着的一条一张撤回单，返回 (撤回单的项, 没写成
+    撤回单的、链上有一版认不出的，连原因)。
+
+    - 每一版各一项（D482 复审第 1 条）：目标那条是改正的，顺着它改的那条往前找（_version），一路到头（最多 CHAIN_DEPTH 版，再多的
+      正好超过的那一回报一次 chain_too_long）。改正每一版撤
+      “那一句的每一小句里这一批不说了的”：链上一路留到现在、新的里又没有的都在里面；删了的每一版整条撤（这一批还说着的照挪走撤，
+      见下面）。早就撤过的再点一遍也不多撤（javmem retract 跳过早就点名撤回了的）。这样隔几轮改、删，跟同一批里转出来的一样：只剩
+      最后一版，删了就一句不剩。
+    - 改正：要撤的不算这一批里同一个来源、同一个人还说着的（kept 照来源分，复审第 1、4 条；D496 只算同一个来源）：改正最后的样子
+      （同一批里又改了的照最后那版，同一批里删了的不算）、同一批别的话里又说了的，都算还说着，不撤，没改的不来回折腾。
+    - 删了的（D500，第七任 12-20 夜定；主人点的是“删了当撤回”。改正那条这一批里后来又删了的也算，_gone_in_batch，D500 复审 A：两回
+      打包落进同一批 feed12 时会有）：旧包里那一份整条撤。这一批里还说着的（删了重写新写的同样的话；
+      批注跨来源挪了格，旧格撤回、新格新写，谁看得见照新格走，D470）记进 moved，照单撤时不算点名撤回，Bot 以后原样复述不挡。原来删了
+      重写的同一个来源也照 kept 不撤，旧包里留着的那一份以后没人撤，同一包里别的批注删了，照 D496 ② 当成“另一条还写着”一直先不撤
+      （Obsidian 批注同一页每条都带一模一样的标签句，同一回删一条又写一条就碰上，12-20 夜实打）。
+    - 当初没写进包的那一版（在它自己的包里、在当初跟它一批转的包里被撤回、改过了）：没有要撤的，照样往前找。哪几个包当初是一批转的
+      看 batches（feed12 写在参照目录的 manifest.json 里）；没写的只当它自己一批。
+    - 认不出的不猜：别的来源的、不是同一个人说的、找不到的、record_id 不止一条的、转出来认不了的，那一版不写，连原因记进 unresolved
+      （链上更早的那一版带 link_package、link_record）。目标那条没什么可撤（RETRACT_QUIET）、链上也没有要撤的：记一条，feed12 只打数。
+    只有编号、时刻、指纹，不抄原文。"""
+    slips: list[dict[str, object]] = []
+    unresolved: list[dict[str, object]] = []
+    cache: dict[tuple[str, str], set[tuple[str, str]]] = {}
+
+    def away(package_id: str) -> set[tuple[str, str]]:
+        """当初跟这个包一批转的参照里被撤回、改掉的记录（当初没写进包的）。"""
+        tag = batches.get(package_id)
+        key = ("package", package_id) if tag is None else ("batch", tag)
+        if key not in cache:
+            members = [(None, *entry) for other, entry in refs.items()
+                       if entry is not None and (other == package_id if tag is None else batches.get(other) == tag)]
+            cache[key] = _supersede_targets(members).superseded
+        return cache[key]
+
+    for item in targets.elsewhere:
+        about = {"source": item.rule.source, "operation": str(item.record.get("operation")), "package_id": item.package_id,
+                 "record_id": _record_id(item.record), "target_package": item.target_package, "target_record": item.target_id}
+        speaker = _speaker(item.record, item.rule.source, config, patterns, PackageResult(""))
+        same = kept.get(item.rule.source, set())
+        elsewhere = set().union(*(found for source, found in kept.items() if source != item.rule.source))
+        if item.record.get("operation") == "retract" or _gone_in_batch((item.package_id, _record_id(item.record)), targets):
+            # 删了的（D500）：整条撤，这一批还说着的（同一个来源的也算）照挪走撤。改了、同一批里后来又删了的也算删了（复审 A）
+            same, elsewhere = set(), same | elsewhere
+        versions: list[dict[str, object]] = []
+        problems: list[dict[str, object]] = []
+        quiet: str | None = None
+        walk = [(item.target_package, item.target_id, 0)]
+        seen: set[tuple[str, str]] = set()
+        while walk:
+            package_id, record_id, depth = walk.pop(0)
+            if (package_id, record_id) in seen:
+                continue
+            seen.add((package_id, record_id))
+            link = {"link_package": package_id, "link_record": record_id} if depth else {}
+            if depth >= CHAIN_DEPTH:
+                # 超过上限的头一版就是最早那版（链正好长出一版）的那一回报一次；以后每改一回链又长一版，不再报（复审二第 3 条）
+                if not _has_earlier(package_id, record_id, refs):
+                    problems.append({**about, "reason": RETRACT_CHAIN_TOO_LONG, **link})
+                continue
+            reason, version, earlier = _version(package_id, record_id, source=item.rule.source, speaker=speaker, refs=refs,
+                                                away=away, kept=same, moved=elsewhere, config=config, patterns=patterns)
+            if version is not None:
+                versions.append(version)
+            if reason in RETRACT_QUIET:
+                quiet = quiet if depth else reason
+            elif reason is not None:
+                problems.append({**about, "reason": reason, **link})
+                if reason == RETRACT_NOT_FOUND and not depth and item.package_id in results:
+                    results[item.package_id].note(NOTE_SUPERSEDES_ELSEWHERE)
+            walk.extend((earlier_package, earlier_record, depth + 1) for earlier_package, earlier_record in earlier)
+        if versions:
+            slips.append({**about, "versions": versions})
+        unresolved += problems
+        if not versions and not problems and quiet is not None:
+            unresolved.append({**about, "reason": quiet})
+    return slips, unresolved
+
+
+def _load_refs(refs_dir: Path, config: ConvertConfig, skip: Collection[str]) -> dict[str, tuple[Path, Mapping, Rule] | None]:
+    """参照目录里的 1.2 包（投过的：上一包、撤回改正的目标）：包号 → (文件, 内容, 规则)，读不了的是 None。这一批要投的（skip）不算。"""
+    found: dict[str, tuple[Path, Mapping, Rule] | None] = {}
+    results: list[PackageResult] = []
+    seen: set[str] = set(skip)
+    for path in sorted(refs_dir.glob("*.json")):
+        if path.name == MANIFEST_NAME:
+            continue
+        read = _read_package(path, config, results, seen)
+        if read is not None:
+            found[read[0]["package_id"]] = (path, read[0], read[1])
+        elif results and results[-1].package_id and results[-1].error != DUPLICATE:
+            found.setdefault(results[-1].package_id, None)
+    return found
+
+
+def _load_batches(refs_dir: Path) -> dict[str, str]:
+    """参照目录里 manifest.json 写的哪几个包当初是一批转的（feed12 写：{"batches": {1.2 包号: 那一批的记号}}）。没写、读不了的是
+    空的：每个包只当它自己一批。"""
+    try:
+        data = json.loads((refs_dir / MANIFEST_NAME).read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        return {}
+    batches = data.get("batches") if isinstance(data, Mapping) else None
+    if not isinstance(batches, Mapping):
+        return {}
+    return {key: value for key, value in batches.items() if isinstance(key, str) and isinstance(value, str) and value}
+
+
 def convert_directory(
     input_dir: Path,
     out_dir: Path,
@@ -1015,17 +1308,28 @@ def convert_directory(
     revision: int = 1,
     max_chars: int = MAX_RAW_CHARS,
     attachments_dir: Path | None = None,
+    refs_dir: Path | None = None,
 ) -> ConvertReport:
     """转一个目录下的 1.2 包，写到 out_dir/<来源>/<packet_id>.md。输入只读，附件的文件也只读。
 
     out_dir 可以直接是数据目录下的 inbox-test：写法就是规范第 8 节的投递。
     每个包写之前都过一遍 validate_packet，没过的不写。
     附件的 relative_path 相对这个 1.2 包所在的目录；给了 attachments_dir 就相对 attachments_dir/<1.2 包号>/。
+    refs_dir（D482，feed12 给）：投过的 1.2 包，只当参照，不写出来。
+    - 这一批要投的包的上一包：照当初的样子转（只认它自己包里的撤回、改正），一起编新包号、接 continues，跟当初投的一样；编出来的
+      新包号写进报告的 refs，拿去跟当初投的比。新包里的撤回、改正指着它的不在重转里删（D453 第三节第 2 条：删了，上一包这回不投，
+      账本里那句照旧算数；新包号一变，后面的包还投不进去）。
+    - 撤回、改正的目标在参照里的：一条指着的一条写成一张撤回单（ConvertReport.retractions），目标那条连同它一路改过来的每一版各一项，
+      改正不撤这一批写进包的话里还说着的，删了的整条撤、还说着的照挪走撤（D500）；没写成的、链上认不出的连原因记在 unresolved
+      （_resolve_elsewhere）。参照目录的 manifest.json 写着哪几个包当初是一批转的（_load_batches），没有就每个包只当它自己一批。
+    不给 refs_dir 的跟以前一样：目标不在这一批的只记一笔 supersedes_not_in_batch。
     """
     if not input_dir.is_dir():
         raise ConfigError("放 1.2 包的目录不存在")
     if attachments_dir is not None and not attachments_dir.is_dir():
         raise ConfigError("放附件的目录不存在")
+    if refs_dir is not None and not refs_dir.is_dir():
+        raise ConfigError("放参照的 1.2 包的目录不存在")
     check_out_dir(out_dir, env)
     report = ConvertReport()
     loaded: list[tuple[Path, Mapping, Rule]] = []
@@ -1037,7 +1341,8 @@ def convert_directory(
         if read is not None:
             loaded.append((path, read[0], read[1]))
 
-    targets = _supersede_targets(loaded)
+    refs = _load_refs(refs_dir, config, {data["package_id"] for _, data, _ in loaded}) if refs_dir is not None else {}
+    targets = _supersede_targets(loaded, refs=refs_dir is not None)
     packages: list[_Package] = []
     for path, data, rule in loaded:
         base = path.parent if attachments_dir is None else _package_dir(attachments_dir, data["package_id"])
@@ -1048,6 +1353,19 @@ def convert_directory(
         if package is not None:
             packages.append(package)
     report.packages.sort(key=lambda result: result.file)  # 报告按文件名排，没转成的也在自己的位置上
+    # 上一包（参照里的）：照当初的样子转（只认它自己包里的撤回、改正），一起编号、接 continues，不写出来
+    wanted = {package.previous for package in packages if package.previous is not None}
+    previous: list[_Package] = []
+    for package_id in sorted(wanted):
+        entry = refs.get(package_id)
+        if entry is None:
+            continue
+        path, data, rule = entry
+        _, package = _prepare(path.name, data, rule, config=config, patterns=patterns, targets=_supersede_targets([entry]))
+        if package is not None:
+            previous.append(package)
+    written = {id(package) for package in packages}
+    packages += previous
 
     # 按来源和时间排好再编号，同一批输入每次编出来都一样
     packages.sort(key=lambda package: (package.rule.source, package.covers_to, package.result.package_id))
@@ -1061,8 +1379,15 @@ def convert_directory(
             package.result.packets.append(part.packet_id)
         planned.append(parts)
     _link(packages, planned)
+    report.refs = [{"package_id": package.result.package_id, "source": package.rule.source, "packets": list(package.result.packets)}
+                   for package in sorted(previous, key=lambda one: one.result.package_id or "")]
 
+    # 这一批写进包的每一小句的指纹，照来源分：隔批的改正不撤这一批里同一个来源、同一个人还说着的（D482 复审第 1、4 条，D496），
+    # 别的来源里还说着的算挪了格；隔批删了的整条撤，这一批哪个来源里还说着的都照挪走撤（D500）
+    kept: dict[str, set[str]] = {}
     for package, parts in zip(packages, planned):
+        if id(package) not in written:
+            continue  # 参照：不写出来
         attached = _attachments_for_parts(package, parts, patterns)
         for part in parts:
             text = _render(part, env=env, revision=revision)
@@ -1071,7 +1396,16 @@ def convert_directory(
                 package.summaries if part.number == len(parts) else (),
                 attached.get(part.number),
             )
-            _write(part, text, len(parts), out_dir, registry=registry, env=env, report=report, attached=attached.get(part.number))
+            packet = _write(part, text, len(parts), out_dir, registry=registry, env=env, report=report,
+                            attached=attached.get(part.number))
+            if packet is not None and targets.elsewhere:
+                kept.setdefault(package.rule.source, set()).update(sentence_hash(one.speaker, one.text) for one in iter_sentences(packet))
+    if refs_dir is not None:
+        report.retractions, report.unresolved = _resolve_elsewhere(
+            targets, {package_id: (entry[1], entry[2]) if entry else None for package_id, entry in refs.items()},
+            batches=_load_batches(refs_dir), kept=kept,
+            results={result.package_id: result for result in report.packages if result.package_id},
+            config=config, patterns=patterns)
     return report
 
 
@@ -1092,7 +1426,8 @@ def _write(
     env: str,
     report: ConvertReport,
     attached: _PartAttachments | None = None,
-) -> None:
+) -> Packet | None:
+    """校验、写出一个包，记进报告。返回校验时解析好的包（没过校验、没写的是 None）。"""
     package = part.package
     source = package.rule.source
     name = f"{part.packet_id}.md"
@@ -1100,10 +1435,10 @@ def _write(
         packet = validate_packet(text.encode("utf-8"), filename=name, directory=source, library=env, registry=registry)
     except Rejected as rejected:
         report.rejected.append({"packet_id": part.packet_id, "code": rejected.code, "detail": rejected.detail})
-        return
+        return None
     except (OverflowError, ValueError, UnicodeError) as error:  # 前面都拦住了，这里只防万一，不让一个包拖垮整批
         report.rejected.append({"packet_id": part.packet_id, "code": "unwritable", "detail": type(error).__name__})
-        return
+        return None
     deliver(out_dir / source, name, text)
     warnings: dict[str, int] = {}
     for warning in packet.warnings:
@@ -1145,3 +1480,4 @@ def _write(
                 "kept_chars": len(content.text),
             }
         )
+    return packet

@@ -233,11 +233,11 @@ def test_the_placeholder_says_how_to_join_and_needs_no_settings(monkeypatch: pyt
 
 # ---------- 审阅块 1 提的：帮助里的先后 ----------
 
-# 搬以前（24611ef）命令表的先后。搬走的命令挂回原来的位置（cli.build_parser 里的 put_back）：帮助、用法那一行一条不挪
+# 搬以前（24611ef）命令表的先后（outward 是 D387 ① 新加的，挂在 share 后面）。搬走的命令挂回原来的位置（cli.build_parser 里的 put_back）：帮助、用法那一行一条不挪
 BEFORE = ["version", "versions", "regress", "backup", "restore-check", "rebuild", "release", "cycle", "schedule", "sources",
           "drill", "demo", "gold", "selfcheck", "quiz", "init", "intake", "patrol", "raw-search", "serve", "query",
-          "convert-1.2", "mail-import", "windows", "extract", "verify", "write", "withdraw", "purge", "freeze", "share",
-          "review", "audit", "entities", "export-facts", "score", "soft", "side", "graph"]
+          "convert-1.2", "mail-import", "windows", "extract", "verify", "write", "retract", "withdraw", "purge", "freeze", "share",
+          "outward", "review", "audit", "entities", "export-facts", "score", "soft", "side", "graph"]
 
 
 def _command_table(parser: argparse.ArgumentParser) -> tuple[list[str], list[str]]:

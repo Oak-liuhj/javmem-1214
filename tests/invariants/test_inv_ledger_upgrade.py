@@ -9,8 +9,8 @@
 - 发出去的迁移文件一个字不再改（钉指纹）；新加的要钉上。
 
 怎么证：跑真的升版程序（migrate 只给前 v 个迁移文件，就造出第 v 版的账本）。数据用 query_world 那个小世界拿真代码写出来的
-最新账本，照每一版有的表、有的列投到那一版上（那一版放不下的行跳过），再升。30 个迁移一共 180 句，每句后面断一回
-（加上“整个文件跑完、Python 那一步之前”，一共 210 处），平时每处都核“撤销得一字不差”，深的那一档每处再接着升完、和没断
+最新账本，照每一版有的表、有的列投到那一版上（那一版放不下的行跳过），再升。31 个迁移一共 184 句，每句后面断一回
+（加上“整个文件跑完、Python 那一步之前”，一共 215 处），平时每处都核“撤销得一字不差”，深的那一档每处再接着升完、和没断
 过的比，另外在子进程里每个迁移断两处、让进程当场死。
 """
 
@@ -68,6 +68,7 @@ PINNED = {
     "0028_raw_norm_tail.sql": "6c5fc8fc9b1fb1d5d721b58b40d2446cdee95237dd867d962ca10c9fd1993402",
     "0029_queued_at.sql": "4d91eed9edbd0bd635f262bd857ab7c672df0a8f88eff6666fbadb4ee6dc24b3",
     "0030_shares.sql": "c0e6328d209b90ca90c779daee9212e8cf15393c850c03354174494fb4daa0ee",
+    "0031_outward.sql": "e44b31274525947bc88fdca0d2640b0b6c3d7251caf17701121485dea2dde7d0",
 }
 
 # 升上来以后，老行留空（或者照列的默认值）、新写的会有值的列：读的地方都得认空的（体检报告第六节、写账上笔记）。
@@ -260,7 +261,7 @@ def test_every_start_version_upgrades_like_fresh(source: Path, versions: dict[in
 
 
 def cut_points(every: bool = FULL) -> Iterator[tuple[int, int]]:
-    """(第几个迁移, 第几句以后断)：深的那一档每个迁移从第 0 句到句数全部（210 处）；平时每个迁移断头、中间、末尾三处。"""
+    """(第几个迁移, 第几句以后断)：深的那一档每个迁移从第 0 句到句数全部（215 处）；平时每个迁移断头、中间、末尾三处。"""
     for index, migration in enumerate(MIGRATIONS):
         count = len(statements(migration.sql))
         for after in range(count + 1) if every else sorted({0, count // 2, count}):
@@ -268,12 +269,12 @@ def cut_points(every: bool = FULL) -> Iterator[tuple[int, int]]:
 
 
 def test_cut_points_are_what_the_docstring_says() -> None:
-    assert sum(len(statements(one.sql)) for one in MIGRATIONS) == 180
-    assert len(list(cut_points(every=True))) == 210
+    assert sum(len(statements(one.sql)) for one in MIGRATIONS) == 184
+    assert len(list(cut_points(every=True))) == 215
 
 
 def test_a_cut_anywhere_undoes_the_whole_version(versions: dict[int, Path], tmp_path: Path) -> None:
-    """断在哪一句（210 处全走）：报错往外抛；版本号不动；表和每一行（连全文索引的影子表）跟升以前一字不差；外键开关开回来。
+    """断在哪一句（215 处全走）：报错往外抛；版本号不动；表和每一行（连全文索引的影子表）跟升以前一字不差；外键开关开回来。
     深的那一档每处再照常升到最新，和第 index 版直接升上来的一模一样。"""
     problems: list[str] = []
     finished: dict[int, tuple[object, ...]] = {}

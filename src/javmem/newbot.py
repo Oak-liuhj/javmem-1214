@@ -71,6 +71,8 @@ MAX_TEXT = 1000  # 单子上别的文字最长多少字
 COMMAND_STREAM = 64  # 巡检拼进命令里的流的编号最长多少字
 BOM = "﻿"
 WRITE_ORDER = ("别名表", "身份", "来源登记", "转换规则")  # 停在哪一步都读得通的先后
+ADD_FORMAT = "javmem-sources-add/1"  # sources add --json 的写法（D443：工作台“自动建格子”读）
+FILE_KINDS = {"来源登记": "sources", "转换规则": "convert", "身份": "access", "别名表": "lexicon"}  # --json 里每份配置的 kind
 REPLACE_TRIES = 4
 EXIT_OK, EXIT_CONFIG = 0, 2
 
@@ -331,6 +333,7 @@ class Draft:
     missing: list[str] = field(default_factory=list)  # 没配的设置：--yes 报 2（审阅 L2）
     from_list: bool = False  # 单子上有这条流
     warnings: list[str] = field(default_factory=list)  # 紧跟着头一行打的醒目提醒（借了看得宽的身份，m32 中等 1）
+    identity: dict[str, object] | None = None  # 新 Bot 用的身份（--json 用）：名字、新加的还是已经有的、能看什么；没配身份配置的 None
 
 
 def _fold(text: str) -> str:
@@ -992,10 +995,13 @@ def make_draft(args: argparse.Namespace, settings: Settings) -> Draft:
             draft.warnings.append(f"注意：新 Bot 将用看得宽的身份 {zone}（它能看：{scope}）：你用 --same-as {pick.same_as} "
                                   "说了它和那一条是同一个 Bot")
         draft.identity_line = f"新 Bot 用的身份（JAVMEM_CALLER）：{zone}（已经有，不动），它能看：{scope}"
+        draft.identity = {"name": zone, "new": False, "env": existing.get("env"), "partitions": existing.get("partitions"),
+                          "sensitive": existing.get("sensitive"), "narrow": _narrow(existing, zone)}
     else:
         if convert_text and stamps:  # 新加的身份不带标记（只拟最窄的），看不到新规则整包打的包（m33 中等 A）
             raise ConfigError(_stamp_problem(zone, stamps, f"{zone}、general，不带敏感标记", new=True))
         draft.identity_line = f"新 Bot 用的身份（JAVMEM_CALLER）：{zone}（新加的），它能看：{zone}、general，不带敏感标记"
+        draft.identity = {"name": zone, "new": True, "env": PROD, "partitions": [zone, GENERAL], "sensitive": [], "narrow": True}
         change = FileChange("身份", settings.access_file,
                             [f"identities 加上 {zone}：只看 {zone} 和 {GENERAL}，不带敏感标记"], access_text)
         fields = [("env", PROD), ("partitions", _flow([zone, GENERAL])), ("sensitive", "[]")]
@@ -1207,6 +1213,9 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     add.add_argument("--no-convert", action="store_true", help="不加转换规则（新格式的包，不用转）")
     add.add_argument("--yes", action="store_true", help="写进配置（不加只打出来）；要带 --confirm")
     add.add_argument("--confirm", metavar="指纹", help="不加 --yes 时打出来的这一份的指纹：写的就是看过的那一份")
+    add.add_argument("--json", action="store_true",
+                     help="机器读的输出（给工作台）：只打一份 JSON（拟好的单子、指纹、要写哪几份、写完各自的 sha256），"
+                          "人看的那几行不打；出错照旧在标准错误里说、退出码 2")
     pending = commands.add_parser("pending", help="看单子上没登记的流、登记了却还没转换规则的流（只读）")
     pending.add_argument("--json", action="store_true", help="输出 JSON")
 
@@ -1275,12 +1284,63 @@ def _list_pending(args: argparse.Namespace, settings: Settings, out: Out) -> int
     return EXIT_OK
 
 
+def _sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _on_disk(path: Path, expected: str) -> bool | None:
+    """这一份现在的 sha256 是不是写进去的那一份（读不了的 None）。"""
+    try:
+        return _sha256(path.read_bytes()) == expected
+    except OSError:
+        return None
+
+
+def _machine_view(draft: Draft, seen: str, backups: Sequence[Path] | None = None) -> dict[str, object]:
+    """--json 打的那一份（ADD_FORMAT，D443）：拟好的单子（流、来源编号、Bot、进哪个区、新 Bot 用的身份）、指纹、要写的每一份
+    配置（kind、路径、写成什么样的 sha256：就是 apply_draft 换上去的那几个字节）。写了的（backups 不是 None）每份再加原样的
+    拷贝在哪、写完那一刻读回来的 sha256 对不对得上（on_disk）；单子上那一条划掉没有（pending_dropped）由 run 划完再填。
+    认不出写法的那一份没有 sha256，带上要手动加的几行。只拿 Draft 里已经有的，拟和写都不因为它变。"""
+    files: list[dict[str, object]] = []
+    for change in draft.changes:
+        data = change.new_text.encode("utf-8") if change.new_text is not None else None
+        one: dict[str, object] = {
+            "kind": FILE_KINDS[change.label], "label": change.label, "path": str(change.path), "auto": data is not None,
+            "why_not": change.why_not, "lines": list(change.lines), "manual": list(change.manual) if data is None else [],
+            "sha256": _sha256(data) if data is not None else None,
+        }
+        if backups is not None and data is not None:
+            one["backup"] = next((str(backup) for backup in backups if backup.parent == change.path.parent
+                                  and backup.name.startswith(f"{change.path.name}.bak-")), None)
+            one["on_disk"] = _on_disk(change.path, _sha256(data))
+        files.append(one)
+    return {
+        "format": ADD_FORMAT, "written": backups is not None,
+        "can_write": not draft.missing and all(change.new_text is not None for change in draft.changes),
+        "fingerprint": seen, "stream": draft.stream, "source_id": draft.source_id, "bot": draft.bot,
+        "framework": draft.framework, "waiting": draft.waiting, "from_list": draft.from_list,
+        "zone": draft.zone, "zone_new": draft.zone_new, "zone_why": draft.zone_why, "zone_lines": list(draft.zone_lines),
+        "identity": draft.identity, "files": files, "warnings": list(draft.warnings), "notes": list(draft.notes),
+        "missing": list(draft.missing),
+    }
+
+
+def _dump(view: Mapping[str, object]) -> str:
+    return json.dumps(view, ensure_ascii=False, indent=2, default=str)  # default：身份配置里写法怪的值照字面说
+
+
 def run(args: argparse.Namespace, settings: Settings, *, out: Out = print, stamp: str | None = None) -> int:
     if args.sources_command == "pending":
         return _list_pending(args, settings, out)
 
+    machine = getattr(args, "json", False)  # --json：人看的那几行都不打，最后只打一份 JSON（D443）
+
+    def say(line: str) -> None:
+        if not machine:
+            out(line)
+
     draft = make_draft(args, settings)
-    _show(draft, out)
+    _show(draft, say)
     if not args.yes and not draft.missing and all(change.new_text is not None for change in draft.changes):
         # 只打出来的这一遍也先在临时目录里读一遍（D263 第 6 条、m32 第 11 条）：读不通的不给指纹，免得点了头才知道
         try:
@@ -1289,6 +1349,9 @@ def run(args: argparse.Namespace, settings: Settings, *, out: Out = print, stamp
             raise ConfigError(f"拟好的这一份在临时目录里读不通（{error}）：不给指纹，什么都没写") from None
     seen = fingerprint(draft)
     if not args.yes:
+        if machine:
+            out(_dump(_machine_view(draft, seen)))
+            return EXIT_OK
         out(f"这一份的指纹：{seen}（看过没问题，再跑一遍加上 --yes --confirm {seen} 写进配置）")
         out("只打出来了，什么都没写。")
         return EXIT_OK
@@ -1302,15 +1365,20 @@ def run(args: argparse.Namespace, settings: Settings, *, out: Out = print, stamp
                           "从部署的启动脚本跑")
     stamp = stamp or settings.now().strftime("%Y%m%d-%H%M%S")
     backups = apply_draft(draft, settings, stamp)
-    out("写好了：" + "、".join(change.label for change in draft.changes) + "。原样的拷贝：" + "、".join(b.name for b in backups))
+    view = _machine_view(draft, seen, backups) if machine else {}  # 写完那一刻就读回来核 sha256（D443：补 ack 以前拿它比）
+    say("写好了：" + "、".join(change.label for change in draft.changes) + "。原样的拷贝：" + "、".join(b.name for b in backups))
+    dropped: bool | None = None
     if settings.data_dir is not None:
         try:
             dropped = drop_pending(settings.logs_dir, draft.stream)
         except OSError as error:  # 单子只是提醒：写好了的不因为它报错（审阅 L3）
-            out(f"单子上那一条没划掉（{type(error).__name__}）：小帮手下一回会自己划掉，不用管")
+            say(f"单子上那一条没划掉（{type(error).__name__}）：小帮手下一回会自己划掉，不用管")
         else:
             if dropped and draft.convert_path is not None:
-                out(f"单子上 {draft.stream} 划掉了：下一轮小帮手就开始转它攒着的包")
+                say(f"单子上 {draft.stream} 划掉了：下一轮小帮手就开始转它攒着的包")
             elif dropped:
-                out(f"单子上 {draft.stream} 划掉了")
+                say(f"单子上 {draft.stream} 划掉了")
+    if machine:
+        view["pending_dropped"] = dropped
+        out(_dump(view))
     return EXIT_OK

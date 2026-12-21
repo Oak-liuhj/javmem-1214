@@ -60,11 +60,12 @@ KIND_TEXT = {
     "correction": "纠正（财务投资的关系被纠正，先挡着等你说照改，J4.6）",
     "correction_unmatched": "纠正（抽取没抽出来、对上了一条现行关系，问你是不是说它，J4.6）",
     "correction_other": "纠正（只说了新的那一条，问你旧的那一条还算不算，J4.6）",
-    SHARE_ORIGIN_WITHDRAWN: "点名共享：原条撤回了，共享的那条先藏着（H3.4）",
+    SHARE_ORIGIN_WITHDRAWN: "点名共享：原条撤回了、或者照的话成了 private，共享的那条先藏着（H3.4）",
     SHARE_ORIGIN_CHANGED: "点名共享：原条被新说法替代了、结束了，共享的那条照旧在（H3.4）",
     SHARE_ORIGIN_GONE: "点名共享：原条重抽以后没了，共享的那条照旧在（H3.4）",
     "other": "其他",
 }
+PRIVATE_SHARE_TEXT = "点名共享：共享出去的那句照的话成了 private（不上云），共享的那条先藏着（INV-S-3）"  # 种类照旧是 share_origin_withdrawn
 OWNER_WORDS_TEXT = "和主人原话的冲突（外部内容说的）"  # D204：种类照旧是 frozen_conflict，列出来时这样写
 RETOLD_TEXT = "和主人点过的冲突（点完以后 Bot、同事又说回来的）"  # 一样的种类，新说的那一边没有外部内容（D322）
 CHOICES = {KEEP_FROZEN: "frozen", KEEP_NEW: "new", KEEP_BOTH: "both", KEEP_HIDDEN: "hidden"}
@@ -254,6 +255,7 @@ def _detail(conn: sqlite3.Connection, kind: str, claims: dict[str, object]) -> d
             "origin_id": origin, "origin_zone": json.loads(share["origin_partitions"]),
             "origin": _item(conn, origin), "changed": _item(conn, changed) if isinstance(changed, str) else None,
             "partly": bool(claims.get("partly")),  # 原条靠别的包还在，撤回的是共享出去的那句话照着写的那几句（H3.23 B3）
+            "private": bool(claims.get("private")),  # 照着写的那几句所在的包后来标成了 private：放不回来（INV-S-3）
         }
     return {"claims": claims}
 

@@ -5,6 +5,10 @@
 
 **算差别的：** 字、数。数里头的小数点、冒号、斜线、横线，数前面的正负号，括号里只有一个数的（账上是负数）；百分号、币种、问号；
 “C#”的井号；没做好、没通过、等着、涨、跌这几样记号（❌⏳▲▼，SIGNS）：✅ 换成 ❌ 不是一句。别的表情换成另一个的也不是一句。
+
+**句首的重点记号（4a）：** Bot 常在句首放个 🔴🟠🟡🔄📈📉、后面空一格，当重点记号用。said 照旧当它是“没通过、等着、涨、跌”；比撤回过的话时
+（javmem.repeats）去掉了也比一回（forms、alike）。❌🚫⏳ 有意思，不去；不在句首的、后面没空的不算。同一个包换了版本（raw.index）不这样比。
+已知不去的：前面带编号的（“1. 🔴 …”：编号算字）、两个记号挨着没空格的（“🔴🔴 …”）。
 """
 
 from __future__ import annotations
@@ -37,6 +41,7 @@ _SIGNS = {"×": "❌✖✗✘☒❎🔴👎🚫⛔🛑", "…": "⏳⌛🔄🟡�
 _SIGN_OF = {char: sign for sign, chars in _SIGNS.items() for char in chars} | {"↑": "↑", "↓": "↓"}
 _DONE = frozenset("✅✔☑🟢👍🆗✓")  # 打勾：加不加都一样
 _KEPT = frozenset("%‰?°")  # 是标点、符号，可是有意思的
+_LEAD = re.compile("[🔴🟠🟡🔄📈📉]\ufe0f?\\s+")  # 句首当重点记号的（4a）
 
 
 class Said(NamedTuple):
@@ -116,6 +121,27 @@ def same(one: str, other: str) -> bool:
 
 def same_faces(one: str, other: str) -> bool:
     return not one or not other or one == other
+
+
+def said_lead(text: str) -> Said | None:
+    """句首有重点记号（_LEAD）的，去掉以后比的写法；没有的回 None。句首：前面只有 said 不算的东西（空白、markdown 记号、包的记号、别的
+    表情）。几个连着的都去掉。"""
+    rest, cut = text, False
+    while (mark := _LEAD.search(rest)) is not None and not said(rest[: mark.start()]).key:
+        rest, cut = rest[: mark.start()] + rest[mark.end():], True
+    return said(rest) if cut else None
+
+
+@lru_cache(maxsize=8192)
+def forms(text: str) -> tuple[Said, ...]:
+    """比撤回过的话时一句话的几种写法：said 的；句首有重点记号的，再加上去掉了的。"""
+    form, lead = said(text), said_lead(text)
+    return (form,) if lead is None or lead.key == form.key else (form, lead)
+
+
+def alike(one: str, other: str) -> bool:
+    """比撤回过的话用的（javmem.repeats）：same，或者句首的重点记号去掉了一样（一边有、两边都有都算）。"""
+    return any(left.key == right.key and same_faces(left.faces, right.faces) for left in forms(one) for right in forms(other))
 
 
 def digest(key: str) -> str:

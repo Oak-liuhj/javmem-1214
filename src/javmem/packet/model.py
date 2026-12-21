@@ -54,6 +54,7 @@ class PacketHeader:
     entities: tuple[str, ...]
     continues: str | None
     mailbox: str | None
+    section_by: str | None = None  # session：一个小节一段会话（转换器照 1.2 的 section_by 写），时间倒退只在小节里比
 
     @property
     def tags(self) -> tuple[str, ...]:

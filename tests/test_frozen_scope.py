@@ -368,6 +368,23 @@ def test_the_question_says_where_the_frozen_words_came_from(tmp_path: Path, monk
         assert seen_by(one, GOODS, GOODS) == followed(WIDE, NARROW, PAY)
 
 
+def test_a_shell_said_again_by_another_packet_keeps_where_it_came_from(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """三审剩的那条低的（review-fix1 最后一看，_refresh_fact）：冻结的那条只剩空壳（第一包那句没了），第二包在同一个范围里又说了一遍，
+    证据整个换成第二包的，第一包的出处原来不记一笔：第二包一撤回，问主人的那条只写第二包，看不出他冻的那一句出自第一包。现在照
+    _fold_frozen 那样记一笔（_note_origin），问他的那条写全；第一包再说起它，冻结照旧跟着。"""
+    world = new_world(tmp_path / "one", monkeypatch)
+    first, second = (f"{day}_2330_all-bot" for day in (FIRST, SECOND))
+    save(world, chat(FIRST, 1, NARROW, GOODS))
+    freeze_where(world, "1 = 1")
+    save(world, chat(FIRST, 2, NARROW, NOTHING))  # 那句话没了：冻结的空壳
+    save(world, chat(SECOND, 1, NARROW, GOODS))  # 别的包在同一个范围里又说了
+    assert [(scope_of(row), row["frozen"]) for row in facts(world)] == [(NARROW, 1)]
+    assert [tuple(row) for row in world.rows("SELECT decision, code FROM review_queue")] == [("noted", "")]  # 记了一笔，不是问话
+    withdraw(world.settings, "prod", packets=[second])
+    (asked,) = claims_of(world, "other")
+    assert (asked["packets"], asked["withdrawn"]) == ([first, second], [second])
+    assert [(one["sentence"].split("#")[0], one["revision"]) for one in asked["said"]] == [(first, 1)]
+
 @pytest.mark.parametrize("then", ["第一包也撤回了", "第一包又说起它", "那一版彻底删了", "解除冻结"])
 def test_the_note_goes_when_it_no_longer_holds(world: World, then: str) -> None:
     """记着的“还出自第一包”，不作数了就不写：第一包也撤回了、又说着它了（证据里自己有了）、说过它的那一版彻底删了、主人解除过冻结（再冻上的是
@@ -693,14 +710,88 @@ def test_another_person_with_the_same_job_is_not_refused(world: World) -> None:
     assert len(claims_of(world, "frozen_conflict", decided=True)) == 1
 
 
-def test_his_own_words_without_a_freeze_are_left_as_they_were(world: World) -> None:
-    """原来那条是主人原话、没冻结的（D204），后说的是外部邮件，他定了留原来的：两边换到了不同的范围，照旧各算各的（谁后说听谁的是照每一句
-    算的，隔着范围没法一起算），这里只管冻结的。"""
-    save(world, chat(FIRST, 1, NARROW, OLD), chat(SECOND, 1, NARROW, f"all-bot：{MAIL}{NEW}"))
+HIS, LETTER = chat(FIRST, 1, NARROW, OLD), chat(SECOND, 1, NARROW, f"all-bot：{MAIL}{NEW}")
+
+
+def his_words_settled(world: World) -> None:
+    """原来那条是主人原话、没冻结的（D204），后说的是外部邮件，他定了留原来的。"""
+    save(world, HIS, LETTER)
+    answer(world, "frozen_conflict", "frozen")
+    assert status_of(world) == {KEPT: (NARROW, False, "verified", None), REFUSED: (NARROW, False, "verified", KEPT)}
+
+
+@pytest.mark.parametrize(("his", "letter", "expected"), [
+    (None, PAY, {KEPT: (NARROW, False, "verified", None), REFUSED: (PAY, False, "verified", KEPT)}),  # 看得到信的都看得到他说的
+    (PAY, None, {KEPT: (PAY, False, "verified", None), REFUSED: (NARROW, False, "verified", "self")}),  # 看不全的：谁问都不现行
+    (PAY, PAY, {KEPT: (PAY, False, "verified", None), REFUSED: (PAY, False, "verified", KEPT)}),  # 两包一起换：照旧，不再问
+])
+def test_his_own_words_without_a_freeze_keep_the_ruling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, his, letter, expected) -> None:  # type: ignore[no-untyped-def]
+    """INV-S-4：主人原话、没冻结的那条，和外部邮件对不上，他定了留原来的；后来一包或者两包换了范围（原话都还在）：定过的照旧算数，不再问，
+    他否掉的不又成现行（和冻结的那一种一样，D340）。重建也一样。"""
+    world = new_world(tmp_path / "one", monkeypatch)
+    his_words_settled(world)
+    again = [chat(FIRST, 2, his, OLD)] if his else []
+    again += [chat(SECOND, 2, letter, f"all-bot：{MAIL}{NEW}")] if letter else []
+    save(world, *again)
+    for one in (world, rebuilt(world, tmp_path / "two", monkeypatch, HIS, LETTER, *again)):
+        assert status_of(one) == expected and not claims_of(one, "frozen_conflict")
+        assert current(one, "owner") == {"示例物流"}
+        assert "示例快递" not in set().union(*(current(one, name) for name in ("biz", "biz-pay", "both")))
+
+
+def test_his_own_words_gone_lets_the_letter_count(world: World) -> None:
+    """INV-S-4 的另一半：他那句原话后来没了（包重发、那句话删了），定过的不再算：信里说的照常现行（没冻结的，谁后说听谁的）。"""
+    his_words_settled(world)
+    save(world, chat(SECOND, 2, PAY, f"all-bot：{MAIL}{NEW}"))
+    save(world, chat(FIRST, 2, NARROW, NOTHING))
+    assert status_of(world) == {REFUSED: (PAY, False, "verified", None)}
+
+
+@pytest.mark.parametrize("letter", [None, PAY])
+def test_his_later_words_win_over_his_old_ruling(world: World, letter) -> None:  # type: ignore[no-untyped-def]
+    """审阅 S-4 第 1 条：他定了留原话（没冻结）；后来他自己也说了信里那个新值（和信在一个范围）：谁后说听谁的，新值现行。信换没换过范围
+    都一样（以前换过范围的被老裁定压着）。冻结的那一种照旧挡着（D340）。"""
+    his_words_settled(world)
+    scope = letter or NARROW
+    if letter:
+        save(world, chat(SECOND, 2, letter, f"all-bot：{MAIL}{NEW}"))
+    save(world, chat(THIRD, 1, scope, NEW))
+    assert status_of(world)[REFUSED][3] is None
+    assert "示例快递" in current(world, "biz-pay" if letter else "biz")
+
+
+@pytest.mark.parametrize(("his", "letter"), [(PAY, WIDE), (WIDE, PAY), (PAY, WIDE_PAY), (WIDE_PAY, PAY)])
+def test_both_moving_apart_in_one_round_keep_the_ruling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, his, letter) -> None:  # type: ignore[no-untyped-def]
+    """审阅 S-4 第 2 条：原话、信在同一轮写账里换到两个不同的新范围：定过的照旧算数，不再问，和分两轮写一样。"""
+    one = new_world(tmp_path / "one", monkeypatch)
+    his_words_settled(one)
+    save(one, chat(FIRST, 2, his, OLD), chat(SECOND, 2, letter, f"all-bot：{MAIL}{NEW}"))
+    two = new_world(tmp_path / "two", monkeypatch)
+    his_words_settled(two)
+    save(two, chat(FIRST, 2, his, OLD))
+    save(two, chat(SECOND, 2, letter, f"all-bot：{MAIL}{NEW}"))
+    assert status_of(two)[REFUSED][3] is not None and not claims_of(two, "frozen_conflict")
+    assert status_of(one) == status_of(two) and not claims_of(one, "frozen_conflict")
+
+
+def test_his_words_dropping_out_lets_the_letter_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """审阅 S-4 第 3 条：原来那条还在（同事也说过），只是他那句原话没了（owner_said 1→0）：定过的不再算，信换到别的范围的那条照常现行，
+    和他那句原话整条没了一样；整本重建也一样。"""
+    world = new_world(tmp_path / "one", monkeypatch)
+    friend = chat("2031-03-06", 1, NARROW, "小李：老周在示例物流上班。")  # 同事前一天说的，另一个包：他那句没了，原来那条照旧在
+    save(world, friend, HIS, LETTER)
     answer(world, "frozen_conflict", "frozen")
     assert status_of(world)[REFUSED][3] == KEPT
-    save(world, chat(SECOND, 2, PAY, f"all-bot：{MAIL}{NEW}"))
-    assert status_of(world) == {KEPT: (NARROW, False, "verified", None), REFUSED: (PAY, False, "verified", None)}
+    moved = chat(SECOND, 2, PAY, f"all-bot：{MAIL}{NEW}")
+    save(world, moved)
+    assert status_of(world)[REFUSED] == (PAY, False, "verified", KEPT)
+    kept = world.rows("SELECT fact_id FROM facts WHERE content = ?", KEPT)[0][0]
+    gone = chat(FIRST, 2, NARROW, NOTHING)
+    save(world, gone)
+    assert world.rows("SELECT fact_id, owner_said FROM facts WHERE content = ?", KEPT)[0][:] == (kept, 0)  # 没删、没换编号
+    again = rebuilt(world, tmp_path / "two", monkeypatch, friend, HIS, LETTER, moved, gone)
+    for one in (world, again):
+        assert status_of(one)[REFUSED] == (PAY, False, "verified", None)
 
 
 def test_merging_two_spellings_keeps_the_refusal(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -730,6 +821,37 @@ def test_merging_two_spellings_keeps_the_refusal(tmp_path: Path, monkeypatch: py
     monkeypatch.setenv("JAVMEM_LEXICON_FILE", str(path))
     assert main(["entities", "--library", "prod", "--merge", proposal_of(world, path, "周建华"), "--note", "测试"]) == 0
     check("周建华")
+
+
+@pytest.mark.parametrize("undo", [False, True])
+def test_merging_a_frozen_shell_renumbers_it(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, undo: bool) -> None:
+    """INV-M-1：冻结着、没有说法的那条（它的包重发、那句话没了），把写错的名字并到标准的上：键换了，编号也照键换。不然以后又有人说同一件事，
+    那一窗写不进去（编号照键算，对不上那一行），那一包一直 failed、每次写账都再试。合并又撤销了的一样。"""
+    path = tmp_path / "lexicon.yaml"
+    path.write_text("format: javmem-lexicon/2\ndefault_where: [business]\naliases:\n  - type: 人\n    names: [周建华, 周建桦]\n", encoding="utf-8")
+    world = new_world(tmp_path / "one", monkeypatch)
+    spot = SpotModel([("工号", [("周建华", "人", "老周")]), ("老周", [("周建桦", "人", "老周")])],
+                     [("工号", "工号", "8807"), ("示例物流", "工作单位", "示例物流")])
+
+    def put(*packets: str) -> None:
+        take(world, *packets)
+        extract_into_store(world, spot)
+        assert main(["write", "--library", "prod", "--fake", "--fake-embeddings"]) == 0
+
+    put(chat(FIRST, 1, NARROW, "老周的工号是 8807。"), chat(SECOND, 1, NARROW, OLD))
+    shell = freeze_where(world, "attribute = '工作单位'")
+    put(chat(SECOND, 2, NARROW, NOTHING))
+    monkeypatch.setenv("JAVMEM_LEXICON_FILE", str(path))
+    assert main(["entities", "--library", "prod", "--merge", proposal_of(world, path, "周建华"), "--note", "测试"]) == 0
+    (row,) = facts(world, "attribute = '工作单位'")
+    assert row["fact_id"] == fact_id_of(str(row["merge_key"])) != shell and row["frozen"] == 1
+    assert world.rows("SELECT canonical_name FROM entities WHERE entity_id = ?", row["subject_entity_id"])[0][0] == "周建华"
+    if undo:
+        assert main(["entities", "--library", "prod", "--undo", "M0001", "--note", "测试"]) == 0
+    put(chat(THIRD, 1, NARROW, OLD))
+    assert not world.rows("SELECT packet_id FROM packets WHERE state = 'failed'")
+    (row,) = facts(world, "attribute = '工作单位'")
+    assert (row["frozen"], row["withdrawn_at"]) == (1, None) and world.rows("SELECT 1 FROM fact_claims WHERE fact_id = ?", row["fact_id"])
 
 
 def test_everything_that_names_the_old_id_is_rewritten(world: World) -> None:

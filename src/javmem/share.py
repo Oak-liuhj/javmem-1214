@@ -68,7 +68,7 @@ from javmem.pipeline.write import (
 )
 from javmem.raw.sentences import iter_sentences
 from javmem.redaction import load_patterns, scan_types
-from javmem.sources import RESERVED_TAG, SHARE_ZONE, Registry, Source, load_registry
+from javmem.sources import FROM_PRIVATE_TAG, RESERVED_TAG, SHARE_ZONE, Registry, Source, load_registry
 from javmem.timeutil import iso, parse_aware
 from javmem.usage import TokenLedger
 from javmem.yamlio import load_yaml
@@ -405,10 +405,13 @@ def make_draft(
 
 
 def _sensitive(row: sqlite3.Row, item_id: str, allow_sensitive: bool) -> tuple[str, ...]:
-    """原条的敏感标记（主人 12-09 第 3 件）：private 一律不能；别的要主人另起一张卡确认过、加 --allow-sensitive。"""
+    """原条的敏感标记（主人 12-09 第 3 件）：private 一律不能；主人从 private 放到哪个群的（from-private，D424）跟 private
+    一样一律不能；别的要主人另起一张卡确认过、加 --allow-sensitive。"""
     sensitive = tuple(sorted(json.loads(row["scope_sensitive"] or "[]")))
     if RESERVED_TAG in sensitive:
         raise ShareError(f"{item_id} 出自标了 private（不上云）的包：一律不能共享（看通用区的 Bot 都跑在云上的模型上）")
+    if FROM_PRIVATE_TAG in sensitive:
+        raise ShareError(f"{item_id} 出自主人从 private 放到群里的那几句（{FROM_PRIVATE_TAG}）：一律不能共享，放进哪个群就只在哪个群")
     if sensitive and not allow_sensitive:
         raise ShareError(
             f"{item_id} 带着敏感标记（{'、'.join(sensitive)}）：共享出去的不带标记，看通用区的身份都看得到。"
@@ -972,6 +975,10 @@ def share_review(conn: sqlite3.Connection, review_id: int) -> tuple[int, str] | 
     return int(claims["share"]), reason
 
 
+_PRIVATE_NOW = ("共享出去的那句话照的那几句，所在的包现在标成了 private（不上云），又没有别的包这么说：一律不能共享，放不回来。"
+                "可以删掉、接着藏着")
+
+
 def decide(settings: Settings, library_name: str, review_id: int, decision: str, *, store_dir: Path | None = None,
            vectors_dir: Path | None = None) -> int:
     """处理一条点名共享的待确认（javmem review --decide 认出是共享的转到这里；主人 12-09 第 2 件）：
@@ -995,6 +1002,8 @@ def decide(settings: Settings, library_name: str, review_id: int, decision: str,
         found = share_review(conn, review_id)
         open_row = conn.execute("SELECT decided_at FROM review_queue WHERE review_id = ?", (review_id,)).fetchone()
         share = conn.execute("SELECT * FROM shares WHERE share_id = ?", (found[0],)).fetchone() if found else None
+        # INV-S-3：照现在的账本判（审阅第 1 条）：问的时候不带 private、后来那一包才成了 private 的，也不放回来
+        private = share is not None and LedgerWriter(conn, extracted_by="", embedding_model="", register=False).share_turned_private(share)
         live = share is not None and _live_packet(conn, str(share["packet_id"]))
         withdrawn = share is not None and conn.execute(
             "SELECT 1 FROM packets WHERE packet_id = ?1 AND state = 'current' AND withdrawn_at IS NOT NULL"
@@ -1009,27 +1018,39 @@ def decide(settings: Settings, library_name: str, review_id: int, decision: str,
         raise ValueError(f"这种待确认不能这样定（可以定成：{'、'.join(_DECISIONS[reason])}）")
     back = reason == SHARE_ORIGIN_WITHDRAWN and decision == KEEP_FROZEN
     hide = reason == SHARE_ORIGIN_WITHDRAWN and decision == KEEP_HIDDEN
+    if back and private:  # INV-S-3：照着写的那几句成了 private、又没有别的包撑着的，一律不能共享，主人也放不回来
+        raise ValueError(_PRIVATE_NOW)
     if live and (decision == DROP or hide):
         # 收回、删掉：先撤回小包（拿不到锁什么都不动），撤回里跟着原条那一步把清单记成收回了。接着藏着、小包却看得到的
         # （上一次放回来断在中间：解除了撤回、还没重写）：也先撤回，不等下一次跟着原条（复审）
         _withdraw_packets(settings, library_name, [str(share["packet_id"])], store_dir=store_dir, vectors_dir=vectors_dir)
     if back and withdrawn:  # 放回来：先解除小包的撤回（它自己拿锁），再照共享清单重写说法
         unwithdraw(settings, library_name, [str(share["packet_id"])], shared=True)
+    turned = visible = False
     with admin_ledger(data_dir, library) as conn:
         reconcile_library(settings, library, conn)
         now = iso(settings.now())
         writer = LedgerWriter(conn, extracted_by="", embedding_model="", register=False, **options)  # type: ignore[arg-type]
         if back:
             row = conn.execute("SELECT * FROM shares WHERE share_id = ?", (share_id,)).fetchone()
+            # 拿到锁以后再判一次（复审）：上面判过以后、拿锁以前正好一轮写账，那一包成了 private 的，不放
+            turned = writer.share_turned_private(row)
+            visible = turned and _live_packet(conn, str(row["packet_id"]))
+        if back and not turned:
             _deliver_and_ingest(settings, conn, source, library, row)  # 整本重建以后小包不在新账本里的：照清单重投
             if not _live_packet(conn, str(row["packet_id"])):  # 解除撤回和这里中间，正好一轮写账、提醒把它又撤回了
                 raise ShareError(f"共享 #{share_id} 的小包刚解除撤回又被撤回了（正好有一轮写账、撤回在跑）：再定一次就是")
-        with transaction(conn):
-            if back:
-                row = conn.execute("SELECT * FROM shares WHERE share_id = ?", (share_id,)).fetchone()
-                item = _written(conn, row) or _write_claim(conn, writer, row, {}, now)
-                conn.execute("UPDATE shares SET item_id = ? WHERE share_id = ?", (item, share_id))
-            writer.close_share_review(review_id, decision, now, done=True)
+        if not turned:
+            with transaction(conn):
+                if back:
+                    row = conn.execute("SELECT * FROM shares WHERE share_id = ?", (share_id,)).fetchone()
+                    item = _written(conn, row) or _write_claim(conn, writer, row, {}, now)
+                    conn.execute("UPDATE shares SET item_id = ? WHERE share_id = ?", (item, share_id))
+                writer.close_share_review(review_id, decision, now, done=True)
+    if turned:
+        if visible:  # 小包看得到（刚解除了撤回，或者以前断在中间）：撤回去（它自己拿锁），待确认还开着
+            _withdraw_packets(settings, library_name, [str(share["packet_id"])], store_dir=store_dir, vectors_dir=vectors_dir)
+        raise ValueError(_PRIVATE_NOW)
     return share_id
 
 
@@ -1141,7 +1162,7 @@ def list_shares(settings: Settings, library_name: str) -> list[dict[str, object]
         conn.close()
 
 
-STATE_TEXT = {PENDING: "没写完（javmem share --library 库 --resume 接着做）", ACTIVE: "共享着", HIDDEN: "原条撤回了，藏着等主人定",
+STATE_TEXT = {PENDING: "没写完（javmem share --library 库 --resume 接着做）", ACTIVE: "共享着", HIDDEN: "原条撤回了、或者照的话成了 private，藏着等主人定",
               UNDONE: "收回了", PURGED: "小包彻底删除了"}
 
 

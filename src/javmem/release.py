@@ -25,7 +25,8 @@
 **巡检**（`watch_items`）：`logs/release.json` 的 `watch_until` 还没过，报一条 `release_watch`（第几天、盯到哪天），
 再拿换上以后和换上以前 7 天比三样，出了的各报一条 `release_drop`（建议看要不要退回去）：一轮出了换上以前 7 天没有的
 退出码 2、5；某一天查询报错（`ok` 是 false）、降了级的（`degraded` 里有 `"vector"` 以外的）、一条都没查到的，至少 5 回、
-占那一天的问的比例是换上以前的两倍以上。没走向量那一路的（`degraded` 里的 `"vector"`，H3.23 第四段才记，换上以前的老代码
+占那一天的问的比例是换上以前的两倍以上。一条都没查到的只数正经的查询，逐字找词 `raw_search` 不算（找不到是常事，分子分母、
+换上以前的都不数它；12-17 它把正经查询全中的一天报成没查到占 43%，D386）。没走向量那一路的（`degraded` 里的 `"vector"`，H3.23 第四段才记，换上以前的老代码
 记不下）另算一样，不跟换上以前比：某一天至少 5 回、超过那天走了主图的 memory_search 问的一半才报（向量那一路只有这些问走，
 别的工具、主图没用上的、报错的问不算进去），叫人先看向量服务开着没有。掉的是哪一样、哪天、几回、占多少，话里说，`stats` 里也各有一栏（`_drop`），外面的程序不用拆那句话。
 """
@@ -59,6 +60,7 @@ DROP_MIN_COUNT = 5  # 一天里至少几回才算
 DROP_FACTOR = 2.0  # 占比是以前的几倍才算
 VECTOR_SHARE = 0.5  # 没走向量那一路的：一天里超过那天走了主图的 memory_search 问的这么多（至少 DROP_MIN_COUNT 回）才报，不跟换上以前比
 SEARCH_TOOL = "memory_search"  # 向量那一路只有它走（javmem.query.tools.MEMORY_SEARCH；不为一个名字载查询那一大摊）
+RAW_TOOL = "raw_search"  # 逐字找词（javmem.query.tools.RAW_SEARCH）：找不到是常事，“一条都没查到”不数它（D386）
 GRAPH_MISSED = "graph"  # degraded 里有它：这一问主图没用上，向量那一路也轮不到它（javmem.query.tools.GRAPH）
 BAD_ROUND_EXITS = (2, 5)  # 一轮的这几个退出码算出错（1 是有要看的、3 是让开、4 是模型调不通，跟换版本无关）
 ROUND_YIELDED = 3  # 让开了的不是真跑了一轮：算占多少的时候不数
@@ -490,7 +492,8 @@ def _round_exits(settings: Settings) -> list[tuple[datetime, int]]:
 
 def _drop(what: str, date: str, count: int, total: int, before_share: float = 0.0) -> dict[str, object]:
     """一条 release_drop 在 stats 里的几栏：掉的是哪一样（round_exit、query_error、query_degraded、query_empty、query_vector）、
-    哪天、几回、那天一共问了几回（一轮的是换上以后真跑了几轮；query_vector 的只数走了主图的 memory_search）、占多少、换上以前 7 天
+    哪天、几回、那天一共问了几回（一轮的是换上以后真跑了几轮；query_vector 的只数走了主图的 memory_search；query_empty 的不数
+    逐字找词 raw_search，D386）、占多少、换上以前 7 天
     占多少（query_vector 不拿它比，只是给人看）。"""
     return {"what": what, "date": date, "count": count, "all": total, "share": round(count / total, 4),
             "before_share": round(before_share, 4)}
@@ -520,7 +523,7 @@ def _query_signals(settings: Settings, switched: datetime, now: datetime) -> lis
     停了大半天才会这样）。分母只数走了主图的 memory_search（searched）：别的工具、主图没用上的、报错的问向量那一路本来就轮不到，
     数进去的话，memory_search 占不到一半的日子，向量那一路整个坏了也报不出来（提速七审阅 低 3）。"""
     since = switched - timedelta(days=WATCH_BEFORE_DAYS)
-    zero = {"all": 0, "error": 0, "degraded": 0, "empty": 0, "searched": 0, "vector": 0}
+    zero = {"all": 0, "error": 0, "degraded": 0, "empty": 0, "asked": 0, "searched": 0, "vector": 0}
     before = dict(zero)
     days: dict[str, dict[str, int]] = {}
     for line in _query_lines(settings):
@@ -531,25 +534,28 @@ def _query_signals(settings: Settings, switched: datetime, now: datetime) -> lis
         degraded = line.get("degraded")
         rest = [kind for kind in degraded if kind != VECTOR] if isinstance(degraded, list) else degraded
         searched = ok and line.get("tool") == SEARCH_TOOL and isinstance(degraded, list) and GRAPH_MISSED not in degraded
+        asked = line.get("tool") != RAW_TOOL  # 正经的查询：逐字找词不算（D386）
         flags = {"error": not ok, "degraded": bool(rest), "searched": searched, "vector": searched and VECTOR in degraded,
-                 "empty": ok and isinstance(line.get("items"), list) and not line.get("items")}
+                 "asked": asked, "empty": asked and ok and isinstance(line.get("items"), list) and not line.get("items")}
         bucket = before if at < switched else days.setdefault(at.astimezone(settings.timezone).date().isoformat(), dict(zero))
         bucket["all"] += 1
         for key, value in flags.items():
             bucket[key] += int(value)
     names = {"error": "查询报错", "degraded": "降了级（没走图这类）", "empty": "一条都没查到"}
+    bases = {"empty": "asked"}  # 一条都没查到的只拿正经的查询比，别的拿那天所有的问比
     signals = []
     for day, bucket in sorted(days.items()):
         for key, name in names.items():
-            count = bucket[key]
+            count, base = bucket[key], bases.get(key, "all")
             if count < DROP_MIN_COUNT:
                 continue
-            share = count / bucket["all"]
-            old = before[key] / before["all"] if before["all"] else 0.0
+            share = count / bucket[base]  # count 够 5 回，base 就不是 0（empty 的都在 asked 里）
+            old = before[key] / before[base] if before[base] else 0.0
             if old == 0.0 or share >= DROP_FACTOR * old:
-                said = (f"{day} {name}的问 {count} 回，占那天 {bucket['all']} 问的 {share:.0%}"
+                note = "（逐字找词不算）" if bucket[base] < bucket["all"] else ""  # 那天有逐字找词的：说清分母不是那天全部的问
+                said = (f"{day} {name}的问 {count} 回，占那天 {bucket[base]} 问{note}的 {share:.0%}"
                         f"（换上以前 {WATCH_BEFORE_DAYS} 天 {old:.0%}）")
-                signals.append((said, _drop(f"query_{key}", day, count, bucket["all"], old)))
+                signals.append((said, _drop(f"query_{key}", day, count, bucket[base], old)))
         count, base = bucket["vector"], bucket["searched"]  # vector 的都在 searched 里：够 5 回，base 就不是 0
         if count >= DROP_MIN_COUNT and count > VECTOR_SHARE * base:  # 正好一半的不报
             said = (f"{day} 没走向量那一路的问 {count} 回，占那天走了主图的 {SEARCH_TOOL} {base} 问的 {count / base:.1%}"

@@ -20,8 +20,7 @@
 一种都不许有；日子最后写成什么样，下面点名的几条钉着，从包到查询的那一半在 tests/test_relations_stints.py。
 
 说好的日子反复改：一条关系，三处都在说的日子以前说（都是说好的），最后一处也可以是过了以后说它哪天就结束了，全排（深的那一档四处、
-五处）：分成的几段不重叠（没写开始的当从头算，没写结束的当一直在），不倒着，现行的最多一段。两条关系的另走：同一天最多在一家；
-后来把开始改了的不算（INV-7-5，以前就有，钉在最下面）。
+五处）：分成的几段不重叠（没写开始的当从头算，没写结束的当一直在），不倒着，现行的最多一段。两条关系的另走：同一天最多在一家。
 """
 
 from __future__ import annotations
@@ -347,9 +346,6 @@ def test_plans_about_two_places_never_share_a_day(size: int) -> None:
     plans = options((None, 15, 25, 35), ("active",))
     count, bad = 0, []
     for spoken in itertools.product([one for one in plans if one.identity == "A"], *[plans] * (size - 1)):
-        starts = {(one.identity, one.start) for one in spoken if one.start is not None}
-        if len({identity for identity, _ in starts}) < len(starts):
-            continue  # 同一家写了两个开始：INV-7-5
         count += 1
         bad += [spoken] if both_places(spoken, range(1, size + 1)) else []
     assert count > 5000 and not bad, f"{count} 组里 {len(bad)} 组；头一个：{bad[0]}"
@@ -550,6 +546,40 @@ def test_the_owner_saying_it_is_there_after_the_agreed_day_opens_another_stint()
         ("A", 15, 15, "ended", None, None), ("A", None, None, "active", None, None)]
 
 
+
+def test_the_owner_saying_it_is_still_there_after_the_due_day_is_not_capped_by_it() -> None:
+    """INV-7-4 那一种（12-16 补，主会话交接“说好到 12 号、14 号亲口说还在”）：来信说 A 到第 12 天，主人第 14 天亲口说在 A（没写日子）。原来
+    还是一段、写着到第 12 天，查第 12 天以后哪天都答不出。他亲口说的没有第二种读法：是又说在了，前一段到说好的那天为止，另起一段，过了的
+    到期日不算（和 rejoin 里“合起来也早到头了”的一样）。Bot、来信照旧表念一遍的分不出是延了还是早到期了，不动；那天还没过的不动。"""
+    to_12, now = Spoken("A", "active", None, 12), Spoken("A", "active", None, None)
+    for first in ("外部", "主人", "Bot"):
+        assert told(to_12, now, who=(first, "主人"), days=(2, 14)) == [
+            ("A", None, 12, "ended", None, None), ("A", None, None, "active", None, None)], first
+    for second in ("Bot", "外部"):  # 照旧表念一遍的：分不出，不动
+        assert told(to_12, now, who=("外部", second), days=(2, 14)) == [("A", None, 12, "active", None, None)], second
+    assert told(to_12, now, who=("外部", "主人"), days=(2, 11)) == [("A", None, 12, "active", None, None)]  # 还没到那天
+    assert told(to_12, now, who=("外部", "主人"), days=(2, 12)) == [("A", None, 12, "active", None, None)]  # 正好那天，也还没过
+    # 分了以后又有人照旧表念一遍“12 号结束”（第六任 12-19 审阅）：说的是到 12 号为止的前一段，归它；原来结束的是主人第 14 天说起的后一段，
+    # 多出一段说法是 14、16 号、结束却写 12 号的坏段
+    ended_12 = Spoken("A", "ended", None, 12)
+    for third in ("Bot", "主人", "外部"):
+        assert told(to_12, now, ended_12, who=("外部", "主人", third), days=(2, 14, 16)) == [
+            ("A", None, 12, "ended", None, None), ("A", None, None, "active", None, None)], third
+        found = run(group([to_12, now, ended_12], who=("外部", "主人", third), days=(2, 14, 16)))
+        assert [row.claims for row in found] == [("c0", "c2"), ("c1",)], third
+    # 上面那一条只管主人过了日子又说在、另起的那一段（没写开始的）。D342 那种“到 15 号”“17 号起”的后一段写了开始：主人第 19 天说在、第 21 天
+    # 说“18 号结束”，结束的是后一段（17 到 18），不挂到到 15 号的前一段上（第六任 12-19 二审）。Bot、外部说也照原来的办
+    plan = (Spoken("A", "active", None, 15), Spoken("A", "active", 17, None), now, Spoken("A", "ended", None, 18))
+    for last, expected in (("主人", [("A", None, 15, "ended", None, None), ("A", 17, 18, "ended", None, None)]),
+                           ("Bot", [("A", None, 15, "ended", None, None), ("A", 17, 18, "ended", None, None)]),
+                           ("外部", [("A", None, 15, "ended", None, None), ("A", 17, None, "active", None, None),
+                                     ("A", None, 18, "ended", None, "frozen_conflict")])):
+        assert told(*plan, who=("Bot", "Bot", "主人", last), days=(1, 2, 19, 21)) == expected, last
+    # 这一段里已经有 Bot 写的“22 号起”（说好的那天以后的开始）：另一种说不清的，照原来的办，不分（深档随机串找到的：分了以后前一段从 22 号
+    # 起、到 12 号止，倒着）
+    planned = (to_12, Spoken("A", "active", None, 22), Spoken("A", "active", 22, None), now)
+    assert told(*planned, who=("Bot", "外部", "Bot", "主人"), days=(5, 8, 14, 16)) == [("A", 22, None, "active", None, None)]
+
 def test_each_statement_goes_with_the_stint_it_is_about() -> None:
     """拆成两段的时候，每一处归它说的那一段；前一段只有来信说过的，主人写明两头的照样归它，不多出一段。"""
     # 来信说的第 19 天，是前一段的；Bot 说的第 28 天，是后一段的
@@ -617,8 +647,6 @@ def test_letters_about_now_are_asked_before_the_owner_s_stint_begins() -> None:
 # ---------- 已经知道会破的（严格的预期失败：修好那天会变红，提醒把标撤掉） ----------
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason="INV-7-5（D342 以前就有，没修）：说在 A，又说第 25 天起在 B，A 写到第 25 天；B 的开始"
-                                                                "后来改成第 15 天，A 照旧写到第 25 天，第 15 到 25 天两家都在")
 def test_moving_a_planned_start_moves_the_end_of_the_other_place() -> None:
     assert not both_places([A_NOW, Spoken("B", "active", 25, None), Spoken("B", "active", 15, None)], (1, 2, 3))
 

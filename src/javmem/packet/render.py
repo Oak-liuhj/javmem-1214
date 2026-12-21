@@ -107,6 +107,7 @@ def front_matter(
     continues: str | None = None,
     revision: int = 1,
     mailbox: str | None = None,
+    section_by: str | None = None,
 ) -> str:
     """包头，字段顺序和规范第 14 节的例子一样。privacy 现在一律 normal（规范第 4 节）。"""
     lines = [
@@ -131,6 +132,8 @@ def front_matter(
     ]
     if continues is not None:
         lines.append(f"continues: {yaml_scalar(continues)}")
+    if section_by is not None:
+        lines.append(f"section_by: {yaml_scalar(section_by)}")
     if revision != 1:
         lines.append(f"revision: {revision}")
     lines.append("---")

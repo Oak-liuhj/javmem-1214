@@ -24,8 +24,8 @@ def ask() -> dict:
 
 
 def test_the_program_lists_are_the_same_as_ask_py(ask: dict) -> None:
-    assert (ask["WAKE_EXES"], ask["GROK_EXES"], ask["QBOT_EXES"], ask["MAX_CHAIN"]) == (
-        peers.WAKE_EXES, peers.GROK_EXES, peers.QBOT_EXES, peers.MAX_CHAIN)
+    assert (ask["WAKE_EXES"], ask["GROK_EXES"], ask["QBOT_EXES"], ask["JAVBOT_EXES"], ask["MAX_CHAIN"]) == (
+        peers.WAKE_EXES, peers.GROK_EXES, peers.QBOT_EXES, peers.JAVBOT_EXES, peers.MAX_CHAIN)
 
 
 @pytest.mark.parametrize(("chain", "seen"), [
@@ -33,6 +33,12 @@ def test_the_program_lists_are_the_same_as_ask_py(ask: dict) -> None:
     (["python.exe", "powershell.exe", "Grok Bot.exe", "qoderwake.exe"], peers.WAKE),  # QoderWake 最严，先看
     (["python.exe", "powershell.exe", "grok bot.exe"], peers.GROK),
     (["python.exe", "cmd.exe", "qoder.exe", "explorer.exe"], peers.QBOT),
+    # JavBot（OpenMausBot，D400）：开机自启起来的，机器人经 Codex 起连接器；链上同时有 Grok 的算 JavBot，有 QoderWake 的算 Wake
+    (["python.exe", "python.exe", "codex.exe", "node.exe", "openmausbot.exe", "OpenMausBot.exe", "explorer.exe"], peers.JAVBOT),
+    (["python.exe", "openmausbot.exe", "grok bot.exe"], peers.JAVBOT),
+    (["python.exe", "openmausbot.exe", "qoder.exe"], peers.JAVBOT),
+    (["python.exe", "openmausbot.exe", "qodercli-wake.exe"], peers.WAKE),
+    (["python.exe", "mausbot.exe", "openmaus.exe"], peers.OTHER),  # 名字像的不算
     (["python.exe", "bash.exe", "explorer.exe"], peers.OTHER),
     ([], peers.OTHER),
 ])
@@ -87,7 +93,8 @@ def test_addresses_and_ports_from_the_tcp_table_read_like_socket_would() -> None
 
 
 @pytest.mark.parametrize("chain", [["python.exe", "qodercli-wake.exe"], ["python.exe", "powershell.exe", "grok bot.exe"],
-                                   ["python.exe", "cmd.exe", "qoder.exe"], ["python.exe", "bash.exe"], []])
+                                   ["python.exe", "cmd.exe", "qoder.exe"], ["python.exe", "bash.exe"], [],
+                                   ["python.exe", "node.exe", "openmausbot.exe"], ["python.exe", "openmausbot.exe", "grok bot.exe"]])
 def test_ask_py_reads_the_chain_like_the_service(ask: dict, chain: list[str]) -> None:
     """ask.py 问常驻程序以前先照只看进程链的来路核一遍（Grok 标记不算，审阅 12-14 第 8 条）：跟常驻程序看到的一样。"""
     assert ask["chain_origin"](chain) == peers.origin(chain)

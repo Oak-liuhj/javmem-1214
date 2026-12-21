@@ -5,19 +5,31 @@
 
 - **只挡 Bot：** 这个包自己的 Bot，别的 Bot（打包时写成“别的 Bot”“别的 Bot（名字）”的，Bot 名单、来源登记表里有的名字）。主人自己
   又说一遍照样算数；同事、外人说的照旧。Bot 贴出来的外部内容也算 Bot 说的。
-- **一样的话：** 归一以后再比（javmem.raw.said），8 个字以上。差几个字的不算。整行只有 [文件:…]、[图片:…] 的不比。
+- **一样的话：** 归一以后再比（javmem.raw.said），8 个字以上。差几个字的不算。整行只有 [文件:…]、[图片:…] 的不比。句首当重点记号的
+  🔴🟠🟡🔄📈📉（后面空一格）去掉了也比一回（4a，said.forms）：两种写法的指纹都记、都认。这以前撤回的只记了一种：句首带着记号撤回的，
+  Bot 不带记号再说还是认不出（Bot 带着记号又说不带记号撤回的，认得出）。
 - **整包撤回的：** Bot 在撤回那一刻以后说的，而且那会儿这句话别处都不算数了，才挡。别处还算数，就是同样的话更早说过、没撤回：换包重投
   的、Bot 天天说的那几句、主人撤回以后自己又说过的，都不挡。
 - **点名撤回一句、一条事实的：** 主人嫌的是这句话本身，撤回以后才打的包里 Bot 说的都挡，哪怕是撤回以前说的、别处也说过：不然晚上撤了，
   夜里的包又把它带回来。主人自己、同事在撤回以后又说过的，重新算数，Bot 再说也不挡了。
 - **点名撤回一条事实，Bot 换个说法讲的（D354）：** 事实的文字（每处说法的，用别的叫法写的：查询里给 Bot 看的就是这样）也拿来比；抽出来
   还是那一条的，写账时挡住，进隔离表（write.LedgerWriter._hold_back，照事实编号、关系的键认；模型换了个属性写、编号对不上的，同一个范围、
-  同一个主体、文字一字不差的也是它）。原文里那一句还查得到。
+  同一个主体、文字一字不差的也是它）。
+- **换个说法的那句原话也挡住（3c，主人 12-20 点的“原话也挡住”，D464、D471）：** 写账挪走那几处说法时，Bot 的那句原话只撑着这一条
+  （write.LedgerWriter._sole_lines 判：撤回以后才打的包里的，还没撤回，别的事实、关系的证据里没有它，没挪走的说法、挪走的别的那一条也没引它），
+  也标上撤回（cause 记这一条），查不到、不当上文，留痕，后一包拿它当过上文抽过的改回排队重抽；撑着别的的不动，别名的出处留着。这一条从
+  某一刻起重新算数了（told_again），挪走的说法里有说到那一刻以后的，它跟着放回来（包换了新一版、它挪了位置也认得出），别的包里跟着它标上
+  的引用行也放回来，包改回排队重抽。
 - **同一句话换个包又投来**（同一刻说的、一样的话）：点名撤回过的照样是撤回的，谁说的都一样。
 - **跟着挡下的那句标上的**（复述、引用它的行，withdraw._followers_in）：原因和那一句一样，一起放回来。附件不跟着走：它是新的。
 - **解除撤回** 那个包以后，因为它挡下的放回来（withdraw.unwithdraw，照记录的 cause）。点名撤回的没有解除。
 - **换了说话人：** 挡住的那一句，包的新一版改成主人说的，就照主人说的算（记录的 cause 不是空的，raw.replace_packet_sentences 只把
   点名撤回的跟着换了的说话人走）。
+- **重新算数了说一声（4b，主人 12-20 点的“提醒我”，D464；换个说法的也报，D471）：** 点名撤回过的话（原样说的，收件时认；点名撤回过的事实、
+  关系换个说法讲的，写账时认，LedgerWriter._hold_back），撤回以后有人（不在 Bot 名单上的名字：同事、主人自己，也可能是还没进名单的新 Bot、
+  标错成“我”的 Bot）又说了一遍，从那句起重新算数，Bot 再说都放行：记一条巡检警告（withdrawn_recounted，note_recounted），
+  哪个包、谁说的，不抄原话，主人好看要不要再撤一回。一个包的一版、一个人一条；已经有了的（标了看过的、包撤回了关掉的也算）不再记，整本
+  再认一遍不又冒出来。整包撤回的不记（本来就是别处算数就放行）。巡检报不报看开关（JAVMEM_PATROL_RECOUNTED，默认不报，patrol.hidden_kinds）。
 - **留痕：** 挡一句，留痕表（audit_log）记一行（check_kind 是 withdrawn_repeat，不抄原文），`javmem audit --packet 包号` 看得到；整本重建
   以后照记录补上。点名撤回过的另报一条巡检警告，一个包一条；整包撤回的巡检只说一声几句，不算要看的。
 
@@ -33,6 +45,9 @@
     held:指纹:句子编号    挡下的那一句
     item:哪一条    点名撤回过的事实、关系；again:哪一条    撤回以后人头一回又说它的时刻
     fact:范围和主体的指纹:文字的指纹:哪一条    点名撤回的事实的文字（几个字的也记）：模型换了个属性写、编号对不上的照它认
+    sole:哪一条:包号:哪封信:那句的指纹@说到哪一刻    换个说法讲它、只撑着它的那句原话，写账挪走时跟着标上撤回的（3c）：信和指纹和
+        withdrawn_sentences 的一样（对话包的信是空的；指纹是说话人加原句），包换了版本、句子挪了位置也认得出；说到哪一刻是挪走的那几处说法的。
+        复审 review11 以前记的老格式（包号:指纹，没有信那一段）照那个包里哪封信的都算
 
 彻底删除了、搬到新账本了也认得出。以前彻底删除了的、快照里已经没有原文的，只有给引用行比的那种指纹（没有“记过了”的），照那一种比：标点、
 空白差一点就认不出，不为这个留原文。
@@ -51,18 +66,19 @@ from javmem.config import ConfigError, Settings
 from javmem.intake import add_warning
 from javmem.packet.model import ROLE_BOT, ROLE_OWNER, Packet
 from javmem.raw import iter_sentences, mark_withdrawn, sentence_hash
-from javmem.raw.index import copy_key
-from javmem.raw.said import MIN_CHARS, Said, digest, said, same, same_faces
+from javmem.raw.index import MOVED_CAUSE, copy_key
+from javmem.raw.said import MIN_CHARS, Said, alike, digest, forms, said, same_faces
 from javmem.timeutil import epoch, parse_aware
 from javmem.zh.search import search_key
 
 REPEATED = "withdrawn_repeat"  # 留痕的 check_kind，点名撤回过的那一种巡检警告也用它
 FACT_REPEATED = "withdrawn_fact"  # 巡检警告：点名撤回过的事实，Bot 换个说法又说了（D354）
+RECOUNTED = "withdrawn_recounted"  # 巡检警告：点名撤回过的话，撤回以后有人又说了一遍，重新算数了（4b，D464）
 BLOCKED, RELEASED = "blocked", "released"  # 留痕里判成什么
 _OTHER_BOT = re.compile(r"(?:别的|其他|另一个)\s*bot(?=$|\s*[（(])", re.IGNORECASE)  # 打包时写成“别的 Bot（名字）”
 _SUFFIX = re.compile(r"\s*[（(][^（）()]*[）)]$")  # “小栈（投资）”：名单里的名字后面加的说明
 UNKNOWN = ""  # 记录的 cause：只有老指纹的，认不出是哪个包里点名撤回的
-_NAMED, _WHOLE, _WAS, _HELD, _ITEM, _AGAIN, _FACT = "named:", "whole:", "was:", "held:", "item:", "again:", "fact:"
+_NAMED, _WHOLE, _WAS, _HELD, _ITEM, _AGAIN, _FACT, _SOLE = "named:", "whole:", "was:", "held:", "item:", "again:", "fact:", "sole:"
 MAX_WORDINGS = 200  # 一条事实最多记几种写法
 
 
@@ -109,12 +125,11 @@ def _moment(text: str | None) -> int | None:
     return None if parsed is None else epoch(parsed)
 
 
-def _form(text: str) -> Said | None:
-    """拿来比的写法；太短的、整行只有附件记号的不比。"""
+def _forms(text: str) -> tuple[Said, ...]:
+    """拿来比的几种写法（said.forms：句首有重点记号的，去掉了的也是一种）；太短的、整行只有附件记号的不比。"""
     from javmem.pipeline.normalize import attachment_only
 
-    form = said(text)
-    return None if len(form.key) < MIN_CHARS or attachment_only(text) else form
+    return () if attachment_only(text) else tuple(form for form in forms(text) if len(form.key) >= MIN_CHARS)
 
 
 # ---------- 指纹 ----------
@@ -160,7 +175,7 @@ def fingerprints(conn: sqlite3.Connection, names: Collection[str], because: Mapp
         if when is None:
             continue
         yield marker, None, when
-        if row["packet_id"] not in shared and (form := _form(row["text"])) is not None:
+        for form in () if row["packet_id"] in shared else _forms(row["text"]):
             yield (f"{_NAMED}{digest(form.key)}:{row['packet_id']}@{row['said_at_epoch']}~{form.faces}",
                    (because or {}).get(row["sentence_id"]), when)
     for packet in sorted(conn.execute(
@@ -174,7 +189,7 @@ def fingerprints(conn: sqlite3.Connection, names: Collection[str], because: Mapp
             "SELECT packet_id, coalesce(message_id, '') AS mail, text, speaker, speaker_role, said_at_epoch, withdrawn_at FROM raw_sentences"
             " WHERE packet_id = ? AND revision = ? AND quoted = 0", (packet["packet_id"], packet["revision"])):
             record = _record(conn, line) if line["withdrawn_at"] is not None else None
-            if (record is None or record["cause"] is None) and (form := _form(line["text"])) is not None:
+            for form in _forms(line["text"]) if record is None or record["cause"] is None else ():
                 if record is None:
                     prints.add((_spot(_WHOLE, form, packet["packet_id"], line, names), packet["packet_id"], packet["gone"]))
                 else:  # 更早就点名撤回了
@@ -199,16 +214,17 @@ def leaving(conn: sqlite3.Connection, packet: Packet, names: Collection[str], no
     照头一回记的；头一回没记的（那时还没撤回，或者是以前的代码收的）见 replaced_at。"""
     if conn.execute("SELECT 1 FROM withdrawn_texts LIMIT 1").fetchone() is None:
         return
-    kept = {said(sentence.text).key for sentence in iter_sentences(packet) if not sentence.quoted}
+    kept = {form.key for sentence in iter_sentences(packet) if not sentence.quoted for form in forms(sentence.text)}
     for line in conn.execute(f"{_LINES} AND s.packet_id = ?", (packet.header.packet_id,)).fetchall():
-        form = _form(line["text"])
-        if form is None or form.key in kept or not _compared(conn, line["text"]):
+        found = _forms(line["text"])
+        if not found or any(form.key in kept for form in found) or not _compared(conn, line["text"]):
             continue
         record = _record(conn, line) if line["withdrawn_at"] is not None else None
         if record is not None and record["cause"] is not None:
             continue  # Bot 又说、挡下了的，没算过数
-        conn.execute("INSERT OR IGNORE INTO withdrawn_texts (key_hash, cause, withdrawn_at) VALUES (?, NULL, ?)",
-                     (_spot(_WAS, form, f"{line['packet_id']}.r{line['revision']}", line, names), now if record is None else record["withdrawn_at"]))
+        conn.executemany("INSERT OR IGNORE INTO withdrawn_texts (key_hash, cause, withdrawn_at) VALUES (?, NULL, ?)",
+                         [(_spot(_WAS, form, f"{line['packet_id']}.r{line['revision']}", line, names), now if record is None else record["withdrawn_at"])
+                          for form in found])
 
 
 def replaced_at(conn: sqlite3.Connection, old: sqlite3.Connection) -> None:
@@ -242,14 +258,20 @@ class _Print:
     person: bool  # 整包撤回的、那会儿算数的：是人说的
 
 
-def _prints(conn: sqlite3.Connection, kind: str, form: Said) -> Iterator[_Print]:
-    start = f"{kind}{digest(form.key)}:"
-    for row in _starting(conn, start):
-        where, _, rest = str(row["key_hash"])[len(start):].rpartition("@")
-        when, _, faces = rest.partition("~")
-        gone = _moment(row["gone"])
-        if gone is not None and same_faces(faces, form.faces):
-            yield _Print(where, int(when.rstrip("+")), gone, row["cause"] if kind == _NAMED else None, when.endswith("+"))
+def _prints(conn: sqlite3.Connection, kind: str, found: Iterable[Said]) -> Iterator[_Print]:
+    """这几种写法（_forms）对得上的指纹。两种写法都记了的，同一处只回一回。"""
+    seen: set[_Print] = set()
+    for form in found:
+        start = f"{kind}{digest(form.key)}:"
+        for row in _starting(conn, start):
+            where, _, rest = str(row["key_hash"])[len(start):].rpartition("@")
+            when, _, faces = rest.partition("~")
+            gone = _moment(row["gone"])
+            if gone is not None and same_faces(faces, form.faces):
+                one = _Print(where, int(when.rstrip("+")), gone, row["cause"] if kind == _NAMED else None, when.endswith("+"))
+                if one not in seen:
+                    seen.add(one)
+                    yield one
 
 
 @dataclass(frozen=True)
@@ -323,7 +345,7 @@ def _same_words(conn: sqlite3.Connection, text: str) -> list[sqlite3.Row]:
         phrases = " OR ".join('"' + piece.replace('"', '""') + '"' for piece in pieces)
         found |= {row["sentence_id"]: row for row in conn.execute(
             f"{_LINES} AND s.id IN (SELECT rowid FROM raw_norm_fts WHERE raw_norm_fts MATCH ?)", (phrases,))}
-    return [row for row in found.values() if same(row["text"], text)]
+    return [row for row in found.values() if alike(row["text"], text)]
 
 
 def _counted(conn: sqlite3.Connection, line: sqlite3.Row, when: int) -> bool:
@@ -338,8 +360,8 @@ def _counted(conn: sqlite3.Connection, line: sqlite3.Row, when: int) -> bool:
 
 def _why(conn: sqlite3.Connection, line: sqlite3.Row, names: Collection[str]) -> _Why | None:
     """Bot 的这一句（_LINES 的一行）是不是撤回过的话又说一遍；不是的回 None。只看现在的记录。"""
-    form = _form(line["text"])
-    if form is None:
+    form = _forms(line["text"])
+    if not form:
         return None
     when, packed = line["said_at_epoch"], _moment(line["created_at"]) or 0
     others: list[sqlite3.Row] | None = None  # 别处一样的话：用到才查
@@ -388,15 +410,15 @@ def _why(conn: sqlite3.Connection, line: sqlite3.Row, names: Collection[str]) ->
 
 def _repacked(conn: sqlite3.Connection, line: sqlite3.Row) -> str | None:
     """这一行是不是点名撤回过的那一句换个包又投来的：同一刻说的、一样的话，撤回以后才打的包。是的回原来在哪个包里。"""
-    form, packed = _form(line["text"]), _moment(line["created_at"]) or 0
-    return None if form is None else next((one.where for one in _prints(conn, _NAMED, form) if one.where != line["packet_id"]
-                                           and one.said == line["said_at_epoch"] and packed > one.gone), None)
+    form, packed = _forms(line["text"]), _moment(line["created_at"]) or 0
+    return next((one.where for one in _prints(conn, _NAMED, form) if one.where != line["packet_id"]
+                 and one.said == line["said_at_epoch"] and packed > one.gone), None)
 
 
 def _compared(conn: sqlite3.Connection, text: str) -> bool:
     """这句话有没有撤回过的指纹对得上。没有的是跟着挡下的那句标上的（复述、引用），不归这里放。"""
-    form = _form(text)
-    return form is not None and (any(True for kind in (_NAMED, _WHOLE) for _ in _prints(conn, kind, form)) or _old_print(conn, text) is not None)
+    form = _forms(text)
+    return bool(form) and (any(True for kind in (_NAMED, _WHOLE) for _ in _prints(conn, kind, form)) or _old_print(conn, text) is not None)
 
 
 # ---------- 认一遍 ----------
@@ -410,13 +432,14 @@ class Settled:
 
 def settle(conn: sqlite3.Connection, now: str, names: Collection[str], lines: Iterable[sqlite3.Row] | None = None) -> Settled:
     """这几行（None：现行的包里全部）照现在的撤回记录认一遍：点名撤回过的那一句换个包又投来的，照样标上（谁说的都一样）；Bot 说的，该挡的标
-    上撤回，不该挡了的放回来。都留痕。早说的先认：挡下了就不算“别处还算数”。要在调用方的事务里跑。"""
+    上撤回，不该挡了的放回来（点名撤回的、挪走撤的不归这里放）。都留痕。早说的先认：挡下了就不算“别处还算数”。要在调用方的事务里跑。"""
     out = Settled()
     if conn.execute("SELECT 1 FROM withdrawn_texts LIMIT 1").fetchone() is None:
         return out
     if lines is None:
         lines = conn.execute(f"{_LINES} AND p.state = 'current' AND p.withdrawn_at IS NULL").fetchall()
     named: Counter[tuple[str, int, str]] = Counter()
+    recounted: set[tuple[str, int, str]] = set()  # (包, 第几版, 谁说的)
     done: set[str] = set()
     for line in sorted(lines, key=lambda one: (one["said_at_epoch"], one["packet_id"], one["seq"])):
         if line["sentence_id"] in done or line["packet_gone"] is not None:
@@ -428,10 +451,14 @@ def settle(conn: sqlite3.Connection, now: str, names: Collection[str], lines: It
             done |= set(fresh)
             continue
         if not said_by_a_bot(line["speaker_role"], line["speaker"], names):
+            if line["withdrawn_at"] is None and _says_again(conn, line):
+                recounted.add((line["packet_id"], line["revision"], str(line["speaker"])))
             continue
         record = _record(conn, line) if line["withdrawn_at"] is not None else None
-        if record is not None and record["cause"] is None:
-            continue  # 主人点名撤回的
+        if record is not None and record["cause"] in (None, MOVED_CAUSE):
+            # 主人点名撤回的；挪走撤的（批注挪了格、删了重写，D496、D500：补包改成了 Bot 说的也是它）不是 Bot 又说挡下的，这里不管，
+            # 不然同一句别处点名撤回过、整包撤回过，会当成挡错了放回来（D482 第十五节第 4 条）
+            continue
         why = _why(conn, line, names)
         if line["withdrawn_at"] is None:
             if why is None:
@@ -448,17 +475,33 @@ def settle(conn: sqlite3.Connection, now: str, names: Collection[str], lines: It
         else:  # 整本重建：靠记录标上的，没有留痕，照记录的时刻补一行
             fresh, when = [line["sentence_id"]], str(record["withdrawn_at"])
         done |= set(fresh)
-        form = _form(line["text"])
         conn.executemany("INSERT OR REPLACE INTO withdrawn_texts (key_hash, cause, withdrawn_at) VALUES (?, ?, ?)",
-                         [(f"{_HELD}{digest(form.key)}:{one}", why.cause, when) for one in fresh if form is not None])
+                         [(f"{_HELD}{digest(form.key)}:{one}", why.cause, when) for one in fresh for form in _forms(line["text"])])
         trace(conn, "sentence", fresh, line["packet_id"], line["revision"], BLOCKED, [why.cause] if why.cause else [], when)
         if why.named:
             named[line["packet_id"], line["revision"], when] += len(fresh)
     for (packet_id, revision, when), count in sorted(named.items()):
         add_warning(conn, kind=REPEATED, now=when, packet_id=packet_id, revision=revision, detail=f"{count} 句")
+    for packet_id, revision, speaker in sorted(recounted):
+        note_recounted(conn, packet_id, revision, speaker, now)
     for packet_id in sorted(out.requeue):
         out.requeue |= {row[0] for row in conn.execute("SELECT packet_id FROM packets WHERE state = 'current' AND continues = ?", (packet_id,))}
     return out
+
+
+def note_recounted(conn: sqlite3.Connection, packet_id: str, revision: int, speaker: str, now: str) -> None:
+    """记一条 withdrawn_recounted：这个包这一版里“某某”又说了点名撤回过的话、事实，从那句起重新算数了。一个包的一版、一个人一条；已经有了的
+    （标了看过的、关掉的也算）不再碰，整本再认一遍不又冒出来。包来了新一版是新的一条（和别的按版本记的提醒一样）。"""
+    detail = f"是“{speaker}”说的"
+    if conn.execute("SELECT 1 FROM patrol_warnings WHERE kind = ? AND packet_id = ? AND revision = ? AND line = 0 AND detail = ?",
+                    (RECOUNTED, packet_id, revision, detail)).fetchone() is None:
+        add_warning(conn, kind=RECOUNTED, now=now, packet_id=packet_id, revision=revision, detail=detail)
+
+
+def _says_again(conn: sqlite3.Connection, line: sqlite3.Row) -> bool:
+    """人说的这一句（_LINES 的一行）是不是点名撤回过的话（一句，一条事实的文字），在撤回以后又说了一遍：从它起重新算数。"""
+    form = _forms(line["text"])
+    return bool(form) and any(one.gone < line["said_at_epoch"] for one in _prints(conn, _NAMED, form))
 
 
 def _release(conn: sqlite3.Connection, line: sqlite3.Row, cause: str, now: str) -> set[str]:
@@ -466,18 +509,10 @@ def _release(conn: sqlite3.Connection, line: sqlite3.Row, cause: str, now: str) 
     时。返回放回来的句子。"""
 
     def back(one: sqlite3.Row) -> list[str]:
-        same_line = (one["packet_id"], one["mail"], one["speaker"], one["text"])
-        ids = [row[0] for row in conn.execute("SELECT sentence_id FROM raw_sentences WHERE packet_id = ? AND coalesce(message_id, '') = ?"
-                                              " AND speaker = ? AND text = ?", same_line)]
-        conn.execute("DELETE FROM withdrawn_sentences WHERE packet_id = ? AND message_id = ? AND sentence_hash = ? AND cause IS NOT NULL",
-                     (one["packet_id"], one["mail"], sentence_hash(one["speaker"], one["text"])))
-        conn.execute("UPDATE raw_sentences SET withdrawn_at = NULL WHERE packet_id = ? AND coalesce(message_id, '') = ? AND speaker = ? AND text = ?",
-                     same_line)
-        return ids
+        return _unmark(conn, one)
 
     ids = back(line)
-    form = _form(line["text"])
-    conn.executemany("DELETE FROM withdrawn_texts WHERE key_hash = ?", [(f"{_HELD}{digest(form.key)}:{one}",) for one in ids if form is not None])
+    conn.executemany("DELETE FROM withdrawn_texts WHERE key_hash = ?", [(f"{_HELD}{digest(form.key)}:{one}",) for one in ids for form in _forms(line["text"])])
     trace(conn, "sentence", ids, line["packet_id"], line["revision"], RELEASED, [cause] if cause else [], now)
     rest = [one for one in conn.execute(
         _LINES.replace(" WHERE s.quoted = 0", " WHERE s.withdrawn_at IS NOT NULL AND s.packet_id = ?"), (line["packet_id"],)).fetchall()
@@ -488,6 +523,18 @@ def _release(conn: sqlite3.Connection, line: sqlite3.Row, cause: str, now: str) 
     return set(ids)
 
 
+def _unmark(conn: sqlite3.Connection, one: sqlite3.Row) -> list[str]:
+    """跟着别的标上撤回的这一句（_LINES 的一行，同一个包里同一个人一字不差的一起）放回来。返回放回来的句子。"""
+    same_line = (one["packet_id"], one["mail"], one["speaker"], one["text"])
+    ids = [row[0] for row in conn.execute("SELECT sentence_id FROM raw_sentences WHERE packet_id = ? AND coalesce(message_id, '') = ?"
+                                          " AND speaker = ? AND text = ?", same_line)]
+    conn.execute("DELETE FROM withdrawn_sentences WHERE packet_id = ? AND message_id = ? AND sentence_hash = ? AND cause IS NOT NULL",
+                 (one["packet_id"], one["mail"], sentence_hash(one["speaker"], one["text"])))
+    conn.execute("UPDATE raw_sentences SET withdrawn_at = NULL WHERE packet_id = ? AND coalesce(message_id, '') = ? AND speaker = ? AND text = ?",
+                 same_line)
+    return ids
+
+
 def arrive(conn: sqlite3.Connection, now: str, names: Collection[str], packet_id: str) -> Settled:
     """收进来的这一包（原文索引换好了）：点名撤回过的那一句换个包又投来的，照样是撤回的；Bot 又说的挡住；别的包里挡下的，那会儿这句话在这一包
     里还算数的，放回来。"""
@@ -496,8 +543,7 @@ def arrive(conn: sqlite3.Connection, now: str, names: Collection[str], packet_id
         return Settled()
     held: dict[str, sqlite3.Row] = {}
     for line in conn.execute(f"{_LINES} AND s.packet_id = ?", (packet_id,)).fetchall():
-        form = _form(line["text"])
-        for row in _starting(conn, f"{_HELD}{digest(form.key)}:") if form is not None else ():
+        for row in (row for form in _forms(line["text"]) for row in _starting(conn, f"{_HELD}{digest(form.key)}:")):
             sentence_id = str(row["key_hash"]).split(":", 2)[2]
             found = conn.execute(f"{_LINES} AND s.sentence_id = ? AND s.withdrawn_at IS NOT NULL", (sentence_id,)).fetchone()
             if found is not None and found["packet_id"] != packet_id:
@@ -603,7 +649,7 @@ def withdraw_items(conn: sqlite3.Connection, ids: Iterable[str], now: str) -> di
         because |= {proof[0]: because.get(proof[0], item) for proof in proofs}
         rows = [(_ITEM + item, None)]
         worded = wordings(conn, texts, entities)
-        rows += [(f"{_NAMED}{digest(form.key)}:{item}@0~{form.faces}", item) for text in worded if (form := _form(text)) is not None]
+        rows += [(f"{_NAMED}{digest(form.key)}:{item}@0~{form.faces}", item) for text in worded for form in _forms(text)]
         if fact is not None:
             where = about(_scope(fact), fact["subject_entity_id"])
             rows += [(f"{_FACT}{where}:{key}:{item}", None) for key in sorted({text_print(text) for text in worded} - {""})]
@@ -627,16 +673,87 @@ def withdrawn_facts(conn: sqlite3.Connection) -> dict[str, dict[str, str]]:
     return found
 
 
-def told_again(conn: sqlite3.Connection, item: str, since: str | None, now: str, names: Collection[str]) -> set[str] | None:
+def told_again(conn: sqlite3.Connection, item: str, since: str | None, now: str, names: Collection[str],
+               fresh: Collection[str] = ()) -> set[str] | None:
     """写账时认出来：点名撤回过的这一条，撤回以后人头一回又说它是什么时候（没人说、说的那句也撤回了的是 None）。变了就记下，挡下的那几句重新认，
-    返回放回了句子、要重抽的包；没变的回 None。"""
+    跟着它标上撤回的原话（3c）该放的放回来，返回放回了句子、要重抽的包；没变的回 None。fresh：这一回写账才标上的原话，放回来不用重抽（抽取在标
+    以前，窗口的字没变）。"""
     row = conn.execute("SELECT withdrawn_at FROM withdrawn_texts WHERE key_hash = ?", (_AGAIN + item,)).fetchone()
     if (row[0] if row is not None else None) == since:
         return None
     conn.execute("DELETE FROM withdrawn_texts WHERE key_hash = ?", (_AGAIN + item,))
     if since is not None:
         conn.execute("INSERT INTO withdrawn_texts (key_hash, cause, withdrawn_at) VALUES (?, NULL, ?)", (_AGAIN + item, since))
-    prints = {str(one[0]).split(":", 2)[1] for one in conn.execute("SELECT key_hash FROM withdrawn_texts WHERE cause = ?", (item,))}
+    prints = {str(one[0]).split(":", 2)[1] for one in conn.execute("SELECT key_hash FROM withdrawn_texts WHERE cause = ? AND key_hash NOT LIKE ?",
+                                                                    (item, f"{_SOLE}%"))}
     lines = [line for hashed in sorted(prints - {""}) for held in _starting(conn, f"{_HELD}{hashed}:")
              if (line := conn.execute(f"{_LINES} AND s.sentence_id = ?", (str(held["key_hash"]).split(":", 2)[2],)).fetchone()) is not None]
-    return settle(conn, now, names, lines).requeue
+    back = _sole_back(conn, item, since, now, fresh)
+    back |= {row[0] for packet_id in sorted(back) for row in conn.execute(
+        "SELECT packet_id FROM packets WHERE state = 'current' AND continues = ?", (packet_id,))}
+    back |= settle(conn, now, names, lines).requeue
+    return back | quotes_back(conn, now)  # 放回来的原话（3c 的、settle 放的）的引用行，放回来以后再查（复审 review11）；这一条变了才走到这里
+
+
+def hold_sole(conn: sqlite3.Connection, item: str, sentences: Mapping[str, int], now: str) -> list[str]:
+    """3c：写账挪走点名撤回过的这一条（item）的几处说法时，只撑着它的那几句原话（sentences：句子 → 挪走的说法说到哪一刻；只撑着它是调用方
+    判的，write.LedgerWriter._sole_lines）标上撤回，原因记这一条，留痕；记下 sole: 指纹，这一条重新算数时照它放回来（_sole_back）。已经撤回了
+    的不动（别的原因标着的不记）。返回标上的句子。"""
+    marked: list[str] = []
+    for sentence_id, said_to in sorted(sentences.items()):
+        line = conn.execute(f"{_LINES} AND s.sentence_id = ?", (sentence_id,)).fetchone()
+        if line is None:
+            continue
+        if line["withdrawn_at"] is None:
+            fresh = mark_withdrawn(conn, sentence_id, now, cause=item)
+            trace(conn, "sentence", fresh, line["packet_id"], line["revision"], BLOCKED, [item], now)
+            marked += fresh
+        elif (record := _record(conn, line)) is None or record["cause"] != item:
+            continue
+        conn.execute("INSERT OR IGNORE INTO withdrawn_texts (key_hash, cause, withdrawn_at) VALUES (?, ?, ?)",
+                     (f"{_SOLE}{item}:{line['packet_id']}:{line['mail']}:{sentence_hash(line['speaker'], line['text'])}@{said_to}", item, now))
+    return marked
+
+
+def _sole_back(conn: sqlite3.Connection, item: str, since: str | None, now: str, fresh: Collection[str] = ()) -> set[str]:
+    """3c：这一条从 since 那一刻起重新算数了。跟着它标上撤回的原话（sole:），挪走的说法有说到那一刻以后的（那几处也放回来了），放回来，留痕；
+    主人点名撤回了的、别的原因标着的不动。返回放回了句子、要重抽的包（fresh 里的不算：见 told_again）。"""
+    start = f"{_SOLE}{item}:"
+    back_to = None if since is None else _moment(since)
+    by_line: dict[tuple[str, str | None, str], list[tuple[str, int]]] = {}  # (包号, 哪封信, 那句的指纹) → 记下的几个键、说到哪一刻
+    for row in _starting(conn, start) if back_to is not None else ():
+        where, _, said_to = str(row["key_hash"])[len(start):].rpartition("@")  # 信的编号里可能有 @、冒号：说到哪一刻在最后，指纹没有冒号
+        packet_id, _, rest = where.partition(":")
+        mail: str | None = None  # 老格式（包号:指纹，没有信那一段，复审 review11 以前记的）：这个包里哪封信的都算
+        if ":" in rest:
+            mail, _, rest = rest.rpartition(":")
+        by_line.setdefault((packet_id, mail, rest), []).append((str(row["key_hash"]), int(said_to)))
+    packets: set[str] = set()
+    for (packet_id, mail, hashed), keys in sorted(by_line.items(), key=lambda pair: (pair[0][0], pair[0][1] or "", pair[0][2])):
+        if back_to is None or max(said_to for _, said_to in keys) < back_to:
+            continue
+        conn.executemany("DELETE FROM withdrawn_texts WHERE key_hash = ?", [(key,) for key, _ in keys])
+        for line in conn.execute(f"{_LINES} AND s.packet_id = ? AND p.state = 'current' AND s.withdrawn_at IS NOT NULL", (packet_id,)).fetchall():
+            if (mail is not None and line["mail"] != mail) or sentence_hash(line["speaker"], line["text"]) != hashed or (
+                    record := _record(conn, line)) is None or record["cause"] != item:
+                continue
+            ids = _unmark(conn, line)
+            trace(conn, "sentence", ids, line["packet_id"], line["revision"], RELEASED, [item], now)
+            if not set(ids) & set(fresh):
+                packets.add(str(line["packet_id"]))
+        # 现行那一版里已经没有这句了的：记录也去掉，以后哪一版又带回来不再挡
+        conn.execute("DELETE FROM withdrawn_sentences WHERE packet_id = ? AND (? IS NULL OR message_id = ?) AND sentence_hash = ? AND cause = ?",
+                     (packet_id, mail, mail, hashed, item))
+    return packets
+
+
+def quotes_back(conn: sqlite3.Connection, now: str) -> set[str]:
+    """跟着点名撤回过的事实、关系标上撤回的引用行，引的话哪儿都不撤回了的，放回来，留痕（withdraw.stale_quotes）。返回放回了引用行、要重抽的包。
+    放回原话（3c 的、收件时就挡下的）以后、解除撤回以后、不带目标的撤回都跑一遍（复审 review11）。"""
+    from javmem.withdraw import stale_quotes
+
+    packets: set[str] = set()
+    for line, cause in stale_quotes(conn):
+        trace(conn, "sentence", _unmark(conn, line), line["packet_id"], line["revision"], RELEASED, [cause], now)
+        packets.add(str(line["packet_id"]))
+    return packets

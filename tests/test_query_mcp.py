@@ -106,7 +106,7 @@ def test_every_modern_result_has_what_a_2026_07_28_client_requires(qworld: World
 
 
 def test_lists_may_be_cached_for_an_hour_by_this_caller_only(qworld: World) -> None:
-    """D294：缺了这两项，qodercli 1.1.97 整份 tools/list 不认，Property 列出来 0 个工具。结果跟身份走，所以 private。"""
+    """D294：缺了这两项，qodercli 1.1.97 整份 tools/list 不认，Lark 列出来 0 个工具。结果跟身份走，所以 private。"""
     for method in ("tools/list", "server/discover"):
         result = ask(server(qworld), method)["result"]
         assert (result["ttlMs"], result["cacheScope"]) == (3_600_000, "private")

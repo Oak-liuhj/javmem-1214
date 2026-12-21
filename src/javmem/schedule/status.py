@@ -13,6 +13,9 @@ installed.json 不一样、跑过了时限（连忙了再试的）还没完。
 **让开了的照实报：** 同一条另有一个在跑（比如有人手动跑着同一条）、按时的那一回起来让开的，`schedule run` 只记 `busy_at`：
 它不早于该跑的那一回减 5 分钟，就算按时起了；任务计划程序记的结果是 3、`busy_at` 对得上的，也不说启动脚本没起来。活由正在跑的
 那一个干，它自己的结果照样报，所以这不算要看的。那条命令一直忙、能再试的时间用完了还是退出码 3，算要看的（这一回没跑成）。
+常驻查询程序（query-service）那一条的退出码 3 不是让开：是它自己起不来（口开不了：有程序在听、被系统或 WSL 划走了、同一个口上
+有通配地址在听，见 javmem.query.service），照实说“起不来”，叫人看它的日志和数据目录的 logs/query-service.log（12-18 那回说成
+“让开了：一直有别的拿着锁”，带偏了）。
 
 installed.json 记着的来源写法不对的（不是 `source_for` 写得出来的）、记着的文件夹写法不对的（没照单子里那样写成 `\\名字\\`），
 报设置错误，不照它读任务计划程序。
@@ -77,6 +80,15 @@ def _busy_said(run: dict[str, object]) -> str:
     tries = _count(run.get("tries")) or 1
     return (f"上一回让开了：试了 {tries} 回、等了 {_number(run.get('waited_seconds')) / 60:.0f} 分钟，一直有别的拿着锁"
             f"（一轮、备份、手动跑的），这一回没跑成：看 {run.get('log')}")
+
+
+SERVICE_TASK = "query-service"  # 它的退出码 3 是起不来，不是让开（javmem.query.service.main）
+
+
+def _service_down_said(run: dict[str, object]) -> str:
+    """常驻查询程序那一条退出码 3 怎么说：起不来，口开不了；为什么写在它的日志里（有程序在听的报了进程号，没人听的叫人看保留的口段）。"""
+    return (f"上一回退出码 3：常驻查询程序起不来（口开不了：有程序在听，或者被系统、WSL 划走了），为什么看 {run.get('log')}"
+            "，数据目录的 logs/query-service.log 也记着")
 
 
 def gather(log_dir: Path, *, scheduler: WindowsScheduler | None, folder: str | None, now: datetime | None = None,
@@ -193,7 +205,7 @@ def gather(log_dir: Path, *, scheduler: WindowsScheduler | None, folder: str | N
                 if now - started > timedelta(minutes=limit) + LATE_RUNNING:
                     problem(f"{iso(started)} 开始的那一回过了时限还记着“在跑”（多半被强停了）：看日志")
         elif code == EXIT_BUSY:
-            problem(_busy_said(run))
+            problem(_service_down_said(run) if name == SERVICE_TASK else _busy_said(run))
         elif isinstance(code, int) and code != 0:
             problem(f"上一回退出码 {code}：看 {run.get('log')}")
         if os_task is not None and os_task.last_result not in (None, 0, RUNNING, HAS_NOT_RUN) and os_task.last_run is not None:
@@ -238,7 +250,9 @@ def describe(found: dict[str, object]) -> list[str]:
             state = "在跑" + (f"（第 {tries} 回，前面的都忙）" if tries and tries > 1 else "")
         elif code is not None:
             state = f"退出码 {code}"
-            if code == EXIT_BUSY or (tries and tries > 1):
+            if code == EXIT_BUSY and task.get("name") == SERVICE_TASK:
+                state += "（起不来：口开不了）"
+            elif code == EXIT_BUSY or (tries and tries > 1):
                 state += (f"（{'让开了：' if code == EXIT_BUSY else ''}试了 {tries or 1} 回、"
                           f"等了 {_number(task.get('waited_seconds')) / 60:.0f} 分钟）")
         else:

@@ -288,3 +288,80 @@ def test_cli_decide_by_code(world: World, capsys: pytest.CaptureFixture[str]) ->
     assert code and main(["review", "--library", "prod", "--decide", code, "--keep", "frozen"]) == 0
     assert state(world) == "active"
     assert LOGISTICS and DESK  # 编的世界照旧
+
+
+# ---------- 原条的包后来标成了 private（INV-S-3） ----------
+
+PRIVATE_DESK = build_packet(
+    stamp="2026-12-08_2330",
+    created_at="2026-12-08T23:30:00+08:00",
+    covers_from="2026-12-08T00:00:00+08:00",
+    covers_to="2026-12-08T23:30:00+08:00",
+    body=f"## 原话 · 10:00\n- [10:00] 我：{DESK_LINE}\n",
+    revision=2,
+    privacy="private",
+)
+
+
+def turned_private(world: World) -> None:
+    world.drop("inbox/desk-bot", PRIVATE_DESK)
+    world.intake()
+    write(world, extract).close()
+
+
+@pytest.mark.parametrize("vouched", [False, True])
+def test_an_origin_turned_private_hides_the_share_before_asking(world: World, vouched: bool) -> None:
+    """INV-S-3：共享过的那一条，它的包重发成 private（不上云）：写账时共享的那条先藏起来（小包撤回），再问主人。以前照“原条没了”问，
+    他回答以前通用区一直查得到。主人以前放回来、担保过的也一样：private 一律不能共享。只能删掉、接着藏着，不能放回来。"""
+    _, report = shared(world)
+    if vouched:  # 以前原条撤回过、主人放回来了（test_put_it_back 那样），以后不再跟着原条
+        world.execute("UPDATE shares SET followed = '{\"vouched\": \"2026-12-10T16:00:00+08:00\"}'")
+    assert general_sees(world) != []
+    turned_private(world)
+    assert state(world) == "hidden" and general_sees(world) == []
+    assert world.packet_row(SHARE_PACKET_ID)["withdrawn_at"] is not None  # type: ignore[index]
+    ((review_id, kind),) = open_share_reviews(world)
+    assert kind == "share_origin_withdrawn"
+    assert json.loads(world.rows("SELECT claims FROM review_queue WHERE review_id = ?", review_id)[0][0]).get("private") is True
+    assert "放不回来" in review_text(world)
+    with pytest.raises(ReviewError, match="private"):
+        decide(world.settings, "prod", review_id, "frozen")
+    assert state(world) == "hidden" and general_sees(world) == []
+    decide(world.settings, "prod", review_id, "hidden")
+    assert state(world) == "hidden" and open_share_reviews(world) == []
+
+
+def test_an_origin_turned_private_can_be_dropped(world: World) -> None:
+    shared(world)
+    turned_private(world)
+    ((review_id, _),) = open_share_reviews(world)
+    decide(world.settings, "prod", review_id, "drop")
+    assert state(world) == "undone" and general_sees(world) == []
+
+
+# ---------- 原条换了编号（INV-M-1 的 renumber）：共享清单跟着改 ----------
+
+
+def test_renumbering_the_origin_moves_the_share_with_it(world: World) -> None:
+    """整体复审（12-20）：原条是冻结的空壳，合并实体、换了范围时照新键换编号（LedgerWriter.renumber，INV-M-1），共享清单里记的原条编号
+    也要跟着换；不然跟着原条时认不回来（主体换了，照证据认也认不出），多问一条“原条没了”。"""
+    from javmem.ledger import transaction
+    from javmem.pipeline.write import LedgerWriter
+
+    origin, _ = shared(world)
+    other = next(str(row[0]) for row in world.rows("SELECT entity_id FROM entities")
+                 if str(row[0]) != str(world.rows("SELECT subject_entity_id FROM facts WHERE fact_id = ?", origin)[0][0]))
+    conn = world.ledger()
+    try:
+        with transaction(conn):
+            conn.execute("UPDATE facts SET frozen = 1 WHERE fact_id = ?", (origin,))
+            conn.execute("DELETE FROM fact_claims WHERE fact_id = ?", (origin,))
+            writer = LedgerWriter(conn, extracted_by="", embedding_model="", register=False)
+            key = "merged|" + origin
+            new = writer.renumber(origin, key, {"merge_key": key, "subject_entity_id": other})  # 合并换了主体
+            writer.follow_shares("2026-12-10T09:00:00+08:00")
+    finally:
+        conn.close()
+    assert new != origin
+    assert world.rows("SELECT origin_id FROM shares WHERE share_id = 1")[0][0] == new
+    assert open_share_reviews(world) == []

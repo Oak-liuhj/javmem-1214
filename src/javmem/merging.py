@@ -685,18 +685,19 @@ def _repoint_claimless(conn: sqlite3.Connection, writer: LedgerWriter, merged: M
                 groups.add(other["group_key"])
         else:
             group = group_key(scope, subject, row["attribute"])
-            conn.execute(
-                "UPDATE facts SET subject_entity_id = ?, merge_key = ?, group_key = ?, updated_at = ? WHERE fact_id = ?",
-                (subject, key, group, now, row["fact_id"]),
-            )
-            for role in conn.execute("SELECT entity_id, role FROM fact_entities WHERE fact_id = ?", (row["fact_id"],)).fetchall():
+            # 编号照新键换（INV-M-1）：不换的话以后有人再说这一句，照键算出的编号对不上这一行，那一窗写不进去。待确认先改指（没处理的冲突
+            # 照旧留着，和以前不换编号时一样），再换
+            fact_id = writer.fact_id_for(key, row["fact_id"])
+            _remap_reviews(conn, {row["fact_id"]: fact_id} if fact_id != row["fact_id"] else {}, now, report)
+            writer.renumber(row["fact_id"], key, {"subject_entity_id": subject, "merge_key": key, "group_key": group, "updated_at": now}, fact_id)
+            for role in conn.execute("SELECT entity_id, role FROM fact_entities WHERE fact_id = ?", (fact_id,)).fetchall():
                 if role["entity_id"] in merged:
                     conn.execute(
                         "INSERT OR IGNORE INTO fact_entities (fact_id, entity_id, role) VALUES (?, ?, ?)",
-                        (row["fact_id"], merged[role["entity_id"]], role["role"]),
+                        (fact_id, merged[role["entity_id"]], role["role"]),
                     )
                     conn.execute(
-                        "DELETE FROM fact_entities WHERE fact_id = ? AND entity_id = ? AND role = ?", (row["fact_id"], role["entity_id"], role["role"])
+                        "DELETE FROM fact_entities WHERE fact_id = ? AND entity_id = ? AND role = ?", (fact_id, role["entity_id"], role["role"])
                     )
             for old_group in (row["group_key"], group):
                 if old_group is not None:

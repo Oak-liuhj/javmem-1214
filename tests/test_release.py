@@ -694,3 +694,42 @@ def test_the_names_the_vector_share_goes_by_are_the_ones_the_query_tools_write()
     from javmem.query import tools
 
     assert (release.SEARCH_TOOL, release.GRAPH_MISSED) == (tools.MEMORY_SEARCH, tools.GRAPH)
+
+
+def test_raw_search_misses_are_not_counted_as_empty(world: World) -> None:
+    """D386：12-17 巡检报“一条都没查到的问多了”占 43%，没查到的几乎都是逐字找词 raw_search（找不到是常事），正经的查询全中。
+    现在“一条都没查到”只数正经的查询：逐字找词一条没找到，分子分母都不数；正经的查询真没查到，照报，分母也只是正经的查询。"""
+    settings = replace(world.settings, clock=lambda: NOW)
+    switched = NOW - timedelta(days=2)
+    (world.data / "logs").mkdir(exist_ok=True)
+    (world.data / "logs" / "release.json").write_text(json.dumps(record()), encoding="utf-8")
+
+    def raw(at: datetime, items: int = 0) -> dict[str, object]:
+        return {**asked(at, items=items), "tool": "raw_search"}
+
+    before = [asked(switched - timedelta(days=3, minutes=n)) for n in range(20)]
+    day = switched + timedelta(days=1)
+    write_log(world, before + [asked(day + timedelta(minutes=n)) for n in range(7)]
+              + [raw(day + timedelta(minutes=30 + n)) for n in range(6)])  # 12-17 那样：逐字找词 6 回没找到，正经的 7 回全中
+    found, skipped = watch_items(settings)
+    assert skipped == [] and [item.kind for item in found] == ["release_watch"]
+
+    write_log(world, before + [asked(day + timedelta(minutes=n), items=0 if n < 5 else 3) for n in range(10)]
+              + [raw(day + timedelta(minutes=30 + n), items=2) for n in range(10)])  # 正经的真没查到 5 回：照报，分母是正经的 10 问
+    drops = [item for item in watch_items(settings)[0] if item.kind == "release_drop"]
+    assert [item.stats["what"] for item in drops] == ["query_empty"]
+    assert (drops[0].stats["count"], drops[0].stats["all"], drops[0].stats["share"]) == (5, 10, 0.5)
+    assert "2026-11-19 一条都没查到的问 5 回，占那天 10 问（逐字找词不算）的 50%（换上以前 7 天 0%）" in drops[0].message
+
+
+def test_raw_search_errors_still_count(world: World) -> None:
+    """逐字找词只是“没查到”不算；它报错了照样算查询报错（D386 只管没查到那一样）。"""
+    settings = replace(world.settings, clock=lambda: NOW)
+    switched = NOW - timedelta(days=2)
+    (world.data / "logs").mkdir(exist_ok=True)
+    (world.data / "logs" / "release.json").write_text(json.dumps(record()), encoding="utf-8")
+    day = switched + timedelta(days=1)
+    write_log(world, [asked(switched - timedelta(days=3, minutes=n)) for n in range(20)]
+              + [{**asked(day + timedelta(minutes=n), ok=False), "tool": "raw_search"} for n in range(5)])
+    drops = [item.stats for item in watch_items(settings)[0] if item.kind == "release_drop"]
+    assert [(stats["what"], stats["count"], stats["all"]) for stats in drops] == [("query_error", 5, 5)]

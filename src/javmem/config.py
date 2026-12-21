@@ -24,6 +24,7 @@ ENV_REDACTION_FILE = "JAVMEM_REDACTION_FILE"
 ENV_OWNER_FILE = "JAVMEM_OWNER_FILE"
 ENV_LEXICON_FILE = "JAVMEM_LEXICON_FILE"
 ENV_QUERY_LOG = "JAVMEM_QUERY_LOG"  # D243 ③：问答日志，数据目录里的相对路径；不设就是关（javmem.query.qalog）
+ENV_OUTWARD_FILE = "JAVMEM_OUTWARD_FILE"  # D387 ①：放出名单（话题、里外格、管理人、能说的地方），不设就是没开明说才放
 ENV_WATCH_FILES = "JAVMEM_WATCH_FILES"  # H3.5 丁：巡检盯着的文件（身份表、启动器这些“门”），绝对路径，用 ; 隔开
 MAX_WATCH_FILES = 64
 
@@ -147,6 +148,7 @@ ENV_PATROL_DISK_RATIO = "JAVMEM_PATROL_DISK_RATIO"
 ENV_PATROL_WRITE_RATIO = "JAVMEM_PATROL_WRITE_RATIO"
 ENV_PATROL_WRITE_RUNS = "JAVMEM_PATROL_WRITE_RUNS"
 ENV_PATROL_WRITE_MIN_RUNS = "JAVMEM_PATROL_WRITE_MIN_RUNS"
+ENV_PATROL_RECOUNTED = "JAVMEM_PATROL_RECOUNTED"
 _MAX_COUNT = 10**9
 _MAX_RATIO = 100.0
 
@@ -190,6 +192,7 @@ class PatrolLimits:
     write_ratio: float = 2.0  # 最近一次写账按窗口算，是前几次（窗口数差不多的）中间数的这么多倍或更多
     write_runs: int = 30  # 和窗口数差不多的前这么多次比
     write_min_runs: int = 5  # 窗口数差不多、能拿来比的写账（连同最近一次）不到这么多次不报
+    recounted: bool = False  # 报不报点名撤回过的话又有人说了、重新算数了（withdrawn_recounted，4b）：心跳、谷歌表、loop 都知道这一种以后才开
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> PatrolLimits:
@@ -201,6 +204,7 @@ class PatrolLimits:
             write_ratio=_env_ratio(env, ENV_PATROL_WRITE_RATIO, cls.write_ratio, 1.0, above=True),
             write_runs=_env_count(env, ENV_PATROL_WRITE_RUNS, cls.write_runs, 1, 1000),
             write_min_runs=_env_count(env, ENV_PATROL_WRITE_MIN_RUNS, cls.write_min_runs, 2, 1000),
+            recounted=bool(_env_count(env, ENV_PATROL_RECOUNTED, int(cls.recounted), 0, 1)),
         )
 
 
@@ -230,6 +234,7 @@ class Settings:
     query_log: str | None = None  # D243 ③：问答日志，数据目录里的相对路径（/ 写法）；None 就是关
     watch_files: tuple[Path, ...] = ()  # H3.5 丁：巡检盯着有没有变的文件（JAVMEM_WATCH_FILES）
     watch_problems: tuple[str, ...] = ()  # JAVMEM_WATCH_FILES 里写错、没盯的段（巡检报，不报配置错误）
+    outward_file: Path | None = None  # D387 ①：放出名单（javmem.outward）；None 是没开
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> Settings:
@@ -265,6 +270,7 @@ class Settings:
             query_log=_query_log(env, data_dir),
             watch_files=watch_files,
             watch_problems=watch_problems,
+            outward_file=_optional_path(env, ENV_OUTWARD_FILE),
         )
 
     def require_data_dir(self) -> Path:

@@ -37,7 +37,8 @@ REQUIRED_FIELDS = (
     "privacy",
 )
 
-KNOWN_FIELDS = frozenset(REQUIRED_FIELDS) | {"sensitive", "entities", "continues", "revision", "mailbox"}
+KNOWN_FIELDS = frozenset(REQUIRED_FIELDS) | {"sensitive", "entities", "continues", "revision", "mailbox", "section_by"}
+SECTION_BY_SESSION = "session"  # 包头 section_by 唯一认的值：一个小节一段会话
 
 PACKET_ID = re.compile(r"(\d{4})-(\d{2})-(\d{2})_(\d{2})(\d{2})_([a-z0-9]+(?:-[a-z0-9]+)*)(?:_[1-9]\d*)?", re.ASCII)
 _FRAMEWORK = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*", re.ASCII)
@@ -212,6 +213,10 @@ def check_header(fields: Mapping, *, filename: str, domains: Collection[str] | N
     if type(revision) is not int or not 1 <= revision <= MAX_REVISION:  # True 也是 int，所以不用 isinstance
         raise _fail("revision 要写从 1 起的整数")
 
+    section_by = fields.get("section_by")
+    if section_by is not None and section_by != SECTION_BY_SESSION:
+        raise _fail(f"section_by 只能写 {SECTION_BY_SESSION}")
+
     mailbox = fields.get("mailbox")
     if channel == "email" and (not isinstance(mailbox, str) or not mailbox):
         raise _fail("邮件包缺 mailbox")
@@ -235,4 +240,5 @@ def check_header(fields: Mapping, *, filename: str, domains: Collection[str] | N
         entities=entities,
         continues=continues,
         mailbox=mailbox,
+        section_by=section_by,
     )

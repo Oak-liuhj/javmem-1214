@@ -1559,6 +1559,17 @@ def relation_timeline(
             if current is None and identity in gone and answers(claim) and not older_than(claim, segments[gone[identity]]):
                 settle(gone[identity], claim, still=True)  # 他自己、外部又说它结束了，和他说的一样：外部内容说它还在的那几处不用问了
             home = None if forced_end else closed_home(identity, claim)
+            if home is None and not forced_end and claim.correction is None and start is None and end is not None and current is not None:
+                # 现在这一段是主人过了说好的那天又说在了、另起的（INV-7-4）：说它哪天结束、那天早于他说在的那天的，说的是到说好的那天为止的
+                # 前一段（Bot 照旧表又念一遍“12 号结束”），归它；不然结束的是后一段，说法是 14、16 号的，结束却写 12 号（第六任 12-19 审阅）
+                # 只管这一种：现在这一段没写哪天开始（standing 每一段都有；D342 那种“到 15 号”“17 号起”的后一段写了开始，说它“18 号结束”
+                # 结束的就是它，不挂到前一段上，第六任 12-19 二审）
+                since = segments[current].standing
+                if since is not None and end < since and segments[current].began(claim)[0] is None:
+                    home = next((number for number in reversed(range(len(segments))) if number != current
+                                 and segments[number].identity == identity and segments[number].agreed and segments[number].closed
+                                 and not segments[number].frozen and not segments[number].held and not denied(segments[number])
+                                 and ((began := segments[number].began()[0]) is None or began <= end)), None)
             if home is not None and current is not None and segments[home].agreed and segments[home].end > claim.said_day and shielded(home, claim):  # type: ignore[operator]
                 set_aside(current, claim, ENDED)  # 主人说好的那天还没到，来信说这一段（写明了哪天开始的）结束了：和没写明的一样，先问他
                 continue
@@ -1682,7 +1693,14 @@ def relation_timeline(
                         join(segments[before], claim)
                     continue
             theirs = due is not None and guarded and segment.guarded and due.claim_id not in guarded_claims  # 两处都冻结着，到期日是别人写的
-            if start is not None and due is not None and due.end < start and not theirs:  # type: ignore[operator]
+            # 主人亲口说还在（没写日子），说好的到期日已经过了（INV-7-4 那一种：来信说到 12 号，他 14 号说还在）：是又说在了，从他说的那天算，
+            # 过了的到期日不算（和 rejoin 里“合起来也早到头了”的一样）。Bot、来信照旧表念一遍的分不出是延了还是早到期了，不算；冻结着的不动
+            # 这一段里已经有 Bot、主人写的“以后哪天起”（说好的那天以后的开始）的不算：那是另一种说不清的，照原来的办
+            again = (start is None and end is None and claim.owner and not claim.external and claim.state == "active" and due is not None
+                     and due.end < claim.said_day and not segment.guarded and not guarded  # type: ignore[operator]
+                     and not any(member.start is not None and member.start > due.end and not member.external for member in segment.members))
+            begins = start if start is not None else claim.said_day if again else None
+            if begins is not None and due is not None and due.end < begins and not theirs:  # type: ignore[operator]
                 # 写的开始晚于这一段说好的到期日（“到 15 号”以后又说“25 号开始”）：是下一段，这一段就到那天为止
                 if segment.guarded and not guarded:  # 冻结着的不结束它：这一处自己一段，等主人定
                     stint = TimelineSegment(identity, closed=True, pending="frozen_conflict", conflict_with=current)
@@ -1690,7 +1708,8 @@ def relation_timeline(
                     stint.take_start(claim)
                     segments.append(stint)
                     continue
-                late = part(current, lambda member: member.start is not None and member.start > due.end)  # 已经说过后一段的，跟着过去
+                # 已经说过后一段的，跟着过去。主人又说在了的那种不跟：那几处只会是来信写的（上面排除了别人写的），归前一段（和 rejoin 一样）
+                late = [] if again else part(current, lambda member: member.start is not None and member.start > due.end)
                 segment = segments[current]
                 segment.closed, segment.end, segment.agreed = True, due.end, True
                 segment.cut = (due.valid_to, due.valid_to_precision, due.valid_to_basis)
@@ -1722,6 +1741,8 @@ def relation_timeline(
             segment.take_start(claim)
             if began is not None and segment.began()[0] is None:
                 segment = rejoin(current, claim)
+            elif start is not None:
+                displace(current, claim)  # 把开始说早了（“25 号起”改成“15 号起”）：给它让位的别家也跟着早（INV-7-5）
             if current in unseen and not added:  # 主人定过两边都留的，主人（Bot、同事）自己也这么说了：并排，不用再等
                 segment.pending = segment.conflict_with = None
             if segment.owned and answers(claim):

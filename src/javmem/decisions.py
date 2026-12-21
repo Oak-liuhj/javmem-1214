@@ -34,7 +34,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 
 from javmem.config import ConfigError, Settings
@@ -107,12 +107,17 @@ class ImportReport:
     groups: int = 0  # 重算了新旧的组
     shares: list[int] = field(default_factory=list)  # 点名共享（H3.4）：照搬了的共享（编号照旧）
     shares_pending: list[int] = field(default_factory=list)  # 其中共享着、小包没收进新账本的：记成没写完，javmem share --resume
+    outward: list[int] = field(default_factory=list)  # 明说才放（D387 ①）：照搬了的放出（编号照旧）
+    outward_pending: list[int] = field(default_factory=list)  # 其中放着、小包没收进新账本的：记成没放完，下一回 outward --scan 重投
 
     def to_dict(self) -> dict[str, object]:
         found = asdict(self)
         if not found["shares"] and not found["shares_pending"]:  # 没有共享的：和以前一字不差
             found.pop("shares")
             found.pop("shares_pending")
+        if not found["outward"] and not found["outward_pending"]:  # 没有放出的：和以前一字不差
+            found.pop("outward")
+            found.pop("outward_pending")
         return found
 
 
@@ -304,6 +309,10 @@ def export_decisions(settings: Settings, library_name: str) -> dict[str, object]
             for row in conn.execute("SELECT entity_id, canonical_name, type FROM entities WHERE entity_id = ?", (entity_id,))
         }
         shares = [dict(row) for row in conn.execute("SELECT * FROM shares ORDER BY share_id")]  # 点名共享（H3.4）
+        outward = {  # 明说才放（D387 ①）：放出清单和每一句确认（处理过的不再处理）
+            "releases": [dict(row) for row in conn.execute("SELECT * FROM outward_releases ORDER BY outward_id")],
+            "events": [dict(row) for row in conn.execute("SELECT * FROM outward_events ORDER BY event_id")],
+        }
     finally:
         conn.close()
     found: dict[str, object] = {
@@ -317,6 +326,8 @@ def export_decisions(settings: Settings, library_name: str) -> dict[str, object]
     }
     if shares:  # 共享清单（有共享出去的那句话）；没有共享的不写这一栏，和以前一字不差。以前导出的文件里没有，导回时当空的
         found["shares"] = shares
+    if outward["releases"] or outward["events"]:  # 没有放出过的不写这一栏，和以前一字不差
+        found["outward"] = outward
     return found
 
 
@@ -337,6 +348,13 @@ def _check(data: Mapping[str, object], library_name: str) -> None:
     shares = data.get("shares", [])
     if not isinstance(shares, list) or not all(isinstance(one, dict) and isinstance(one.get("share_id"), int) for one in shares):
         raise ConfigError("导出文件的 shares 要是共享清单的一行一行（带 share_id）")
+    outward = data.get("outward", {})
+    if not isinstance(outward, dict) or not all(
+        isinstance(outward.get(name, []), list) and all(isinstance(one, dict) and isinstance(one.get(key), int)
+                                                        for one in outward.get(name, []))
+        for name, key in (("releases", "outward_id"), ("events", "event_id"))
+    ):
+        raise ConfigError("导出文件的 outward 要是放出清单（releases，带 outward_id）和确认（events，带 event_id）")
 
 
 def carried(conn: sqlite3.Connection) -> tuple[int, int]:
@@ -344,7 +362,8 @@ def carried(conn: sqlite3.Connection) -> tuple[int, int]:
     已经导进去了”（H3.1 第四轮审阅新B）。只读。"""
     busy = conn.execute(
         "SELECT (SELECT count(*) FROM facts WHERE frozen = 1) + (SELECT count(*) FROM relations WHERE frozen = 1)"
-        " + (SELECT count(*) FROM shares),"  # 点名共享（H3.4）：新账本里已经共享过的也不导（编号照旧会撞）
+        " + (SELECT count(*) FROM shares)"  # 点名共享（H3.4）：新账本里已经共享过的也不导（编号照旧会撞）
+        " + (SELECT count(*) FROM outward_releases) + (SELECT count(*) FROM outward_events),"  # 明说才放（D387 ①）：同上
         " (SELECT count(*) FROM review_queue WHERE decided_at IS NOT NULL"
         " AND NOT (kind = 'soft_change' AND decided_by = 'auto')"  # 写账最后一步照 soft.db 自己定的不算（J4.4）
         # 重建时照包里主人在对话里答的又认了一遍的也不算（D83，做法第 3.5 节）；只记了一笔没认出来、主人自己用
@@ -399,6 +418,7 @@ class _Importer:
             str(key): value for key, value in dict(data.get("relations") or {}).items() if isinstance(value, dict)  # type: ignore[arg-type]
         }
         self.shares: list[dict] = [one for one in data.get("shares") or [] if isinstance(one, dict)]  # type: ignore[union-attr]
+        self.outward: dict = dict(data.get("outward") or {})  # type: ignore[arg-type]
         self.writer = LedgerWriter(conn, extracted_by="", embedding_model="", register=False)
         self.map: dict[str, str] = {}  # 旧的事实编号 → 新账本里的
         self.recreated: set[str] = set()
@@ -460,6 +480,7 @@ class _Importer:
                 self.report.unmatched.append(old)
         self._freeze()
         self._shares()  # 点名共享（H3.4）：共享清单先搬（待确认里记着它的编号）
+        self._outward()  # 明说才放（D387 ①）
         self.asked = self._asked()
         for review in self.reviews:
             self._replay(review)
@@ -518,6 +539,40 @@ class _Importer:
             row = self.conn.execute("SELECT * FROM shares WHERE share_id = ?", (share_id,)).fetchone()
             item = _written(self.conn, row) or _write_claim(self.conn, self.writer, row, {}, self.now)
             self.conn.execute("UPDATE shares SET item_id = ? WHERE share_id = ?", (item, share_id))
+
+    def _outward(self) -> None:
+        """明说才放（D387 ①）：放出清单、每一句确认一行一行照搬，编号照旧（处理过的确认不再处理，不会放两回）。放着的：小包
+        重建时照样收进来、照常抽；没收进新账本的（归档里没有）记成没放完，下一回 javmem outward --scan 照清单重投。撤了的照旧
+        （小包照撤回清单撤回着）。"""
+        for table, key, rows in (("outward_releases", "outward_id", self.outward.get("releases") or []),
+                                 ("outward_events", "event_id", self.outward.get("events") or [])):
+            columns = [str(row[1]) for row in self.conn.execute(f"PRAGMA table_info({table})")]
+            for one in sorted(rows, key=lambda row: int(row[key])):
+                names = [name for name in columns if name in one]
+                self.conn.execute(f"INSERT INTO {table} ({', '.join(names)}) VALUES ({', '.join('?' for _ in names)})",
+                                  [one[name] for name in names])
+                if table != "outward_releases":
+                    continue
+                outward_id = int(one[key])
+                self.report.outward.append(outward_id)
+                if one.get("state") != "active" or not one.get("packet_id"):
+                    continue
+                live = self.conn.execute(
+                    "SELECT 1 FROM packets WHERE packet_id = ? AND state = 'current' AND withdrawn_at IS NULL", (one["packet_id"],)
+                ).fetchone()
+                if live is None:
+                    gone = self.conn.execute(  # 小包撤回过的（导出以前被人直接撤回了）：记成撤了，不再投
+                        "SELECT 1 FROM withdrawn_packets WHERE packet_id = ? UNION ALL"
+                        " SELECT 1 FROM packets WHERE packet_id = ? AND withdrawn_at IS NOT NULL LIMIT 1",
+                        (one["packet_id"], one["packet_id"]),
+                    ).fetchone()
+                    if gone is not None:
+                        self.conn.execute("UPDATE outward_releases SET state = 'undone', undone_by = coalesce(undone_by, ?),"
+                                          " undone_at = coalesce(undone_at, ?) WHERE outward_id = ?",
+                                          ("直接撤回", self.now, outward_id))
+                        continue
+                    self.conn.execute("UPDATE outward_releases SET state = 'pending' WHERE outward_id = ?", (outward_id,))
+                    self.report.outward_pending.append(outward_id)
 
     def _keep_ages(self) -> None:
         """没处理的软变化、判断 C 拿不准的、同一句话里两个不搬，新账本写账时又进了一条：建的时间照旧账本那一条的（30 天不从头
@@ -941,12 +996,18 @@ class _Importer:
             row = self.conn.execute("SELECT withdrawn_at, identity_key FROM relations WHERE relation_id = ?", (new,)).fetchone()
             if row["identity_key"] is not None:
                 identities.add(row["identity_key"])
-            if old in self.recreated:
-                continue  # 补回来时就是冻结的、照导出时的样子，藏没藏照旧
-            self._as_exported(new, relation)
-            self.conn.execute("UPDATE relations SET frozen = 1, updated_at = ? WHERE relation_id = ?", (self.now, new))
-            if relation.get("withdrawn_at") is not None and row["withdrawn_at"] is None:
-                self.report.resupported.append(old)
+            if old not in self.recreated:  # 补回来时就是冻结的、照导出时的样子，藏没藏照旧
+                self._as_exported(new, relation)
+                self.conn.execute("UPDATE relations SET frozen = 1, updated_at = ? WHERE relation_id = ?", (self.now, new))
+                if relation.get("withdrawn_at") is not None and row["withdrawn_at"] is None:
+                    self.report.resupported.append(old)
+            # 范围照新账本里的包收窄（INV-S-2，和冻结的事实一样）：导出的是包以前那一版的范围；从写出它的那一版起，中间更窄的一版也算。
+            # 照导出时的样子补回来、恢复了的这时没有说法，重算时它原来那几句照证据挂回来
+            since: dict[str, int | None] = {}
+            for evidence in relation.get("evidence") or []:  # type: ignore[union-attr]
+                packet_id, revision = str(evidence["packet_id"]), int(evidence["revision"])
+                since[packet_id] = min(since.get(packet_id) or revision, revision)
+            identities |= self.writer.rescope_frozen_relation(new, self.now, since)
         self.writer.renamed_relations.clear()
         self.writer._refresh_relations(identities, set(), self.now)
         for old in frozen:  # 重算时换了编号的，跟着找（一段的编号照它最早那一句算）
@@ -1041,8 +1102,9 @@ class _Importer:
             if decided and claims.get("said") and claims.get("about"):
                 # 主人亲口说的关系和外部内容说的对不上、定过的（A9）：按那几句话、说的是哪样东西认，不看编号。外部说它结束了的那一处并进
                 # 了原话那一段、那一包撤回了、重发以后没再算过的，旧账本里没有那一行了，也照搬
-                claims = {**claims, "about": [[self._existing_entity(str(one), {}) or str(one), str(relation),
-                                               self._existing_entity(str(other), {}) or str(other)] for one, relation, other in claims["about"]]}
+                claims = {**claims, **{name: [[self._existing_entity(str(one), {}) or str(one), str(relation),
+                                                self._existing_entity(str(other), {}) or str(other)] for one, relation, other in claims[name]]
+                                         for name in ("about", "new_things") if claims.get(name)}}  # new_things：外部那一边自己的（INV-S-4R）
                 asked = self._asked_as(claims)
                 frozen, new = asked or (frozen or str(claims.get("frozen")), new if new not in (None, frozen) else str(claims.get("new")))
                 if frozen == new:  # 软变化定过的还没导进来，两处先并成了一条、用了外部那一处的编号：照旧编号写，认的时候不看它
@@ -1064,6 +1126,10 @@ class _Importer:
                 self._skip(review, "两边在新账本里成了同一条事实")
                 return
             self.touched |= {frozen, new}
+            if decided and frozen.startswith("R") and claims.get("said"):
+                # 外部那几句现在写在哪几行，都重算（INV-S-4 重建）：只换了信那一包的，两条不在一个范围里，新账本不问，认不到问的哪一对、
+                # 照旧编号写；信那几行是新编号，只重算冻结那一组的话，它们照“什么都没定”写着，跟增量写账时不一样
+                self.touched |= self._said_relations(claims["said"])  # type: ignore[arg-type]
             if decided:
                 # 主人原话的冲突（D204）重建时就进了队列，包里主人在对话里答的又认了一遍：删掉，照导进来的（D83，同一条不重复）。
                 # 一对只在头一回删：同一对旧账本里定过好几行的，后面的不能把前面刚导进来的（也带着回答）删掉
@@ -1206,9 +1272,23 @@ class _Importer:
         """主人定过的这一条，新账本写账时问的是哪一对：外部的同一句话、说的是同一样东西。问了几对都对得上的，编号一样的先。"""
         said = {tuple(one) for one in claims["said"]}  # type: ignore[attr-defined]
         about = {tuple(one) for one in claims["about"]}  # type: ignore[attr-defined]
-        found = [pair for pair, prints, things in self.asked if prints & said and things & about]
+        found = [pair for pair, prints, things in self.asked if prints & said and things & about and self._own_half(pair, claims)]
         mine = (str(claims.get("frozen")), str(claims.get("new")))
         return mine if mine in found else found[0] if found else None
+
+    def _said_relations(self, said: Iterable[Sequence[str]]) -> set[str]:
+        """新账本里证据句的指纹（包号、sentence_hash）对得上 said 的那几条关系。"""
+        return {str(row[0]) for packet, printed in said for row in self.conn.execute(
+            "SELECT DISTINCT relation_id FROM relation_evidence WHERE packet_id = ? AND sentence_hash = ?", (str(packet), str(printed)))}
+
+    def _own_half(self, pair: tuple[str, str], claims: Mapping[str, object]) -> bool:
+        """冻结的关系定的：新账本问的这一对，外部那一边说的那样东西得是定的那一对外部那一边自己的（INV-S-4R 第四轮复审）。about 里也带着
+        冻结那条自己的那样东西，一句说了两处（“从海港银行转到东岸证券”）的两对都对得上，以前取了头一对，定过的安到了没定的那一对上。主人
+        原话那种（没冻结，A9）照旧：同一句说两处定一次就都算。"""
+        if not self.writer._frozen_ruling(pair[0], claims):  # 定的时候冻没冻结（was_frozen）；“用新的”解除了冻结的也照冻结的认
+            return True
+        mine = {form for one in self.writer._things_of(pair[1]) for form in self.writer._thing_now(one)}
+        return not self.writer._ruling_own(pair[0], claims).isdisjoint(mine)
 
     def _drop_rebuilt(self, kind: str, claims: Mapping[str, object]) -> None:
         """新账本里同一句（有指纹的按指纹认）、同一条的软变化、判断 C 拿不准的：没处理的，和写账最后一步自己定的、重建时照

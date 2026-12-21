@@ -1404,6 +1404,45 @@ def test_a_lost_withdrawal_without_corrections_does_not_blame_them(mislabelled: 
     assert "补包" not in stopped_on_withdrawn(snap, tmp_path / "rebuilt")
 
 
+def test_a_moved_withdrawal_is_checked_like_a_named_one(mislabelled: World, tmp_path: Path) -> None:
+    """照 MOVED_CAUSE 撤的（批注挪了格、删了重写，还说着的那句，D496、D500）也是照撤回记录导进来标的，新账本不会照规矩自己重认（跟 Bot
+    又说了一遍才挡下的不一样）：记录在的照常建完，还是撤回的、cause 还是 moved；导出里少了它，跟点名撤回一样停（D482 第十五节第 4 条，
+    原来带 cause 的一律当“新账本会重认”，少了也不停）。"""
+    from javmem.withdraw import MOVED_CAUSE, withdraw
+
+    ledger = mislabelled.settings.library("prod").db_path
+    (sentence,) = q(ledger, "SELECT sentence_id FROM raw_sentences WHERE packet_id = ? AND text LIKE ?", P1, f"%{BOAT}%")[0]
+    withdraw(mislabelled.settings, "prod", moved=[sentence])
+    assert q(ledger, "SELECT cause FROM withdrawn_sentences WHERE packet_id = ?", P1) == [(MOVED_CAUSE,)]
+    snap = snapshot(mislabelled, tmp_path)
+    assert rebuild("--from", str(snap), "--to", str(tmp_path / "kept"), "--fake", "--fake-embeddings") in (0, 1)
+    rebuilt = tmp_path / "kept" / "ledger" / "prod.db"
+    assert q(rebuilt, "SELECT withdrawn_at IS NOT NULL FROM raw_sentences WHERE packet_id = ? AND text LIKE ?", P1, f"%{BOAT}%") == [(1,)]
+    assert q(rebuilt, "SELECT cause FROM withdrawn_sentences WHERE packet_id = ?", P1) == [(MOVED_CAUSE,)]
+    path = snap / "exports" / "withdrawals-prod.json"
+    records = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**records, "sentences": []}, ensure_ascii=False), encoding="utf-8")
+    assert f"{P1} 1 句" in stopped_on_withdrawn(snap, tmp_path / "rebuilt")
+
+
+def test_a_moved_line_whose_speaker_the_correction_changes_still_rebuilds(mislabelled: World, tmp_path: Path) -> None:
+    """挪走撤的那一句，补包换了说话人：跟点名撤回的一样照包号加原话认（raw.index._renamed），建得完，还是撤回的，原因还是 moved
+    （D500 复审 B：原来只跟点名撤回走，这里停在核撤回那一步，退出码 2）。"""
+    from javmem.withdraw import MOVED_CAUSE, withdraw
+
+    ledger = mislabelled.settings.library("prod").db_path
+    (sentence,) = q(ledger, "SELECT sentence_id FROM raw_sentences WHERE packet_id = ? AND text LIKE ?", P1, f"%{BOAT}%")[0]
+    withdraw(mislabelled.settings, "prod", moved=[sentence])
+    fixes = put(tmp_path / "fixes", relabelled())
+    target = tmp_path / "rebuilt"
+    assert rebuild("--from", str(snapshot(mislabelled, tmp_path)), "--to", str(target), "--corrections", str(fixes), "--fake",
+                   "--fake-embeddings") in (0, 1)
+    rebuilt = target / "ledger" / "prod.db"
+    assert q(rebuilt, "SELECT speaker, withdrawn_at IS NOT NULL FROM raw_sentences WHERE packet_id = ? AND text LIKE ?", P1,
+             f"%{BOAT}%") == [("别的 Bot（投资）", 1)]
+    assert {cause for (cause,) in q(rebuilt, "SELECT cause FROM withdrawn_sentences WHERE packet_id = ?", P1)} == {MOVED_CAUSE}
+
+
 def test_lines_withdrawn_elsewhere_do_not_stop_the_corrections(world: World, tmp_path: Path) -> None:
     """撤回的那一句说话人没改，别人说过一字不差的话也在（只撤回了一个人的）：不算回来，照常收补包，撤回的还是撤回的。"""
     deliver(world, chat("2026-11-01", "我：老周 9 点到仓库。", "老周：老周 9 点到仓库。", f"我：{BOAT}。"))

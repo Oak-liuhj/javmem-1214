@@ -16,6 +16,7 @@
    跑成（`before`：跑成了、没成、跳过了，跑成的那一刻，是哪个程序）。
 3. **收件：** `javmem intake`。收件自己只在“出错”时退出码 1，拒收不算：一轮另数这一回新写的拒收说明（`failed/` 底下的
    `*.error.txt`），有就算有要看的。
+   收件以后、抽取以前：数据目录的 retract 目录里有撤回单（D482，隔轮撤回，feed12 写的）才跑 `javmem retract`，这一轮收进来的目标包抽取以前就撤了；它出什么事（被占着、有没撤成的）都不停这一轮，算有要看的。
 4. **这一回能花多少：** 标签是 `cycle-库-日子-时分秒`（JAVMEM_TIMEZONE 的钟），只这一回用（账里已经有了的、没收尾记着的，
    后面加 -2、-3）。能花的是 `--budget` 和“今天还剩的”（`--day-budget` 减去今天已经用的）里小的那个。“今天用的”数所有一轮的
    标签（正式库、测试库，按时跑的、手动跑的都算），照每一行记账的时刻算日子（半夜跨过去的那一回，过了零点花的算第二天）；本机
@@ -689,6 +690,30 @@ def _run(state: _Round, data_dir: Path, program: Path | None, one_at_a_time: boo
     rejected = rejected_since(settings.failed_dir, started_epoch - 1)
     if rejected:
         state.look(f"收件拒收了 {rejected} 个文件：在 failed 目录里，为什么写在旁边的 .error.txt")
+
+    # 隔轮撤回（D482）：队里有撤回单（数据目录 retract\，feed12 写的）才跑，收件以后、抽取以前：这一轮收进来的目标包，抽取以前就撤了。
+    # 它出什么事都不停这一轮
+    from javmem import retract
+
+    if retract.pending(settings, args.library):
+        code = state.stage("retract", "隔轮撤回", ["retract", "--library", args.library])
+        if code == EXIT_BUSY:
+            state.look("隔轮撤回那一段被占着（别的拿着收件、写账、结果库的锁）：单子留着，下一轮再撤")
+        elif code == EXIT_CONFIG:
+            state.look("隔轮撤回的设置有问题：看上面那一段")
+        elif code != EXIT_OK:
+            state.look("隔轮撤回有要看的（没撤成的、压着的）：看上面那一段，javmem patrol 也报")
+
+    # 明说才放（D387 ①）：收件以后、抽取以前，这一轮放出去的小包这一轮就跟着抽（D415 ⑤）。没开的（没设 JAVMEM_OUTWARD_FILE）
+    # 不跑这一段。它出什么事都不停这一轮：别的包照常抽，放出下一轮再找
+    if settings.outward_file is not None:
+        code = state.stage("outward", "放出", ["outward", "--library", args.library, "--scan"])
+        if code == EXIT_BUSY:
+            state.look("放出那一段被占着（别的拿着收件、写账、结果库的锁）：这一轮没放，下一轮再找")
+        elif code == EXIT_CONFIG:
+            state.look("放出名单、来源登记表有问题：这一轮没放，看上面放出那一段")
+        elif code != EXIT_OK:
+            state.look("放出有要看的：看上面放出那一段")
 
     # 抽取、写账（一次只抽一个包的提示词：抽一个写一个，循环）。这一回已经跑过抽取（钱可能花了）以后哪一段说别的在跑（3）：
     # 一轮自己隔一会儿再试那一段，不整轮让开（schedule run 看到 3 会整轮重跑，新的标签、新的一份封顶，复审中等 2）

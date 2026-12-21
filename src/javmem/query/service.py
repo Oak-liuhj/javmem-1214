@@ -8,11 +8,25 @@
 query-service 起（schedule.yaml 里写 `query-service: {at: logon, delay_minutes: 2}`），跟别的任务一样经启动脚本：读用户级的
 JAVMEM_*、照 settings.ps1 盖上。装的时候先 `--make-key 文件` 生成钥匙文件。设置：
 
-- JAVMEM_QUERY_SERVICE_PORT：口，默认 47611（在 Windows 随手分配的 49152–65535 以下，也不在这台机器保留的口段里），只开在 127.0.0.1；
+- JAVMEM_QUERY_SERVICE_PORT：口，默认 17611，只开在 127.0.0.1。挑在 32768 以下：Windows 随手分配的是 49152–65535，开机时还会
+  一段段保留；WSL（镜像联网）开机时在 Windows 这边整段占走 Linux 随手分配的那一段（ip_local_port_range，默认从 32768 起，12-18
+  那回是 44620–48715），netstat 和 excludedportrange 都看不见。原来的默认 47611 正落在里面（12-18 重启后起不来，正式库靠设置换到
+  17611 并由主人占住）；
 - JAVMEM_QUERY_SERVICE_KEY_FILE：钥匙文件（必填；里面一行，就是 --make-key 生成的那 64 个字符），装的时候生成、只给主人、管理员、
   SYSTEM；
-- JAVMEM_QUERY_SERVICE_ALLOW_FILE：ask.py 旁边的 ask.json：Grok、QBot 能用哪几个身份，`wake` 是 Wake 的连接器配的那几个身份。
+- JAVMEM_QUERY_SERVICE_ALLOW_FILE：ask.py 旁边的 ask.json：Grok、QBot 能用哪几个身份，`wake` 是 Wake 的连接器配的那几个身份，
+  `javbot` 是 JavBot（OpenMausBot）的连接器配的那几个身份（D400；没写这一栏的谁都不给，不像 wake 那样当配置不全）。
   每问看一眼，改了就照新的（不用重起）。没设、读不了、写坏了的，当配置不全：回 503，客户端走老路（第二回专审第 3 条）。
+
+**起不来（退出码 3）：** 口开不了就不起。同一个口上已经有通配地址、IPv6 在听的，不起（审阅 12-14 第 1 条）；绑不上的说清是哪一种：
+有程序在听（报进程号、程序名：多半另一个已经开着），还是没有谁在听、却绑不上（多半被系统或 WSL 划走了：看
+`netsh int ipv4 show excludedportrange protocol=tcp`，WSL 占的那段这里看不见，换口就是设 JAVMEM_QUERY_SERVICE_PORT）。都照实记进
+logs/query-service.log（`not_started`，`reason` 是 wide_listener、port_in_use、port_blocked；看不了谁在听的 port_unclear，
+两种都提）。
+
+**起来先热一遍：** 口占住以后，旁边一个线程给 ask.json 名单上每个身份（看全部的身份不问）空问一句 memory_search，不记问答日志，
+在锁里一问一问地来，不拖着不答（真问最多等一问）；query-service.log 记一行 warm（几个身份、几个没成、几秒），热了 20 秒还没完的先记
+一行 warm_slow。重启后头一问不用等几秒（查一句慢一倍查的结果，12-18）。
 
 **问（javmem-query-service/3，审阅 12-14 第 1 条：先在同一条连接上互相证明手里有钥匙，钥匙本身从来不发出去；第二回专审第 1 条：
 证明都绑着口，回答也带证明）：**
@@ -38,7 +52,8 @@ JAVMEM_*、照 settings.ps1 盖上。装的时候先 `--make-key 文件` 生成�
    老路用的是同一个判断）。只能“以管理员身份运行”走启动脚本那条老路。身份配置读不了：503，客户端走老路。
 3. 对面进程要跟这个程序是同一个账户（令牌用户一样）；打不开、不一样的拒（审阅 12-14 第 2 条）。
 4. 来路自己认（javmem.query.peers）：照连接找出对面的进程，往上看进程链。认不出来路的不答；说的来路跟进程链对不上的不答；
-   Grok、QBot、Wake 来的身份都要在 ask.json 的名单里（Wake 的名单没写的：当配置不全，回 503，客户端走老路）。这台电脑一时查不了
+   Grok、QBot、Wake、JavBot 来的身份都要在 ask.json 的名单里（Wake 的名单没写的：当配置不全，回 503，客户端走老路；JavBot 的
+   名单没写的当空名单，一律拒）。这台电脑一时查不了
    （TCP 表、进程快照拿不到，表里找不到这条连接）的不是身份不对：回 503 `lookup`，客户端走老路（第二回专审第 5 条）。
 5. 只认本机：只开在 127.0.0.1；请求头的 Host 只认 127.0.0.1、localhost 加这个口（防 DNS 重绑定）；带 Origin、Sec-Fetch-*
    （浏览器才带）的不答；只收 application/json。起来时同一个口上已经有通配地址、IPv6 的在听，就不起。
@@ -71,26 +86,31 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
 from javmem import __version__
 from javmem.access import SEE_ALL_ENV, SEE_ALL_NAMES, see_all_names
 from javmem.config import ConfigError, Settings
 from javmem.query import peers
+from javmem.query.common import QUIET_DENIED
 
-DEFAULT_PORT = 47611
+DEFAULT_PORT = 17611  # 32768 以下：躲开 Windows 随手分配的、WSL 开机整段占走的那一段（12-18，见模块开头）
 FORMAT = "javmem-query-service/3"
 STATUS_FILE = "logs/query-service.json"  # 数据目录里的相对路径：巡检看它
 LOG_FILE = "logs/query-service.log"
 REFUSED_FILE = "logs/query-service-refused.jsonl"  # 过了钥匙那一关以后拒了的：巡检的 query_refused 数 logs/*-refused.jsonl
 BOT_LOG = "logs/query-log.jsonl"  # 问答日志一律记 Bot 那一本（H3.5 丁）
-VIAS = (peers.GROK, peers.QBOT, peers.WAKE)
+VIAS = (peers.GROK, peers.QBOT, peers.WAKE, peers.JAVBOT)
 TOOLS = ("memory_search", "entity_card", "timeline", "relation_at", "raw_search")
 NAME_LIKE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 NONCE = re.compile(r"[0-9a-f]{64}")
 MAX_BODY = 64 * 1024
 HEARTBEAT_SECONDS = 60.0
+WARM_TOOL = "memory_search"  # 起来以后先热一遍：每个身份空问这一句（查一句慢一倍查的结果，12-18）
+WARM_QUERY = "最近"
+WARM_SLOW = 20.0  # 秒：热了这么久还没热完，记一行 warm_slow（照常开着答，旁边接着热）
+WARM_PAUSE = 0.05  # 秒：热完一问、放了锁以后让一下（Windows 的锁不排队：不让，等着的真问会被紧接着的下一问热身抢在前面）
 PROOF_HEADER = "X-Javmem-Proof"
 ANSWER_PROOF_HEADER = "X-Javmem-Answer-Proof"
 KEY_LIKE = re.compile(r"[A-Za-z0-9_-]{64}")  # --make-key 生成的那一种（384 位）：手写的好猜的钥匙不认（离线试得出来）
@@ -193,7 +213,8 @@ def read_key(path: Path) -> str:
 
 def read_allowed(raw: bytes) -> dict[str, frozenset[str] | None]:
     """`ask.json` 里的名单：qbot 用 allowed，grok 用 grok_bots 里的身份（对话编号和身份对不对得上，ask.py 已经核过），wake 用
-    wake（各 Waker 的连接器配的身份；没写的是 None）。读不通、缺 allowed、grok_bots 的报 ConfigError。"""
+    wake（各 Waker 的连接器配的身份；没写的是 None），javbot 用 javbot（JavBot 的连接器配的身份，D400；没写的是空的：谁都不给）。
+    读不通、缺 allowed、grok_bots 的，wake、javbot 写了又不是列表的报 ConfigError。"""
     try:
         data = json.loads(raw.decode("utf-8-sig"))
     except (UnicodeDecodeError, ValueError, RecursionError) as error:
@@ -201,10 +222,13 @@ def read_allowed(raw: bytes) -> dict[str, frozenset[str] | None]:
     allowed = data.get("allowed") if isinstance(data, dict) else None
     bots = data.get("grok_bots") if isinstance(data, dict) else None
     wake = data.get("wake") if isinstance(data, dict) else None
-    if not isinstance(allowed, list) or not isinstance(bots, dict) or not (wake is None or isinstance(wake, list)):
-        raise ConfigError("ask.json 要有 allowed（列表）和 grok_bots（对象），wake 写的话也是列表")
+    javbot = data.get("javbot", []) if isinstance(data, dict) else None
+    if not isinstance(allowed, list) or not isinstance(bots, dict) or not (wake is None or isinstance(wake, list)) \
+            or not isinstance(javbot, list):
+        raise ConfigError("ask.json 要有 allowed（列表）和 grok_bots（对象），wake、javbot 写的话也是列表")
     return {peers.QBOT: frozenset(str(one) for one in allowed), peers.GROK: frozenset(str(one) for one in bots.values()),
-            peers.WAKE: None if wake is None else frozenset(str(one) for one in wake)}
+            peers.WAKE: None if wake is None else frozenset(str(one) for one in wake),
+            peers.JAVBOT: frozenset(str(one) for one in javbot)}
 
 
 class AllowList:
@@ -289,7 +313,7 @@ class Gate:
         if seen != via:
             raise Refused("origin_mismatch")
         names = self.allowed().get(via)
-        if names is None:  # Wake 的名单还没写：配置不全，不是身份的事
+        if names is None:  # Wake 的名单还没写：配置不全，不是身份的事（JavBot 的没写是空名单，走下面拒）
             raise Unavailable("no_wake_list")
         if caller not in names:
             raise Refused("not_allowed")
@@ -366,6 +390,44 @@ class QueryService:
             for write in pending:
                 write()
             send(200, result)
+
+    def warm(self, stop: threading.Event | None = None) -> None:
+        """起来以后先热一遍（查一句慢一倍查的结果，12-18）：刚重启、刚起的头一两问要等几秒（主图没读进内存、向量服务、切词词典、
+        账本视图都是冷的）。给 ask.json 名单上每个身份（各路合起来，看全部的身份不问）空问一句 WARM_QUERY：不记问答日志
+        （query_log 是 None），也不记被拒日志（QUIET_DENIED），在锁里一问一问地来，每问放了锁让一下（WARM_PAUSE），热的时候来的真问最多
+        等一问。没答成的（抛出来的、回 ok 是假的）只记个数，照常开着；停的时候不接着热。
+        query-service.log 记一行 warm：几个身份、几个没成、几秒（名单读不了的不热，记 why）。热了 WARM_SLOW 秒还没热完的，先记一行
+        warm_slow（热到第几个、几秒）：程序早就开着答了，只是说一声，接着热。"""
+        started = time.monotonic()
+        try:
+            lists = self.allow.current()
+            names = sorted({name for one in lists.values() if one for name in one} - {""})
+            names = [name for name in names if not self._sees_all(name)]
+        except Unavailable as error:
+            self.log(kind="warm", identities=0, failed=0, seconds=0.0, why=error.kind)
+            return
+        failed, slow = 0, False
+        quiet = QUIET_DENIED.set(True)  # 热身问的不记被拒日志（名单上占着、身份配置里还没有的名字），巡检的 query_refused 不数它
+        try:
+            for done, name in enumerate(names):
+                if stop is not None and stop.is_set():
+                    break
+                spent = time.monotonic() - started
+                if not slow and spent > WARM_SLOW:  # 只记一回：不拖着不答（热在旁边的线程里），接着热
+                    slow = True
+                    self.log(kind="warm_slow", done=done, identities=len(names), seconds=round(spent, 2))
+                settings = replace(self.settings, caller=name, query_log=None)
+                with self.lock:
+                    try:
+                        result = self.call(WARM_TOOL, {"query": WARM_QUERY}, settings=settings)
+                    except Exception:  # noqa: BLE001 热不成不碍事：真问来了照常答
+                        result = None
+                if not isinstance(result, dict) or result.get("ok") is False:  # 抛出来的、工具回没答成的（身份不认、账本连不上）都算没成
+                    failed += 1
+                time.sleep(WARM_PAUSE)
+        finally:
+            QUIET_DENIED.reset(quiet)
+        self.log(kind="warm", identities=len(names), failed=failed, seconds=round(time.monotonic() - started, 2))
 
     def health(self) -> dict[str, Any]:
         return {"ok": True, "format": FORMAT, "pid": os.getpid(), "version": __version__, "port": self.service.port,
@@ -839,9 +901,9 @@ def key_file_readers(path: Path) -> set[str] | None:
 
 
 def _check_see_all(ask_json: str) -> int:
-    """--see-all：照身份配置列出看全部的身份（javmem.access.see_all_names）；给了 ask.json 的，跟 allowed、grok_bots 的身份、wake
-    取交集，不是空的退出码 1（第三回专审第 2 条：认法比以前宽，sensitive 写 "*" 的也算，用这种身份的 Bot 一换上就查不了）。
-    没配身份配置、身份配置读不了、ask.json 读不了或者哪一样写得不对（allowed、wake 要是身份名的列表，grok_bots 要是对象、值是身份名；
+    """--see-all：照身份配置列出看全部的身份（javmem.access.see_all_names）；给了 ask.json 的，跟 allowed、grok_bots 的身份、wake、
+    javbot 取交集，不是空的退出码 1（第三回专审第 2 条：认法比以前宽，sensitive 写 "*" 的也算，用这种身份的 Bot 一换上就查不了）。
+    没配身份配置、身份配置读不了、ask.json 读不了或者哪一样写得不对（allowed、wake、javbot 要是身份名的列表，grok_bots 要是对象、值是身份名；
     名字两头的空白不算）的，退出码 2，说清是哪一样（第四回专审第 4 条）。Wake 上每个连接器配的身份就是 wake 那一栏，先写成草稿再核。"""
     def bad(why: str) -> int:
         print(f"javmem 常驻查询程序：{why}", file=sys.stderr, flush=True)
@@ -881,14 +943,17 @@ def _check_see_all(ask_json: str) -> int:
     wake = identities(data["wake"]) if "wake" in data else []
     if wake is None:
         return bad(f"{ask_json}：wake 要是身份名的列表")
-    groups = {"allowed": allowed, "grok_bots": grok, "wake": wake}
+    javbot = identities(data["javbot"]) if "javbot" in data else []
+    if javbot is None:
+        return bad(f"{ask_json}：javbot 要是身份名的列表")
+    groups = {"allowed": allowed, "grok_bots": grok, "wake": wake, "javbot": javbot}
     bad_groups = {key: sorted({one for one in values if one in names or one.lower() in SEE_ALL_NAMES})
                   for key, values in groups.items()}
     clash = {key: found for key, found in bad_groups.items() if found}
     for key, found in clash.items():
         print(f"!! {ask_json} 的 {key} 里有看全部的身份：{'、'.join(found)}（Bot 的路上一律不给：先改身份配置或者名单）", flush=True)
     if not clash:
-        print(f"{ask_json}：allowed、grok_bots、wake 里都没有看全部的身份", flush=True)
+        print(f"{ask_json}：allowed、grok_bots、wake、javbot 里都没有看全部的身份", flush=True)
     return 1 if clash else 0
 
 
@@ -903,6 +968,32 @@ def _not_started(settings: Settings, why: str) -> None:
             f.write(json.dumps({"time": _now(), "kind": "not_started", "reason": "config", "error": why}, ensure_ascii=False) + "\n")
     except OSError:
         pass
+
+
+CHANGE_PORT = "换口就是设 JAVMEM_QUERY_SERVICE_PORT（32768 以下）"
+
+
+def port_trouble(port: int, error: OSError) -> tuple[str, str, dict[str, object]]:
+    """口绑不上：说清是哪一种（12-18 那回说“多半另一个已经开着”，其实是 WSL 开机划走了那一段，把人带偏了）。回 (reason, 那句话,
+    记进日志的几栏)：有程序在听的 port_in_use，报进程号、程序名；没有谁在听的 port_blocked，叫人看系统保留的口段、WSL，或者换口。
+    看不了谁在听（TCP 表拿不到、不是 Windows）的 port_unclear，两种都提。程序文件是 Windows 给的路径，照 Windows 的规矩取名字
+    （PureWindowsPath），不拿本机的 Path：在 Linux 上跑测试时 Path 不认反斜杠，取出来是整条路径（12-19 PR #14 的 CI）。"""
+    code = getattr(error, "winerror", None) or getattr(error, "errno", None)
+    found = peers.listeners(port)
+    if found:
+        pids = sorted({pid for _, pid in found})
+        names = [f"{pid}（{PureWindowsPath(image).name}）" if (image := peers.process_image(pid)) else str(pid) for pid in pids]
+        said = (f"口 {port} 开不了（{type(error).__name__} {code}）：已经有进程在听，进程号 {'、'.join(names)}，"
+                f"多半另一个常驻查询程序已经开着；不是它的话停了那个程序，或者{CHANGE_PORT}")
+        return "port_in_use", said, {"pids": pids, "error": code}
+    blocked = ("多半被系统或 WSL 划走了（看 netsh int ipv4 show excludedportrange protocol=tcp；WSL 镜像联网开机占的那一段"
+               f"那里看不见），{CHANGE_PORT}")
+    if found is None:
+        said = (f"口 {port} 开不了（{type(error).__name__} {code}）：看不出有没有谁在听（TCP 表拿不到）；有程序在听的话多半另一个"
+                f"已经开着，没有的话{blocked}")
+        return "port_unclear", said, {"error": code}
+    said = f"口 {port} 开不了（{type(error).__name__} {code}）：没有谁在听，却绑不上，{blocked}"
+    return "port_blocked", said, {"error": code}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -948,13 +1039,10 @@ def main(argv: list[str] | None = None) -> int:
             httpd = make_server(service)
             break
         except OSError as error:
-            if getattr(error, "winerror", None) == 10013:  # WSAEACCES：口在系统保留的口段里，或者没权限
-                print(f"javmem 常驻查询程序：口 {port} 开不了（在系统保留的口段里？netsh int ipv4 show excludedportrange "
-                      "protocol=tcp），不起", file=sys.stderr, flush=True)
-                return 3
-            if attempt == 9:
-                print(f"javmem 常驻查询程序：口 {port} 开不了（{type(error).__name__}），不起：多半另一个已经开着",
-                      file=sys.stderr, flush=True)
+            if getattr(error, "winerror", None) == 10013 or attempt == 9:  # 10013 WSAEACCES：等也没用
+                reason, said, fields = port_trouble(port, error)
+                service.log(kind="not_started", reason=reason, port=port, **fields)
+                print(f"javmem 常驻查询程序：{said}，不起", file=sys.stderr, flush=True)
                 return 3
             time.sleep(1)
     assert httpd is not None
@@ -962,6 +1050,7 @@ def main(argv: list[str] | None = None) -> int:
     beating = threading.Thread(target=_heartbeat, args=(service, stop), name="javmem-query-heartbeat", daemon=True)
     beating.start()
     service.log(kind="start", pid=os.getpid(), port=port, version=__version__)
+    threading.Thread(target=service.warm, args=(stop,), name="javmem-query-warm", daemon=True).start()  # 口占住了再热，不挡着答
     try:
         httpd.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:

@@ -20,7 +20,7 @@ from javmem.patrol import patrol_report
 from javmem.pipeline.merge import name_key
 from javmem.raw import sentence_hash
 from javmem.raw.said import same as same_words
-from javmem.repeats import REPEATED, _pieces, said_by_a_bot
+from javmem.repeats import RECOUNTED, REPEATED, _pieces, said_by_a_bot
 from javmem.withdraw import _import_records, export_records, purge, unwithdraw, withdraw
 
 SAID = "青柚那批瓷砖 12 月 9 日到港，一共 83 箱。"
@@ -100,6 +100,33 @@ def gone(world: World, clock, how: str = "packet", line: str = f"我：{SAID}") 
 ])
 def test_what_counts_as_the_same_words(one: str, other: str, same: bool) -> None:
     assert same_words(one, other) is same_words(other, one) is same
+
+
+LEADS = "🔴🟠🟡🔄📈📉"  # Bot 放在句首当重点记号的（4a）
+
+
+@pytest.mark.parametrize(("one", "other", "alike"), [
+    *((SAID, f"{mark} {SAID}", True) for mark in LEADS),
+    (SAID, f"- 🔴 {SAID}", True),
+    (SAID, f"**🔴 {SAID}**", True),
+    (SAID, f"[转发 自 老周] 📈 {SAID}", True),
+    (SAID, f"🔴 🟡 {SAID}", True),
+    (f"🔴 {SAID}", f"📈 {SAID}", True),
+    (f"🔴 {SAID}", f"❌ {SAID}", True),
+    *((SAID, f"{mark} {SAID}", False) for mark in "❌🚫⏳"),
+    (SAID, f"🔴{SAID}", False),
+    (SAID, f"{SAID[:7]} 🔴 {SAID[7:]}", False),
+    (f"🔴 {SAID}", f"🔴 {SAID.replace('83', '84')}", False),
+    (f"1. {SAID}", f"1. 🔴 {SAID}", False),  # 已知不去（审阅 night8，第六任 12-20 定）：前面带编号的
+    (SAID, f"🔴🔴 {SAID}", False),  # 已知不去：两个记号挨着没空格的
+])
+def test_a_mark_at_the_start_only_for_emphasis_is_left_out_too(one: str, other: str, alike: bool) -> None:
+    """4a（审阅 review-wd 剩的低，u17_keys）：Bot 常在句首放个 🔴🟠🟡🔄📈📉、后面空一格，当重点记号，不是“没通过、等着、涨”：比撤回过的话时，
+    去掉了也比一回。❌🚫⏳ 有意思，不去；不在句首的、后面没跟空白的不算。same 不动：同一个包换了版本（raw.index）照旧。"""
+    from javmem.raw.said import alike as alike_words
+
+    assert alike_words(one, other) is alike_words(other, one) is alike
+    assert not same_words(SAID, f"🔴 {SAID}")
 
 
 @pytest.mark.parametrize(("speaker", "bot"), [("别的 Bot", True), ("别的Bot（投资）", True), ("其他 bot", True), ("另一个 Bot(投资)", True), ("栈栈", True),
@@ -227,7 +254,8 @@ def test_words_that_still_count_elsewhere_are_not_blocked(world: World, clock, f
     assert world.rows("SELECT count(*) FROM withdrawn_sentences")[0][0] == 0
 
 
-@pytest.mark.parametrize("new", [f"**{SAID[:4]}**{SAID[4:]}", SAID.replace(" ", ""), f"📦 {SAID}", f"- {SAID[:2]}**{SAID[2:4]}**{SAID[4:]}"])
+@pytest.mark.parametrize("new", [f"**{SAID[:4]}**{SAID[4:]}", SAID.replace(" ", ""), f"📦 {SAID}", f"- {SAID[:2]}**{SAID[2:4]}**{SAID[4:]}",
+                                 f"🔴 {SAID}"])
 @pytest.mark.parametrize("which", ["the-bots", "the-new-packets"])
 def test_words_that_still_count_elsewhere_count_however_they_are_written(world: World, clock, new: str, which: str) -> None:  # noqa: ANN001
     """换包重投过、还算数的话，Bot 再说时加个粗、少个空格、前面多个表情、横线（或者新包里是那样写的）：一样算数，不误挡。"""
@@ -257,6 +285,38 @@ def test_once_a_person_has_said_it_again_the_bot_may_repeat_it(world: World, clo
     clock("11-05T23:40")
     deliver(world, chat("2026-11-03", f"desk-bot：{SAID}"), chat("2026-11-04", f"{who}：{SAID}"), chat("2026-11-05", f"desk-bot：{SAID}"))
     assert [line[2] for line in said(world, P3)] == [True] and [line[2] for line in said(world, P5)] == [False]
+
+
+@pytest.mark.parametrize("how", ["packet", "sentence", "fact"])
+@pytest.mark.parametrize(("withdrawn", "again"), [(SAID, f"🔴 {SAID}"), (SAID, f"📈 {SAID}"), (f"🔴 {SAID}", SAID), (f"🟡 {SAID}", f"📉 {SAID}")])
+def test_a_mark_at_the_start_does_not_bring_the_words_back(world: World, clock, how: str, withdrawn: str, again: str) -> None:  # noqa: ANN001
+    """4a：撤回过的话，Bot 在句首加个、去掉、换一个重点记号又说一遍，照样挡（审阅 review-wd 剩的低，u17_keys）。"""
+    gone(world, clock, how, line=f"我：{withdrawn}")
+    clock("11-03T23:40")
+    deliver(world, chat("2026-11-03", f"desk-bot：{again}"))
+    assert said(world, P3) == [("desk-bot", again, True)]
+
+
+@pytest.mark.parametrize("how", ["packet", "sentence"])
+@pytest.mark.parametrize(("person", "bot"), [(f"🔴 {SAID}", SAID), (SAID, f"🔴 {SAID}")])
+def test_a_person_saying_it_again_with_or_without_a_mark_lets_the_bot_repeat_it(world: World, clock, how: str, person: str,  # noqa: ANN001
+                                                                                bot: str) -> None:
+    """撤回以后同事又说了一遍，句首多个、少个重点记号也是这句话：算数了，Bot 再说不挡；那以前 Bot 说的照样挡。"""
+    gone(world, clock, how)
+    clock("11-05T23:40")
+    deliver(world, chat("2026-11-03", f"desk-bot：{bot}"), chat("2026-11-04", f"老周：{person}"), chat("2026-11-05", f"desk-bot：{bot}"))
+    assert [line[2] for line in said(world, P3)] == [True] and [line[2] for line in said(world, P5)] == [False]
+
+
+@pytest.mark.parametrize(("bot", "again"), [(f"🔴 {SAID}", SAID), (SAID, f"🔴 {SAID}")])
+def test_a_blocked_line_comes_back_when_a_late_repack_says_it_with_or_without_a_mark(world: World, clock, bot: str, again: str) -> None:  # noqa: ANN001
+    """整包撤回以后 Bot 先说了、挡下了；换包重投的那一包晚到，句首多个、少个重点记号：那句话还算数，挡下的放回来。"""
+    gone(world, clock)
+    clock("11-03T23:40")
+    deliver(world, chat("2026-11-03", f"desk-bot：{bot}"))
+    assert [line[2] for line in said(world, P3)] == [True]
+    deliver(world, repacked().replace(f"我：{SAID}", f"我：{again}"))
+    assert [line[2] for line in said(world, P3)] == [False]
 
 
 def test_a_named_line_is_blocked_even_if_it_still_counts_elsewhere(world: World, clock) -> None:  # noqa: ANN001
@@ -399,6 +459,118 @@ def test_a_named_line_said_again_is_reported_once_per_packet(world: World, clock
     unwithdraw(world.settings, "prod", [P1])
     assert [line[2] for line in said(world, P3)] == [True, True] and [line[2] for line in said(world, P1)] == [True]
 
+
+def recounted_on(world: World, monkeypatch: pytest.MonkeyPatch) -> World:
+    """开了“重新算数了说一声”的开关（JAVMEM_PATROL_RECOUNTED）。"""
+    monkeypatch.setenv("JAVMEM_PATROL_RECOUNTED", "1")
+    return World(world.data, Settings.from_env())
+
+
+def recounted(world: World) -> list:  # type: ignore[type-arg]
+    return [item for item in patrol_report(world.settings).items if item.kind == RECOUNTED]
+
+
+@pytest.mark.parametrize("who", ["老周", "我", "新来的bot"])
+def test_a_named_line_counting_again_is_reported(world: World, clock, monkeypatch: pytest.MonkeyPatch, who: str) -> None:  # noqa: ANN001
+    """4b（主人 12-20 点的“提醒我”，D464）：点名撤回过的那句，撤回以后只要有一个不在 Bot 名单上的名字说了一遍（同事、主人自己，也可能是
+    还没进名单的新 Bot、标错成“我”的 Bot），就重新算数，以后所有 Bot 再说都放行，原来巡检一声不吭。现在报一条要看的：哪个包、谁说的，
+    不抄原话；能标看过了，标了以后再认一遍（撤回别的、整本认）不又冒出来。"""
+    world = recounted_on(world, monkeypatch)
+    gone(world, clock, "sentence")
+    clock("11-04T23:40")
+    deliver(world, chat("2026-11-04", f"{who}：{SAID}"))
+    (item,) = recounted(world)
+    assert item.packet_id == "2026-11-04_2330_desk-bot" and f"是“{who}”说的" in item.message and "重新算数" in item.message
+    assert "83" not in item.message and item.ref
+    assert main(["patrol", "--ack", item.ref]) == 0
+    withdraw(world.settings, "prod", packets=[P1])  # 撤回别的：整本再认一遍
+    clock("11-05T23:40")
+    deliver(world, chat("2026-11-05", f"desk-bot：{SAID}"))
+    assert [line[2] for line in said(world, P5)] == [False]  # Bot 再说照旧放行：只是说一声
+    assert recounted(world) == []
+
+
+def test_withdrawing_it_again_keeps_the_note_until_it_is_acked(world: World, clock, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001
+    """说的不是人（新 Bot 还没进名单）：主人再点名撤回一次，Bot 以后再说又挡；这条提醒不自己关，标看过了才不报。那个包整包撤回的关掉。"""
+    world = recounted_on(world, monkeypatch)
+    gone(world, clock, "sentence")
+    clock("11-04T23:40")
+    deliver(world, chat("2026-11-04", f"新来的bot：{SAID}"))
+    (sentence,) = world.rows("SELECT sentence_id FROM raw_sentences WHERE packet_id = ? AND text LIKE '%83%'", "2026-11-04_2330_desk-bot")
+    withdraw(world.settings, "prod", sentences=[sentence[0]])
+    clock("11-05T23:40")
+    deliver(world, chat("2026-11-05", f"desk-bot：{SAID}"))
+    assert [line[2] for line in said(world, P5)] == [True]
+    (item,) = recounted(world)
+    withdraw(world.settings, "prod", packets=["2026-11-04_2330_desk-bot"])
+    assert recounted(world) == []
+
+
+def test_a_new_revision_of_his_packet_is_reported_once_more(world: World, clock, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001
+    """审阅 night8（反例 ce7）：标了看过了以后，说话人那个包来了新一版，那句还在：照别的按版本记的提醒一样，新一版再报一条（说明里写清）；
+    再认一遍不多报。"""
+    world = recounted_on(world, monkeypatch)
+    gone(world, clock, "sentence")
+    clock("11-04T23:40")
+    deliver(world, chat("2026-11-04", f"老周：{SAID}"))
+    (item,) = recounted(world)
+    assert main(["patrol", "--ack", item.ref]) == 0 and recounted(world) == []
+    clock("11-05T09:00")
+    deliver(world, chat("2026-11-04", f"老周：{SAID}", "老周：补一句，下午再说。", revision=2))
+    (again,) = recounted(world)
+    assert again.revision == 2 and "是“老周”说的" in again.message
+    withdraw(world.settings, "prod")
+    assert len(recounted(world)) == 1
+
+
+def test_a_whole_packet_counting_again_is_not_reported(world: World, clock, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: ANN001
+    """整包撤回的，人又说了一遍：本来就是别处算数就放行，不报。"""
+    world = recounted_on(world, monkeypatch)
+    gone(world, clock, "packet")
+    clock("11-04T23:40")
+    deliver(world, chat("2026-11-04", f"老周：{SAID}"))
+    assert recounted(world) == []
+
+
+def test_counting_again_waits_in_the_ledger_until_the_switch_is_on(world: World, clock, monkeypatch: pytest.MonkeyPatch,  # noqa: ANN001
+                                                                    capsys: pytest.CaptureFixture[str]) -> None:
+    """开关没开（默认）：账上照记，巡检不报（--json 里也没有）。心跳、谷歌表那个程序、loop 都认得这一种了再开；开了以后
+    开以前记的也报。"""
+    gone(world, clock, "sentence")
+    clock("11-04T23:40")
+    deliver(world, chat("2026-11-04", f"老周：{SAID}"))
+    assert world.rows("SELECT count(*) FROM patrol_warnings WHERE kind = ?", RECOUNTED)[0][0] == 1
+    assert recounted(world) == []
+    capsys.readouterr()
+    main(["patrol", "--json"])
+    assert RECOUNTED not in capsys.readouterr().out
+    assert len(recounted(recounted_on(world, monkeypatch))) == 1
+
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason="审阅 review-wd 剩的低（u5_new），12-19 复现了、没修：收新一版时只认这一包的话和别处挡着的，"
+                   "别处放行了的不再认。光把那几句标上不够：那几个包早就写过账，从它们抽的事实要跟撤回一样撤掉、重抽（writer.remove_sentences、"
+                   "_window_mates），收件那边现在没有这一套，改动不小，记下来等定")
+@pytest.mark.parametrize("how", ["packet", "sentence"])
+def test_a_line_relabelled_from_a_person_to_a_bot_takes_back_what_it_let_through(world: World, clock, how: str) -> None:  # noqa: ANN001
+    """审阅 review-wd 剩的低（u5_new）：撤回以后 11-03 那句标成了“我”（其实是 Bot），重新算数，11-05 Bot 再说放行了；11-06 那一包出了改对的
+    新一版（说话人改成别的 Bot）。原来只有改对的那一句挡上，11-05 放行了的那句还在，整本重建却会挡上，两边对不上。现在收新一版时，跟它
+    同样的话、别的包里 Bot 说的也照现在的记录再认一遍：11-05 那句也挡上，跟重建一样；以后 Bot 再说也挡。"""
+    gone(world, clock, how)
+    P3, P5, P7 = (f"2026-11-0{day}_2330_desk-bot" for day in (3, 5, 7))
+    clock("11-03T23:40")
+    deliver(world, chat("2026-11-03", f"我：{SAID}"))
+    clock("11-05T23:40")
+    deliver(world, chat("2026-11-05", f"desk-bot：{SAID}"))
+    assert [line[2] for line in said(world, P3)] == [False] and [line[2] for line in said(world, P5)] == [False]  # 那会儿当是人说的
+    clock("11-06T23:40")
+    body = f"## 原话 · 2026-11-03 10:30–10:59\n- [10:30] 别的 Bot（投资）：{SAID}\n"
+    deliver(world, build_packet(source="desk-bot", stamp="2026-11-03_2330", body=body, revision=2, created_at="2026-11-06T23:30:00+08:00",
+                                covers_from="2026-11-03T00:00:00+08:00", covers_to="2026-11-03T23:30:00+08:00", domain="[business]"))
+    assert [line[2] for line in said(world, P3)] == [True] and [line[2] for line in said(world, P5)] == [True]
+    clock("11-07T23:40")
+    deliver(world, chat("2026-11-07", f"desk-bot：{SAID}"))
+    assert [line[2] for line in said(world, P7)] == [True]
 
 @pytest.mark.parametrize("how", ["packet", "sentence"])
 def test_purged_words_are_still_recognised(world: World, clock, how: str) -> None:  # noqa: ANN001
@@ -586,6 +758,42 @@ def test_a_named_line_stays_withdrawn_when_its_speaker_changes(world: World, clo
     assert said(world, P1) == [("小李", SAID, True)]
 
 
+@pytest.mark.parametrize("who", ["老周", "别的 Bot（投资）"])
+def test_a_moved_line_stays_withdrawn_as_moved_when_its_speaker_changes(world: World, clock, who: str) -> None:  # noqa: ANN001
+    """挪走撤的那句（MOVED_CAUSE：批注挪了格、删了重写，D496、D500），包的新一版里换了说话人：照包号加原话认，还是撤回的，原因照旧记
+    moved（不挡 Bot 以后复述）；再变一回也认得出。原来只跟点名撤回的走，挪走撤的换了说话人就回来了（D500 复审 B）。"""
+    from javmem.raw.index import MOVED_CAUSE
+
+    deliver(world, chat("2026-11-01", f"我：{SAID}", f"我：{HELLO}"))
+    clock("11-02T08:00")
+    (sentence,) = world.rows("SELECT sentence_id FROM raw_sentences WHERE packet_id = ? AND text LIKE '%83%'", P1)
+    withdraw(world.settings, "prod", moved=[sentence[0]])
+    deliver(world, chat("2026-11-01", f"{who}：{SAID}", f"我：{HELLO}", revision=2))
+    assert said(world, P1) == [(who, SAID, True)]
+    assert {row["cause"] for row in world.rows("SELECT cause FROM withdrawn_sentences WHERE packet_id = ?", P1)} == {MOVED_CAUSE}
+    deliver(world, chat("2026-11-01", f"小李：{SAID}", f"我：{HELLO}", revision=3))
+    assert said(world, P1) == [("小李", SAID, True)]
+
+
+@pytest.mark.parametrize("how", ["sentence", "packet"])
+def test_a_moved_line_relabelled_to_a_bot_is_not_given_back_by_the_repeat_check(world: World, clock, how: str) -> None:  # noqa: ANN001
+    """挪走撤的那句（MOVED_CAUSE），包的新一版里改成了 Bot 说的；同一句别处点名撤回过、整包撤回过：它不是 Bot 又说了一遍挡下的，
+    Bot 又说的那一套（settle）不管它，不当成挡错了放回来，记录还是 moved（D482 第十五节第 4 条 repeats.settle）。"""
+    from javmem.raw.index import MOVED_CAUSE
+
+    other = "2026-11-01_2331_desk-bot"
+    deliver(world, chat("2026-11-01", f"我：{SAID}", f"我：{HELLO}"), chat("2026-11-01", f"老周：{SAID}").replace("_2330_desk-bot", "_2331_desk-bot"))
+    clock("11-02T08:00")
+    (sentence,) = world.rows("SELECT sentence_id FROM raw_sentences WHERE packet_id = ? AND text LIKE '%83%'", P1)
+    withdraw(world.settings, "prod", moved=[sentence[0]])
+    (elsewhere,) = world.rows("SELECT sentence_id FROM raw_sentences WHERE packet_id = ? AND text LIKE '%83%'", other)
+    withdraw(world.settings, "prod", **({"sentences": [elsewhere[0]]} if how == "sentence" else {"packets": [other]}))
+    clock("11-06T08:00")
+    deliver(world, chat("2026-11-01", f"desk-bot：{SAID}", f"我：{HELLO}", revision=2))
+    assert said(world, P1) == [("desk-bot", SAID, True)]
+    assert {row["cause"] for row in world.rows("SELECT cause FROM withdrawn_sentences WHERE packet_id = ?", P1)} == {MOVED_CAUSE}
+
+
 def test_someone_else_s_same_words_are_left_alone(world: World, clock) -> None:  # noqa: ANN001
     """同一个包里老周也说过一样的、没撤回：主人那句还在，或者换了说话人，老周那句都不动；新一版里别人也说了一遍的，是他自己说的。"""
     deliver(world, chat("2026-11-01", f"我：{SAID}", f"老周：{SAID}"))
@@ -684,3 +892,95 @@ def test_records_from_before_the_moment_was_kept_still_work(world: World, clock,
         assert said(there, P3) == [("desk-bot", SAID, True)]
         deliver(there, old_words_packed_late().replace("11-03_2330", "11-05_2330"))
         assert [line[2] for line in (*said(there, P3), *said(there, P5))] == [False, False]
+
+
+# ---------- 0.13.0 发版前复审第 2 条：被挡下的 Bot 话，同一包里有人只引了一截，引用行不被整本放回来 ----------
+
+P4 = "2026-11-04_2330_desk-bot"
+CUT = "老周：知道了，我去安排。\n  > [引用 10:30 desk-bot] "  # 老周回话，引了 desk-bot 那句的一截
+
+
+def quotes_in(world: World, packet_id: str) -> list[bool]:
+    """一个包里的引用行撤回了没有。"""
+    return [row[0] is not None for row in world.rows(
+        "SELECT withdrawn_at FROM raw_sentences WHERE packet_id = ? AND quoted = 1 ORDER BY seq", packet_id)]
+
+
+def bot_in(world: World, packet_id: str) -> list[bool]:
+    return [row[0] is not None for row in world.rows(
+        "SELECT withdrawn_at FROM raw_sentences WHERE packet_id = ? AND speaker = 'desk-bot' ORDER BY seq", packet_id)]
+
+
+@pytest.mark.parametrize("fragment", ["一共 83 箱", "12 月 9 日到港，一共 83 箱", "青柚那批瓷砖 12 月 9 日到港"],
+                         ids=["short", "middle", "start-without-ellipsis"])
+def test_a_quote_of_part_of_a_still_blocked_bot_line_stays_withdrawn(world: World, clock, fragment: str) -> None:  # noqa: ANN001
+    """主人 11-02 点名撤回那一句；11-03 desk-bot 原样又说（挡下），同一包里老周回话引了它一截：引用行跟着标上（L1 的规矩：同一包里撤着的话
+    任何 4 个字以上的一截）。11-04 解除一个不相干的包的撤回：desk-bot 那句还撤着，引它一截的那行也该撤着。原来放回的时候只认整句、带“……”
+    的开头、8 个字以上（_quoted_cause），一截的认不出，整本账这类引用行都放回来（0.13.0 发版前复审第 2 条）。"""
+    gone(world, clock, "sentence")
+    clock("11-03T23:40")
+    deliver(world, chat("2026-11-03", f"desk-bot：{SAID}", f"{CUT}{fragment}"))
+    assert bot_in(world, P3) == [True] and quotes_in(world, P3) == [True]
+    clock("11-04T23:40")
+    deliver(world, chat("2026-11-04", "我：样品下周寄出。"))
+    withdraw(world.settings, "prod", packets=[P4])
+    unwithdraw(world.settings, "prod", [P4])
+    assert bot_in(world, P3) == [True] and quotes_in(world, P3) == [True]
+
+
+def test_an_untargeted_withdraw_keeps_a_quote_of_part_of_a_blocked_line(world: World, clock) -> None:  # noqa: ANN001
+    """同上，触发的是不带目标的 javmem withdraw（settle_all 里查一遍引用行）。"""
+    gone(world, clock, "sentence")
+    clock("11-03T23:40")
+    deliver(world, chat("2026-11-03", f"desk-bot：{SAID}", f"{CUT}一共 83 箱"))
+    clock("11-04T23:40")
+    withdraw(world.settings, "prod")
+    assert bot_in(world, P3) == [True] and quotes_in(world, P3) == [True]
+
+
+def test_a_round_where_a_colleague_says_the_withdrawn_fact_again_keeps_the_quote(world: World, clock) -> None:  # noqa: ANN001
+    """平常一轮里触发：主人点名撤回那条事实；desk-bot 原样又说（挡下），老周回话引了它一截（跟着标上）；11-05 老周自己又说了一遍那句（从那句起
+    重新算数），写账认出来就查一遍引用行。desk-bot 那句是老周又说以前说的，照旧挡着，引它一截的那行也照旧撤着。"""
+    gone(world, clock, "fact")
+    clock("11-03T23:40")
+    deliver(world, chat("2026-11-03", f"desk-bot：{SAID}", f"{CUT}一共 83 箱"))
+    fake_round()
+    assert bot_in(world, P3) == [True] and quotes_in(world, P3) == [True]
+    clock("11-05T23:40")
+    deliver(world, chat("2026-11-05", f"老周：{SAID}"))
+    fake_round()
+    fake_round()
+    assert bot_in(world, P3) == [True] and quotes_in(world, P3) == [True]
+
+
+def test_a_quote_of_part_of_a_blocked_line_still_comes_back_with_it(world: World, clock) -> None:  # noqa: ANN001
+    """对照：挡下的 Bot 那句放回来了（老周 2 日撤回以后就又说过，晚到），引它一截的那行也跟着放回来，不一直撤着。"""
+    gone(world, clock, "sentence")
+    clock("11-03T23:40")
+    deliver(world, chat("2026-11-03", f"desk-bot：{SAID}", f"{CUT}一共 83 箱"))
+    assert bot_in(world, P3) == [True] and quotes_in(world, P3) == [True]
+    clock("11-05T23:40")
+    deliver(world, build_packet(stamp="2026-11-05_2331", created_at="2026-11-05T23:31:00+08:00", covers_from="2026-11-02T00:00:00+08:00",
+                                covers_to="2026-11-05T23:31:00+08:00", body=f"## 原话 · 2026-11-02 22:00\n- [2026-11-02 22:00] 老周：{SAID}\n"))
+    assert bot_in(world, P3) == [False] and quotes_in(world, P3) == [False]
+
+
+def test_a_quote_of_a_blocked_bot_line_comes_back_with_it(world: World, clock) -> None:  # noqa: ANN001
+    """复审 review13 第 2 条：Bot 3 日又说了主人点名撤回的那句（加了粗，挡下了；原因记的是原句所在的包，那个包没整包撤回）；4 日主人回话照 Bot 的
+    写法引了它，引用行跟着标上。老周 2 日撤回以后就又说过（晚到）：Bot 那句放回来，引用行引的就是它，也放回来。"""
+    gone(world, clock, "sentence")
+    bold = f"**{SAID[:6]}**{SAID[6:]}"
+    clock("11-03T23:40")
+    deliver(world, chat("2026-11-03", f"desk-bot：{bold}"))
+    deliver(world, chat("2026-11-04", f"我：好的。\n  > [引用 10:30 desk-bot] {bold}"))
+    withdraw(world.settings, "prod")
+
+    def quotes() -> list[bool]:
+        return [row[0] is not None for row in world.rows(
+            "SELECT withdrawn_at FROM raw_sentences WHERE packet_id = '2026-11-04_2330_desk-bot' AND quoted = 1")]
+
+    assert said(world, P3) == [("desk-bot", bold, True)] and quotes() == [True]
+    clock("11-05T23:40")
+    deliver(world, build_packet(stamp="2026-11-05_2331", created_at="2026-11-05T23:31:00+08:00", covers_from="2026-11-02T00:00:00+08:00",
+                                covers_to="2026-11-05T23:31:00+08:00", body=f"## 原话 · 2026-11-02 22:00\n- [2026-11-02 22:00] 老周：{SAID}\n"))
+    assert said(world, P3) == [("desk-bot", bold, False)] and quotes() == [False]

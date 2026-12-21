@@ -81,6 +81,7 @@ from javmem.zh.lexicon import load_lexicon, merges_path, read_records
 from javmem.review import (
     KIND_TEXT,
     OWNER_WORDS_TEXT,
+    PRIVATE_SHARE_TEXT,
     RETOLD_TEXT,
     ReviewError,
     ReviewItem,
@@ -266,7 +267,7 @@ def _cmd_intake(args: argparse.Namespace, settings: Settings) -> int:
     """跑一遍收件。--watch 时一直跑，每隔几秒一遍，Ctrl+C 停。"""
     if args.watch is None:
         try:
-            report = run_intake(settings)
+            report = run_intake(settings, outward_rebuild=args.outward_rebuild)
         except IntakeBusy as busy:
             _print(str(busy))
             return EXIT_BUSY
@@ -275,6 +276,8 @@ def _cmd_intake(args: argparse.Namespace, settings: Settings) -> int:
 
     if args.watch <= 0:
         raise ConfigError("--watch 要大于 0")
+    if args.outward_rebuild:
+        raise ConfigError("--outward-rebuild 只给整本重建跑一遍收件用，不能跟 --watch 一起")
     try:
         while True:
             try:
@@ -458,11 +461,75 @@ def _cmd_share(args: argparse.Namespace, settings: Settings) -> int:
     return EXIT_OK if graph.status in graph_hook.FINE else EXIT_ATTENTION
 
 
+def _cmd_outward(args: argparse.Namespace, settings: Settings) -> int:
+    """明说才放（D387 ①，javmem.outward）：--scan 找新来的确认、核、放、撤、通知主人（javmem cycle 收件以后跑这个）；
+    --list 看放出清单；--undo、--approve 是主人在命令行撤一条、再确认一条带敏感的。"""
+    from javmem import outward  # 只有这一条命令用
+
+    chosen = [name for name in ("scan", "list") if getattr(args, name)] + [
+        name for name in ("undo", "approve") if getattr(args, name) is not None]
+    if len(chosen) != 1:
+        raise ConfigError("--scan、--list、--undo、--approve 写一个")
+    if args.show is not None and not args.list:
+        raise ConfigError("--show 只跟 --list 一起用")
+    if args.list:
+        items = outward.list_releases(settings, args.library)
+        if args.show is not None:  # 这一条照原样给（带敏感的原话也给）：在本机终端自己跑，别叫机器人、Claude 跑
+            items = [item for item in items if item["outward_id"] == args.show]
+            if not items:
+                _print_error(outward.OutwardError(f"没有放出 #{args.show}"))
+                return EXIT_ATTENTION
+        else:  # 带敏感、private 的不显示原话（v0.12.1 复审第 4 条）
+            items = [outward.masked(item) for item in items]
+        if args.json:
+            _print(json.dumps(items, ensure_ascii=False, indent=2))
+        else:
+            for item in items:
+                _print(outward.summarize(item))
+            _print(f"放出过 {len(items)} 条" if items else "还没放出过")
+        return EXIT_OK
+    try:
+        if args.scan:
+            report = outward.scan(settings, args.library)
+        elif args.undo is not None:
+            report = outward.undo(settings, args.library, args.undo)
+        else:
+            report = outward.approve(settings, args.library, args.approve)
+    except (IntakeBusy, WriteBusy, StoreBusy) as busy:
+        _print_error(busy)
+        return EXIT_BUSY
+    except outward.OutwardError as error:
+        _print_error(error)
+        return EXIT_ATTENTION
+    graph = _graph_after_admin(settings, args.library) if report.undone else None  # 撤回了小包：主图跟着清
+    if args.json:
+        _print(json.dumps({**report.as_dict(), "graph": graph.as_dict() if graph else None}, ensure_ascii=False, indent=2))
+    elif not report.enabled:
+        _print("没开明说才放（没设 JAVMEM_OUTWARD_FILE），跳过")
+    else:
+        parts = [f"{label} {'、'.join(f'#{one}' for one in ids)}" for label, ids in (
+            ("放出", report.released), ("等主人再确认", report.held), ("撤了", report.undone), ("过期没放", report.expired))
+            if ids]
+        if report.refused:
+            parts.append(f"拒了 {len(report.refused)} 句（" + "、".join(sorted({one["reason"] for one in report.refused})) + "）")
+        _print("；".join(parts) if parts else "没有新的确认")
+        if report.notices:
+            _print(f"通知主人 {report.notices} 条")
+        for problem in report.problems:
+            _print(f"没做成：{problem}")
+    if graph is not None:
+        _say_graph(args, graph, withdrawn=True)
+    fine = graph is None or graph.status in graph_hook.FINE
+    return EXIT_OK if fine and not report.problems else EXIT_ATTENTION
+
+
 def _print_review_item(item: ReviewItem) -> None:
     detail = item.detail
     owner = owner_words(item)  # 和主人原话的冲突（D204）：种类照旧，换个写法
     again = retold(item)
     label = (RETOLD_TEXT if again else OWNER_WORDS_TEXT) if owner else KIND_TEXT.get(item.kind, item.kind)
+    if detail.get("private"):  # INV-S-3：种类照旧是“原条撤回了”，说法换成照的话成了 private
+        label = PRIVATE_SHARE_TEXT
     _print(f"#{item.review_id}（{item.code}）{label}，{item.age_days} 天前（{item.created_at}），"
            f"可以定成：{'、'.join(item.choices)}")
     if item.answered is not None:  # D83：在对话里答了、没认出来
@@ -534,7 +601,10 @@ def _print_review_item(item: ReviewItem) -> None:
             fact_line("替代它的", detail.get("changed"))
         if detail.get("partly"):
             _print("    原条靠别的包还在；撤回了的是共享出去的那句话照着写的那几句。要照原条现在的说法共享，删掉这一条，再点名一次")
-        if item.kind == SHARE_ORIGIN_WITHDRAWN:
+        if detail.get("private"):
+            _print("    共享出去的那句话照的那几句，所在的包后来标成了 private（不上云），又没有别的包这么说：private 的一律不能共享，"
+                   "先藏起来了。--drop 删掉，--keep hidden 接着藏着（放不回来）")
+        elif item.kind == SHARE_ORIGIN_WITHDRAWN:
             _print("    --keep frozen 放回来（你担保，照旧共享），--drop 删掉，--keep hidden 接着藏着")
         else:
             _print("    --keep frozen 照旧留着，--drop 收回（新说法要共享就再点名一次新的那条）")
@@ -1887,6 +1957,62 @@ def _write_report(args: argparse.Namespace, report: dict[str, object]) -> None:
         _print(json.dumps(report, ensure_ascii=False, indent=2))
 
 
+def _cmd_retract(args: argparse.Namespace, settings: Settings) -> int:
+    """隔轮撤回（D482）：照撤回单撤（javmem.retract）。一轮里收件以后跑；手动也能跑。"""
+    from javmem import retract
+
+    if args.list:
+        if args.approve or args.dismiss:
+            raise ConfigError("--list 只看，不跟 --approve、--dismiss 一起用")
+        return _retract_list(retract, settings, args)
+    report = retract.run(settings, args.library, approve=args.approve or (), dismiss=args.dismiss or ())
+    if args.json:
+        _print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        for slip in report.slips:
+            parked = (f"（其中 {slip.parked} 版的新包整包撤回着、没收进来，等它解除撤回、重投回来再撤，不报巡检）" if slip.parked else "")
+            how = {retract.WITHDRAWN: f"撤了 {len(slip.sentences)} 句"
+                   + (f"（其中 {slip.moved} 句这一批别处还说着（挪了格、删了重写），照挪走撤，不挡 Bot 复述）" if slip.moved else "")
+                   + (f"，{len(slip.spared)} 句同一包里另一条还在的话也说着，先不撤" if slip.spared else "")
+                   + (f"，还有 {slip.left} 版等包{parked}，留着" if slip.left else ""),
+                   retract.PURGED: "目标包彻底删除过，没东西可撤，算办完",
+                   retract.WAITING: ("新包整包撤回着、没收进来，等它解除撤回、重投回来再撤，留着（不报巡检，--list 看得到）"
+                                     if slip.parked and slip.parked == slip.left else f"目标包还没收进来，留着{parked}"),
+                   retract.FAILED: (f"先不撤的 {len(slip.spared)} 句认不出来了（{slip.reason}，老包多半来了新一版），从 _kept 挪进 _failed："
+                                    "要撤就手动 javmem withdraw --sentence" if slip.spared else f"没撤（{slip.reason}），挪进 _failed"),
+                   retract.HELD: f"要撤 {slip.words} 句不同的话（{len(slip.sentences)} 处），超过 {retract.MAX_SENTENCES} 句，挪进 _held 等人看",
+                   retract.BUSY: "别的在跑，留着下一回撤", retract.DISMISSED: "看过了不撤，挪进 _done"}[slip.status]
+            _print(f"{slip.source}/{slip.name}：{how}")
+        for problem in report.problems:
+            _print(f"要看：{problem}")
+        for line in report.outward:  # 撤了的原话放在群里的那份还在（0.13.0 发版前复审第 3 条）
+            _print(f"要看：{line}")
+        counts = Counter(slip.status for slip in report.slips)
+        _print(f"撤回单 {len(report.slips)} 张" + (f"：{_count_text(dict(counts))}" if counts else ""))
+    if report.busy:
+        return EXIT_BUSY
+    return EXIT_ATTENTION if report.attention else EXIT_OK
+
+
+def _retract_list(retract: ModuleType, settings: Settings, args: argparse.Namespace) -> int:
+    """javmem retract --list：只看（读单子文件，不碰账本、不挪单子）。队里各几张、每一张最近一回怎么了、等了几天；等包解除撤回的不进巡检
+    （D508），在这里数。"""
+    listed = retract.listing(settings.library(args.library), settings.now())
+    if args.json:
+        _print(json.dumps({"library": args.library, "slips": [one.to_dict() for one in listed]}, ensure_ascii=False, indent=2))
+        return EXIT_OK
+    names = {retract.PARKED: "等包解除撤回", retract.WAITING: "等包", retract.BUSY: "上一回被占着", None: "还没跑过"}
+    queued = [one for one in listed if not one.place]
+    counts = Counter(names.get(one.status, str(one.status)) for one in queued)
+    _print(f"队里 {len(queued)} 张" + ("：" + "，".join(f"{name} {count} 张" for name, count in counts.items()) if queued else ""))
+    for one in queued:
+        waited = f"，等了 {int(one.days)} 天（从 {one.since:%Y-%m-%d %H:%M} 起）" if one.days is not None and one.since is not None else ""
+        _print(f"  {one.source}/{one.name}：{names.get(one.status, str(one.status))}{waited}")
+    elsewhere = Counter(one.place for one in listed if one.place)
+    _print("，".join(f"{place} {elsewhere.get(place, 0)} 张" for place in (retract.FAILED_DIR, retract.HELD_DIR, retract.KEPT_DIR)))
+    return EXIT_OK
+
+
 def _cmd_withdraw(args: argparse.Namespace, settings: Settings) -> int:
     """撤回（J2.11）：按包或单条（事实、原文句）。默认只标记原文，派生的删掉。--undo 解除撤回，只按包。"""
     if args.undo:
@@ -1975,6 +2101,8 @@ def _cmd_withdraw(args: argparse.Namespace, settings: Settings) -> int:
             )
         if report.copies_elsewhere:
             _print(f"别的地方还有一字不差、或者带着它的句子 {len(report.copies_elsewhere)} 句（转发、又说了一遍、回信的主题），没动，要看一下")
+        for line in report.outward:  # 明说才放出去的那份还在群里（复审第 4 条；0.13.1 起平常也打出来，原来只在 --json、--report 里）
+            _print(line)
         for problem in report.problems:
             _print(f"没做成：{problem}")
     for problem in report.query_log_problems:  # 问答日志没清成的：--json 的也说（打到 stderr），退出码 1
@@ -2077,6 +2205,8 @@ def _cmd_purge(args: argparse.Namespace, settings: Settings) -> int:
             )
         if report.hidden:
             _print(f"证据都删掉了的冻结事实、关系 {len(report.hidden)} 条：先藏起来，进了待确认")
+        for line in report.outward:  # 明说才放出去的那份还在群里、跟着取消了的（复审第 4 条；0.13.1 起平常也打出来）
+            _print(line)
     _say_graph(args, graph, withdrawn=True)
     if graph.status != "not_set_up" and report.revisions:  # 这本账接着主图、这一次真删了：社区版磁盘上可能还留着
         _say(args, graph_hook.purge_note(args.library, synced=graph.status in graph_hook.FINE))
@@ -2148,6 +2278,10 @@ def _print_convert(report: ConvertReport) -> None:
     _print(f"附件：{_count_text(_sum_counts(p.attachments for p in report.packages))}")
     _print(f"打码：{_count_text(_sum_counts(p.redactions for p in report.packages))}")
     _print(f"警告：{_count_text(_sum_counts(p.warnings for p in report.packets))}")
+    if report.retractions or report.unresolved:  # 给了 --refs 的（D482）：隔批的撤回、改正
+        reasons = Counter(str(one["reason"]) for one in report.unresolved)
+        _print(f"隔批的撤回、改正：写成撤回单 {len(report.retractions)} 项，没写的 {len(report.unresolved)} 项"
+               + (f"（{_count_text(dict(reasons))}）" if reasons else ""))
 
 
 def _cmd_convert(args: argparse.Namespace, settings: Settings) -> int:
@@ -2170,6 +2304,7 @@ def _cmd_convert(args: argparse.Namespace, settings: Settings) -> int:
         revision=args.revision,
         max_chars=args.max_chars,
         attachments_dir=Path(args.attachments) if args.attachments else None,
+        refs_dir=Path(args.refs) if args.refs else None,
     )
     if args.report:
         Path(args.report).write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=1), encoding="utf-8")
@@ -2232,6 +2367,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     intake = commands.add_parser("intake", help="收件：校验、去重、登记、归档")
     intake.add_argument("--watch", type=float, metavar="秒", help="一直跑，每隔这么多秒收一遍")
+    intake.add_argument("--outward-rebuild", action="store_true",
+                        help="整本重建用（javmem rebuild 给）：明说才放的放出来源的包照归档收；平常别用")
     intake.set_defaults(func=_cmd_intake)
 
     patrol = commands.add_parser("patrol", help="巡检")
@@ -2275,6 +2412,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="附件的文件在 目录/<1.2 包号>/ 下，按 relative_path 找。不写就在 1.2 包所在的目录找。只读",
     )
     convert.add_argument("--report", help="把逐包、逐条的结果写成 JSON。不要放在收件目录里")
+    convert.add_argument(
+        "--refs",
+        metavar="目录",
+        help="投过的 1.2 包（上一包、撤回改正指着的），只当参照、不写出来：隔批的撤回、改正写进报告的 retractions（D482，feed12 给）",
+    )
     convert.set_defaults(func=_cmd_convert)
 
     put_back("mail-import")
@@ -2348,6 +2490,17 @@ def build_parser() -> argparse.ArgumentParser:
     )
     write.set_defaults(func=_cmd_write)
 
+    retract_cmd = commands.add_parser("retract", help="隔轮撤回（D482）：照数据目录 retract\\ 里的撤回单撤（1.2 包里隔批的撤回、改正）")
+    retract_cmd.add_argument("--library", choices=("prod", "test"), required=True, help="哪个库")
+    retract_cmd.add_argument("--approve", action="append", metavar="单子名",
+                             help="_held 里压着（要撤的超过 50 句）的这一张看过了，放行；可以写几次")
+    retract_cmd.add_argument("--dismiss", action="append", metavar="单子名",
+                             help="队里、_failed、_held 里的这一张看过了不撤，挪进 _done 留痕；可以写几次")
+    retract_cmd.add_argument("--list", action="store_true",
+                             help="只看：队里各几张（等包解除撤回的、等包的、被占着的）、每一张等了几天，_failed、_held、_kept 里各几张；不撤、不挪（D508）")
+    retract_cmd.add_argument("--json", action="store_true", help="输出 JSON")
+    retract_cmd.set_defaults(func=_cmd_retract)
+
     withdraw_cmd = commands.add_parser("withdraw", help="撤回：按包或单条（事实、原文句）。默认只标记原文，派生的删掉")
     withdraw_cmd.add_argument("--library", choices=("prod", "test"), required=True, help="哪个库")
     withdraw_cmd.add_argument("--packet", action="append", default=[], help="撤回这个包，可以写几次")
@@ -2397,6 +2550,17 @@ def build_parser() -> argparse.ArgumentParser:
     share_cmd.add_argument("--undo", type=int, metavar="编号", help="收回这一次共享（--list 里的 # 后面的数字）：撤回小包，原条不动")
     share_cmd.add_argument("--json", action="store_true", help="输出 JSON")
     share_cmd.set_defaults(func=_cmd_share)
+
+    outward_cmd = commands.add_parser("outward", help="明说才放（D387 ①）：主人、管理人明说了，把里格的话抄一份到这个话题的外格")
+    outward_cmd.add_argument("--library", choices=("prod", "test"), required=True, help="哪个库")
+    outward_cmd.add_argument("--scan", action="store_true", help="找新来的确认、核、放、撤、通知主人（javmem cycle 收件以后跑）")
+    outward_cmd.add_argument("--list", action="store_true", help="列出放出过的（带敏感的不显示原话）")
+    outward_cmd.add_argument("--show", type=int, metavar="编号",
+                             help="跟 --list 一起：只给这一条、原话照给（带敏感的也给）；在本机终端自己跑，别叫机器人跑")
+    outward_cmd.add_argument("--undo", type=int, metavar="编号", help="撤这一条（--list 里 # 后面的数字）：撤回小包，里面的原话不动")
+    outward_cmd.add_argument("--approve", type=int, metavar="编号", help="主人再确认这一条带敏感的，放出去")
+    outward_cmd.add_argument("--json", action="store_true", help="输出 JSON")
+    outward_cmd.set_defaults(func=_cmd_outward)
 
     review = commands.add_parser("review", help="待确认队列：看、处理一条、每天一条数量提醒")
     review.add_argument("--library", choices=("prod", "test"), help="哪个库（--remind 不写是两个库）")

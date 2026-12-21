@@ -3,6 +3,7 @@
 两边：tests/test_query_peers.py 钉着两边的程序名单一样、两边看到的一样）：
 
 - 进程链上有 QoderWake 的程序（WAKE_EXES），是 "wake"（最严，先看）；
+- 有 OpenMausBot（以后叫 JavBot）的程序（JAVBOT_EXES），是 "javbot"（D400；在 Grok 前面看：链上两样都有的，说自己是 grok 的对不上）；
 - 有 Grok 桌面程序的（GROK_EXES），是 "grok"；
 - 有 Qoder 桌面版的（QBOT_EXES，QBot 的“交给本机”在它底下跑），是 "qbot"；
 - 别的（本机自己跑的、链断了的、太深的）是 "other"，常驻程序一律不答。
@@ -23,11 +24,12 @@ from collections.abc import Callable, Iterable, Mapping
 WAKE_EXES = frozenset({"qodercli-wake.exe", "qoderwake.exe", "qoderwakew.exe"})
 GROK_EXES = frozenset({"grok bot.exe"})
 QBOT_EXES = frozenset({"qoder.exe"})
+JAVBOT_EXES = frozenset({"openmausbot.exe"})
 MAX_CHAIN = 32
 AF_INET = 2  # IPv4 地址族的编号（不为一个常数 import socket：查询模块不开端口，见 tests/test_query_no_ports.py）
 AF_INET6 = 23  # IPv6 地址族的编号（`Windows` 上）
 TABLE_LISTENER, TABLE_ALL = 3, 5  # GetExtendedTcpTable：TCP_TABLE_OWNER_PID_LISTENER、TCP_TABLE_OWNER_PID_ALL
-WAKE, GROK, QBOT, OTHER = "wake", "grok", "qbot", "other"
+WAKE, GROK, QBOT, JAVBOT, OTHER = "wake", "grok", "qbot", "javbot", "other"
 SLACK_ROWS = 64  # 再要 TCP 表的时候多留这么多行（两次调用之间又多了连接）
 
 
@@ -41,6 +43,8 @@ def origin(chain: Iterable[str]) -> str:
     names = {name.lower() for name in chain}
     if names & WAKE_EXES:
         return WAKE
+    if names & JAVBOT_EXES:
+        return JAVBOT
     if names & GROK_EXES:
         return GROK
     if names & QBOT_EXES:

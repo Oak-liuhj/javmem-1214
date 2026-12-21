@@ -80,6 +80,7 @@ from types import ModuleType
 from javmem.config import (
     ENV_ACCESS_FILE,
     ENV_LEXICON_FILE,
+    ENV_OUTWARD_FILE,
     ENV_OWNER_FILE,
     ENV_REDACTION_FILE,
     ENV_SOURCES_FILE,
@@ -116,13 +117,15 @@ SQLITE_MAGIC = b"SQLite format 3\x00"
 SIDECARS = ("-wal", "-shm")  # SQLite 自己的两个辅助文件：在线备份拷出来的是一个完整的库，用不着
 LOCK_NAMES = frozenset({".intake.lock", WRITE_LOCK_FILE, STORE_LOCK_FILE, "soft.lock", ".side.lock"})
 ENV_TOKEN_LEDGER = "JAVMEM_TOKEN_LEDGER"
-CONFIG_ENVS = (ENV_SOURCES_FILE, ENV_ACCESS_FILE, ENV_OWNER_FILE, ENV_LEXICON_FILE, ENV_REDACTION_FILE, ENV_TOKEN_LEDGER)
+CONFIG_ENVS = (ENV_SOURCES_FILE, ENV_ACCESS_FILE, ENV_OWNER_FILE, ENV_LEXICON_FILE, ENV_REDACTION_FILE, ENV_TOKEN_LEDGER,
+               ENV_OUTWARD_FILE)
 _SETTINGS_FIELD = {
     ENV_SOURCES_FILE: "sources_file",
     ENV_ACCESS_FILE: "access_file",
     ENV_OWNER_FILE: "owner_file",
     ENV_LEXICON_FILE: "lexicon_file",
     ENV_REDACTION_FILE: "redaction_file",
+    ENV_OUTWARD_FILE: "outward_file",
 }
 MERGES_SUFFIX = ".merges.jsonl"  # 别名表旁边的合并记录（javmem.zh.lexicon.merges_path）
 DEFAULT_WAIT = 300.0

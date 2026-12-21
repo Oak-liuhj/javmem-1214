@@ -56,7 +56,7 @@ import sqlite3
 import statistics
 import time
 from collections import Counter
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -111,6 +111,8 @@ _WARNING_TEXT = {
     "withdrawn_resent": "撤回过的包号又来了",
     "withdrawn_repeat": "Bot 又原样说了点名撤回过的话，挡住了，没进记忆",
     "withdrawn_fact": "Bot 换个说法又说了点名撤回过的事实，挡住了，没进记忆；你自己、同事再说一遍才重新算数",
+    "withdrawn_recounted": "点名撤回过的话，撤回以后又有人说了一遍，从那句起重新算数了，Bot 再说也不挡；说的要不是人"
+                           "（新 Bot 还没进名单、Bot 标错成“我”），再撤回一次",
     "registration_lost": "登记了但文件不见了，这次没收下",
     "archive_conflict": "归档里有包登记不认识的同名文件，已挪开",
     "index_failed": "这个包收到一半出错了，还没收完",
@@ -240,6 +242,19 @@ def _inbox_items(library: Library, registry: Registry) -> list[PatrolItem]:
                     )
                 )
     return items
+
+
+def _retract_items(settings: Settings, library: Library) -> list[PatrolItem]:
+    """隔轮撤回（D482）：撤回单在队里 3 天以上的（等目标包的 retract_waiting，最近一回收件、写账被占着没撤成的 retract_busy，分开报）、
+    没撤成挪进 _failed 的（retract_failed）、要撤的太多压在 _held 的（retract_held）。照队列的样子报，处理掉（放行、javmem retract
+    --dismiss）就不报了，不能标。只报来源、单子名、原因，不抄原文。"""
+    from javmem import retract
+
+    try:
+        found = retract.patrol_items(library, settings.now())
+    except OSError as error:
+        return [PatrolItem(retract.PATROL_FAILED, f"撤回单的目录读不了（{type(error).__name__}）", library=library.name)]
+    return [PatrolItem(kind, message, library=library.name, source=source, ref=None) for kind, source, _, message in found]
 
 
 PENDING_KIND = "source_pending"
@@ -492,14 +507,19 @@ def _explained(gap: Gap, known: Mapping[str, list[tuple[int, int]]]) -> bool:
     return any(start <= gap.start_epoch and gap.end_epoch <= end for start, end in known.get(gap.source, ()))
 
 
-def _shown_warnings(conn: sqlite3.Connection) -> set[tuple[object, ...]]:
-    """巡检会报的警告（没处理、没标看过了的），照那五样认是哪一条。"""
+def hidden_kinds(settings: Settings) -> frozenset[str]:
+    """账上记着、巡检先不报的警告种类：新种类，心跳（javmem-check.js）、谷歌表那个程序、loop 都认得了以后再开（4b，D464）。"""
+    return frozenset() if settings.patrol.recounted else frozenset({repeats.RECOUNTED})
+
+
+def _shown_warnings(conn: sqlite3.Connection, hidden: Collection[str] = ()) -> set[tuple[object, ...]]:
+    """巡检会报的警告（没处理、没标看过了的，先不报的种类除外），照那五样认是哪一条。"""
     columns = ", ".join(WARNING_IDENTITY)
     return {tuple(row) for row in conn.execute(
-        f"SELECT {columns} FROM patrol_warnings WHERE resolved_at IS NULL AND acknowledged_at IS NULL")}
+        f"SELECT {columns} FROM patrol_warnings WHERE resolved_at IS NULL AND acknowledged_at IS NULL") if row[0] not in hidden}
 
 
-def carry_acks(old: sqlite3.Connection, new: sqlite3.Connection, now: str) -> AckCarry:
+def carry_acks(old: sqlite3.Connection, new: sqlite3.Connection, now: str, hidden: Collection[str] = ()) -> AckCarry:
     """整本重建（javmem rebuild）另起一本账：把旧账本（快照里那一本，只读）标过的“看过了”带进新账本，换上以后巡检报的和换以前
     一样（12-10，第五任主会话转主人的卡；复核 m56 的中1、低5、低6、低7 又改过）。new 是整本重建刚建的那一本（带以前一条“看过了”
     都没有），要在调用方开的事务里；再来一回不多记，回的数也一样。
@@ -533,8 +553,8 @@ def carry_acks(old: sqlite3.Connection, new: sqlite3.Connection, now: str) -> Ac
         new.execute(f"UPDATE patrol_warnings SET acknowledged_at = ? WHERE {match} AND acknowledged_at IS NULL",
                     (at, *identity))
     carried = AckCarry()
-    old_keys = {(kind, key) for kind, key in old.execute("SELECT kind, key FROM patrol_acks")}
-    new_keys = {(kind, key) for kind, key in new.execute("SELECT kind, key FROM patrol_acks")}
+    old_keys = {(kind, key) for kind, key in old.execute("SELECT kind, key FROM patrol_acks WHERE kind = 'daily_gap'")}
+    new_keys = {(kind, key) for kind, key in new.execute("SELECT kind, key FROM patrol_acks WHERE kind = 'daily_gap'")}
     carried.gaps = len(new_keys & old_keys)
     carried.covered = len([key for kind, key in new_keys - old_keys if kind == "daily_gap"])
     carried.warnings = new.execute("SELECT count(*) FROM patrol_warnings WHERE acknowledged_at IS NOT NULL").fetchone()[0]
@@ -546,7 +566,7 @@ def carry_acks(old: sqlite3.Connection, new: sqlite3.Connection, now: str) -> Ac
     for gap in unseen:
         if gap.key not in shown_keys:
             (carried.reshaped if any(gap.touches(other) for other in shown) else carried.silenced).append(gap)
-    old_warnings, new_warnings = _shown_warnings(old), _shown_warnings(new)
+    old_warnings, new_warnings = _shown_warnings(old, hidden), _shown_warnings(new, hidden)
     carried.warnings_more, carried.warnings_less = len(new_warnings - old_warnings), len(old_warnings - new_warnings)
     still = {warning[:4] for warning in new_warnings}  # 换了代码，细节的写法变了、照样报的：不列成不再报
     carried.warnings_gone = sorted((str(kind), str(packet_id or ""), int(revision or 0), int(line or 0))
@@ -555,13 +575,15 @@ def carry_acks(old: sqlite3.Connection, new: sqlite3.Connection, now: str) -> Ac
     return carried
 
 
-def _warning_items(library: Library, conn: sqlite3.Connection) -> list[PatrolItem]:
+def _warning_items(library: Library, conn: sqlite3.Connection, hidden: Collection[str] = ()) -> list[PatrolItem]:
     rows = conn.execute(
         "SELECT warning_id, kind, packet_id, revision, line, detail, seen_count FROM patrol_warnings"
         " WHERE resolved_at IS NULL AND acknowledged_at IS NULL ORDER BY packet_id, revision, line, kind"
     )
     items = []
     for row in rows:
+        if row["kind"] in hidden:
+            continue
         text = _WARNING_TEXT.get(row["kind"], row["kind"])
         where = row["packet_id"] or "（没有包号）"
         message = f"{where}：{text}"
@@ -688,7 +710,11 @@ def acknowledge(settings: Settings, refs: Sequence[str] = (), kinds: Sequence[st
             with transaction(conn):
                 for item in mine:
                     _, _, tail = str(item.ref).partition("/")
-                    if tail.startswith("W"):
+                    if tail[:1] == "O" and tail[1:2] in OUTWARD_ACKS and tail[2:].isdigit():  # 明说才放（复审 5-3、第 9 条）
+                        kind, key = OUTWARD_ACKS[tail[1:2]]
+                        conn.execute("INSERT OR IGNORE INTO patrol_acks (kind, key, acknowledged_at) VALUES (?, ?, ?)",
+                                     (kind, key.format(tail[2:]), now))
+                    elif tail.startswith("W"):
                         conn.execute(
                             "UPDATE patrol_warnings SET acknowledged_at = ? WHERE warning_id = ? AND acknowledged_at IS NULL",
                             (now, int(tail[1:])),
@@ -1195,6 +1221,116 @@ def _refused_items(settings: Settings) -> list[PatrolItem]:
     stats = {"total": total, "hours": settings.stale_hours,
              "by": [{"who": who, "why": why, "log": log, "count": count} for (who, why, log), count in ranked]}
     return [PatrolItem(REFUSED_KIND, message, stats=stats)]
+
+
+OUTWARD_WEAK = "outward_weak"  # 明说才放（D387 ①）：在 Grok 上确认放出的（认主人不靠员工编号，D415 ④ 每条都报）
+OUTWARD_HELD = "outward_held"  # 带敏感、等主人再确认的
+OUTWARD_STRANGER = "outward_stranger"  # 不是主人、也不是放出名单上的管理人，说了「确认放出」「确认撤回」
+OUTWARD_STUCK = "outward_stuck"  # 放、撤卡在中间一个小时以上（下一回 javmem outward --scan 接着做）
+OUTWARD_CONFIG = "outward_config"  # 设了放出名单（JAVMEM_OUTWARD_FILE），却读不了、写坏了：明说才放整段停着（复审 5-3）
+# 能标看过了的：编号的字母 → (种类, 记在 patrol_acks 的键)。库/OH编号 等再确认；库/OS编号 卡在放的那一步、库/OU编号 卡在撤的那一步
+# （键带上卡在哪一步：标过卡在放的，后来卡在撤还照报；v0.12.1 复审第 9 条）
+OUTWARD_ACKS = {"H": (OUTWARD_HELD, "{0}"), "S": (OUTWARD_STUCK, "{0}:release"), "U": (OUTWARD_STUCK, "{0}:undo")}
+_PLAN_FIELDS = ("topics", "names", "inner", "source", "owner_sources", "managers", "manager_sources", "anywhere_sources",
+                "weak_sources", "notify_dir", "max_age_days", "held_days")
+
+
+def _outward_acked(conn: sqlite3.Connection) -> dict[str, set[str]]:
+    """明说才放的提醒标过看过了的：种类 → 键（等再确认的是编号，卡住的是“编号:卡在哪一步”）。"""
+    found: dict[str, set[str]] = {OUTWARD_HELD: set(), OUTWARD_STUCK: set()}
+    for kind, key in conn.execute("SELECT kind, key FROM patrol_acks WHERE kind IN (?, ?)", (OUTWARD_HELD, OUTWARD_STUCK)):
+        found[str(kind)].add(str(key))
+    return found
+
+
+def _outward_config_items(settings: Settings, registry: Registry) -> list[PatrolItem]:
+    """设了放出名单却读不了、写坏了：明说才放这一段每一轮都不跑（不放、不撤、不核收件箱），不能悄悄停着（复审 5-3）。"""
+    from javmem.outward import load_plan
+
+    if settings.outward_file is None:
+        return []
+    try:
+        load_plan(settings, registry)
+    except ConfigError as error:
+        # 只写栏名，不抄报错里名单的字（键名、群名、来源编号；巡检这一行会进心跳和谷歌表，D428，v0.12.1 复审第 6 条）
+        fields = [name for name in _PLAN_FIELDS if re.search(rf"(?<![A-Za-z_]){name}(?![A-Za-z_])", str(error))]
+        where = f"（跟 {'、'.join(fields)} 有关）" if fields else ""
+        return [PatrolItem(OUTWARD_CONFIG, f"明说才放的放出名单（JAVMEM_OUTWARD_FILE）读不了或者写错了{where}：这一段每一轮都停着"
+                                           "（不放、不撤、不核放出来源），改好以后下一轮接着做；哪一处不对，在本机终端跑"
+                                           " javmem outward --library prod --scan 看")]
+    return []
+
+
+def _outward_items(settings: Settings, library: Library, conn: sqlite3.Connection) -> tuple[list[PatrolItem], list[str]]:
+    """明说才放（D387 ①，javmem.outward）：说一声的那一行照数（最近 stale_hours 放出、撤了、拒了几回，放出的列编号，现在每个群
+    放着几条，D415 ⑧）；要看的：Grok 上确认放出的每条一条（D415 ④）、等主人再确认的、卡在中间的一条一个编号（库/OH编号、库/OS编号，
+    能标看过了，复审 5-3）、不是本人说确认的。一笔都没有的什么都不说。只数编号，不抄原话。"""
+    from javmem.outward import patrol_counts
+
+    start, end = _window(settings)
+    counts = patrol_counts(conn, start, end)
+    if counts is None:
+        return [], []
+    hours = f"{settings.stale_hours:g}"
+    why = counts["refused_by"]
+    refused = f"、拒了 {counts['refused']} 回（{'、'.join(f'{k} {v}' for k, v in why.items())}）" if why else "、拒了 0 回"  # type: ignore[union-attr]
+    active = counts["active"]
+    out = "；".join(f"{zone} {n} 条" for zone, n in active.items()) if active else "没有"  # type: ignore[union-attr]
+    ids = counts["released_ids"]
+    numbers = f"（{'、'.join(f'#{one}' for one in ids)}）" if ids else ""  # type: ignore[union-attr]
+    note = f"[{library.name}] 明说才放：最近 {hours} 小时放出 {counts['released']} 条{numbers}、撤了 {counts['undone']} 条{refused}；现在放着：{out}"
+    acked = _outward_acked(conn)
+    items = []
+    for one in counts["weak"]:  # type: ignore[union-attr]
+        outward_id, state = one["outward"], one["state"]  # type: ignore[index]
+        tail = ("，现在已经撤了" if state == "undone" else
+                f"，不是就 javmem outward --library {library.name} --undo {outward_id}")
+        items.append(PatrolItem(
+            OUTWARD_WEAK,
+            f"放出 #{outward_id} 是在 Grok 上确认的（那边认主人不靠员工编号）：看一眼是不是你自己说的{tail}",
+            library=library.name, stats={"outward": outward_id, "state": state},
+        ))
+    for outward_id in counts["held"]:  # type: ignore[union-attr]
+        if str(outward_id) in acked[OUTWARD_HELD]:
+            continue
+        items.append(PatrolItem(
+            OUTWARD_HELD,
+            f"放出 #{outward_id} 带敏感、等你再确认：跟对内机器人说「确认放出敏感 #{outward_id}」，或者 javmem outward --library "
+            f"{library.name} --approve {outward_id}；不放就不用管，到时候自己过期。原话在本机终端自己跑 javmem outward --library "
+            f"{library.name} --list --show {outward_id} 看（别叫机器人、Claude 跑：原话会上云）",
+            library=library.name, ref=f"{library.name}/OH{outward_id}", stats={"held": [outward_id]},
+        ))
+    if counts["strangers"]:
+        strangers = counts["strangers"]
+        sources = sorted({str(one["source"]) for one in strangers})  # type: ignore[union-attr]
+        items.append(PatrolItem(
+            OUTWARD_STRANGER,
+            f"最近 {hours} 小时有 {len(strangers)} 回不是你、也不是放出名单上的管理人说了确认放出、撤回（{'、'.join(sources)}），"  # type: ignore[arg-type]
+            "都没放：是你们在试就不用管，不是就是有人在试着冒充",
+            library=library.name, count=len(strangers), stats={"sources": sources},  # type: ignore[arg-type]
+        ))
+    if counts["strays"]:
+        strays = counts["strays"]
+        items.append(PatrolItem(
+            OUTWARD_STRANGER,
+            f"放出来源里收着 {len(strays)} 个不是 javmem 放出去的包（清单里没有，或者换过），已经撤回："  # type: ignore[arg-type]
+            "有人往放出来源的收件箱里丢了东西，要查是谁",
+            library=library.name, count=len(strays), stats={"strays": strays},  # type: ignore[arg-type]
+        ))
+    for outward_id in counts["stuck"]:  # type: ignore[union-attr]
+        undoing = outward_id in counts["stuck_undo"]  # type: ignore[operator]
+        if f"{outward_id}:{'undo' if undoing else 'release'}" in acked[OUTWARD_STUCK]:
+            continue
+        if undoing:  # 卡在撤的那一步：--undo 会拒（早就记了要撤），只叫接着跑（v0.12.1 复审第 9 条）
+            message = (f"放出 #{outward_id} 撤了没撤完、卡了一个小时以上：跑 javmem outward --library {library.name} --scan 接着撤，"
+                       "还不行看撤回为什么没成（结果库、收件被占着这类）")
+            ref = f"{library.name}/OU{outward_id}"
+        else:
+            message = (f"放出 #{outward_id} 放了没收进来、卡了一个小时以上：跑 javmem outward --library {library.name} --scan 接着做，"
+                       f"还不行看 failed/；不放了就 javmem outward --library {library.name} --undo {outward_id}")
+            ref = f"{library.name}/OS{outward_id}"
+        items.append(PatrolItem(OUTWARD_STUCK, message, library=library.name, ref=ref, stats={"stuck": [outward_id]}))
+    return items, [note]
 
 
 def _file_digest(path: Path) -> str | None:
@@ -1747,6 +1883,7 @@ def patrol_report(settings: Settings, env: Mapping[str, str] | None = None) -> P
             skipped.append(_skipped("sources_unreadable", INBOX_KINDS, "来源登记表读不了，收件目录那几样这回没看"))
     if registry is not None:
         items.extend(_pending_items(settings, registry))
+        items.extend(_outward_config_items(settings, registry))  # 明说才放的放出名单写坏了（复审 5-3）
     fingerprint: str | None = None
     try:
         fingerprint = load_lexicon(settings.lexicon_file).fingerprint if settings.lexicon_file is not None else None
@@ -1757,6 +1894,7 @@ def patrol_report(settings: Settings, env: Mapping[str, str] | None = None) -> P
     for library in settings.libraries():
         if registry is not None:
             items.extend(_inbox_items(library, registry))
+        items.extend(_retract_items(settings, library))
         if not library.db_path.exists():
             items.append(PatrolItem("task_stale", "收件还没跑完过一次", library=library.name))
             continue
@@ -1765,13 +1903,16 @@ def patrol_report(settings: Settings, env: Mapping[str, str] | None = None) -> P
             items.extend(_stale_items(settings, library, conn))
             items.extend(_extraction_items(library, conn))
             items.extend(_gap_items(library, conn))
-            items.extend(_warning_items(library, conn))
+            items.extend(_warning_items(library, conn, hidden_kinds(settings)))
             notes.extend(_repeat_notes(settings, library, conn))
             notes.extend(f"[{library.name}] {line}" for line in (lapsed_line(conn),) if line)
             items.extend(_lexicon_items(library, conn, fingerprint))
             items.extend(_rules_mixed_items(library, conn))
             items.extend(_graph_items(settings, library, conn))
             items.extend(_growth_items(settings, library, conn))
+            outward_items, outward_notes = _outward_items(settings, library, conn)  # 明说才放（D387 ①）
+            items.extend(outward_items)
+            notes.extend(outward_notes)
         finally:
             conn.close()
 

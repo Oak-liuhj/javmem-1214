@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
@@ -13,13 +14,14 @@ from helpers import World, build_packet
 from share_world import DESK_LINE, DESK_TEXT, LOGISTICS, SHARE_PACKET_ID, ZHOU, build, extract, fact_of
 from test_relcheck import relation
 from test_share_fact import share
-from test_share_follow import DESK_ID, general_sees, open_share_reviews, shared, state
+from test_share_follow import DESK_ID, PRIVATE_DESK, general_sees, open_share_reviews, shared, state
 from test_write import l3_fact, write
 
 from javmem.cli import main
 from javmem.pipeline.window import Window
-from javmem.review import decide
-from javmem.withdraw import purge, withdraw
+from javmem.review import ReviewError, decide
+from javmem import withdraw as withdraw_module
+from javmem.withdraw import purge, unwithdraw, withdraw
 
 AGAIN = "老周十二月起是示例物流的人。"
 AGAIN_ID = "2026-12-09_2330_desk-bot"
@@ -197,3 +199,99 @@ def test_a_name_only_the_withdrawn_packet_wrote_goes_too(world: World, second: s
     assert general_sees(world) == []
     left = [path.name for path in world.data.rglob("*.md") if "李望舒" in path.read_text(encoding="utf-8", errors="replace")]
     assert left == (["2026-12-12_2330_desk-bot.md"] if elsewhere else [])
+
+
+# ---------- 照的那一包后来标成了 private（INV-S-3，主人 12-20 D455：跟撤回一样，别的包撑着就照旧共享） ----------
+
+
+def resent_private(world: World, packet: str, extractor: Callable[[Window], Mapping[str, object] | None] = extract) -> None:
+    """那一包重发成 private（不上云）：只进原文层、不抽取。"""
+    world.drop("inbox/desk-bot", packet)
+    world.intake()
+    write(world, extractor).close()
+
+
+def private_again(line: str = AGAIN) -> str:
+    return build_packet(stamp="2026-12-09_2330", created_at="2026-12-09T23:30:00+08:00", covers_from="2026-12-09T00:00:00+08:00",
+                        covers_to="2026-12-09T23:30:00+08:00", body=f"## 原话 · 10:00\n- [10:00] 我：{line}\n", revision=2,
+                        privacy="private")
+
+
+def test_the_same_words_from_another_packet_keep_the_share_when_one_turns_private(world: World) -> None:
+    """两包说的是一模一样的话，只把第一包改成 private：别的包撑着，照旧共享，不问（和撤回一包一样，D455）。"""
+    two_packets(world, line=DESK_LINE, text=DESK_TEXT)
+    _, report = shared(world)
+    resent_private(world, PRIVATE_DESK, both(DESK_TEXT, "2026-12"))
+    assert fact_of(world, "工作单位", "business")  # 原条靠第二包还在
+    assert state(world) == "active" and general_sees(world) == [report.item_id] and open_share_reviews(world) == []
+
+
+def test_the_other_packet_turning_private_leaves_the_share(world: World) -> None:
+    """改成 private 的是第二包（共享出去的那句照第一包写的）：照旧共享着，不问。"""
+    two_packets(world)
+    _, report = shared(world)
+    resent_private(world, private_again(), both("周建华是示例物流的人", "2026-12"))
+    assert state(world) == "active" and general_sees(world) == [report.item_id] and open_share_reviews(world) == []
+
+
+def test_words_only_the_private_packet_had_are_hidden(world: World) -> None:
+    """改成 private 的是第一包、第二包说的话不一样：原条还在，可共享出去的那句只有 private 那一包撑着，一样藏、放不回来。"""
+    two_packets(world)
+    shared(world)
+    resent_private(world, PRIVATE_DESK, both("周建华是示例物流的人", "2026-12"))
+    assert fact_of(world, "工作单位", "business")
+    assert state(world) == "hidden" and general_sees(world) == []
+    ((review_id, kind),) = open_share_reviews(world)
+    assert kind == "share_origin_withdrawn"
+    with pytest.raises(ReviewError, match="private"):
+        decide(world.settings, "prod", review_id, "frozen")
+
+
+def test_put_back_checks_the_ledger_as_it_is_now(world: World) -> None:
+    """审阅 S-3 第 1 条：藏起来那时问的是“原条撤回了”（不带 private）；后来解除撤回、那一包又重发成 private，主人再说放回来：照现在的
+    账本再判一次，不放。以前要等下一次写账才又藏起来，中间通用区查得到。"""
+    shared(world)
+    withdraw(world.settings, "prod", packets=[DESK_ID])
+    ((review_id, _),) = open_share_reviews(world)
+    unwithdraw(world.settings, "prod", [DESK_ID])
+    resent_private(world, PRIVATE_DESK)
+    assert state(world) == "hidden"
+    with pytest.raises(ReviewError, match="private"):
+        decide(world.settings, "prod", review_id, "frozen")
+    assert state(world) == "hidden" and general_sees(world) == []
+    decide(world.settings, "prod", review_id, "drop")
+    assert state(world) == "undone" and general_sees(world) == []
+
+
+def test_an_old_share_without_prints_still_hides(world: World) -> None:
+    """审阅 S-3 第 3 条：老账本的证据没有指纹（共享清单里记的指纹是空的）：照句子编号认；句子编号也认不出、包又成了 private 的，
+    宁可当它还在 private 那一版里，藏起来。"""
+    _, report = shared(world)
+    prints = json.loads(world.rows("SELECT origin_prints FROM shares WHERE share_id = 1")[0][0])
+    world.execute("UPDATE shares SET origin_prints = ? WHERE share_id = 1", json.dumps([[*one[:3], "", one[4]] for one in prints]))
+    assert general_sees(world) == [report.item_id]
+    resent_private(world, PRIVATE_DESK)
+    assert state(world) == "hidden" and general_sees(world) == []
+    assert [kind for _, kind in open_share_reviews(world)] == ["share_origin_withdrawn"]
+
+
+def test_put_back_checks_again_after_taking_the_lock(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
+    """复审：放回来先判过一次（那时还不是 private），解除小包的撤回以前正好跑了一轮写账，那一包重发成了 private：拿到锁以后再判一次，
+    不放，小包撤回去。以前照样放回来，要等下一次跟着原条才又藏起来。"""
+    shared(world)
+    withdraw(world.settings, "prod", packets=[DESK_ID])
+    ((review_id, _),) = open_share_reviews(world)
+    unwithdraw(world.settings, "prod", [DESK_ID])
+    write(world, extract).close()
+    real = withdraw_module.unwithdraw
+
+    def racing(*args: object, **kwargs: object) -> object:
+        resent_private(world, PRIVATE_DESK)  # 判完、解除撤回以前，正好一轮收件写账
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(withdraw_module, "unwithdraw", racing)
+    with pytest.raises(ReviewError, match="private"):
+        decide(world.settings, "prod", review_id, "frozen")
+    assert state(world) == "hidden" and general_sees(world) == []
+    assert world.packet_row(SHARE_PACKET_ID)["withdrawn_at"] is not None  # type: ignore[index]
+    assert [one for one, _ in open_share_reviews(world)] == [review_id]  # 还开着，可以删掉、接着藏着

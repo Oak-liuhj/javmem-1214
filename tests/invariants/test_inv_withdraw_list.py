@@ -55,6 +55,9 @@ WITHDRAWAL: dict[str, dict[str, tuple[str, str]]] = {
         "review_queue": (DROP, "没处理的跟着删；定过的留着（体检记的漏处）"),
         "merge_judgments": (DROP, "合并卡片的看法：牵涉的句子撤了就删（正等模型的会写回来，体检记的漏处）"),
         "shares": (DROP, "共享出去的那一条跟着原条走（只撤了一半证据的不管，体检记的漏处）"),
+        "outward_releases": (RAW, "明说才放放出去的那几句：跟着放出去的小包，撤了记 undone、字留着，彻底删除时抹掉；里面的原话撤了"
+                                  "不跟（放出去的是独立的一份），彻底删除了，还没放出去的取消、抹掉"),
+        "outward_events": (IDS, "明说才放每一句确认：句子编号、指纹、种类、拒的原因"),
         "quote_holders": (IDS, "引用、复述的指纹和句子编号"),
         "quote_roles": (IDS, "哪个包按哪一版认过引用"),
         "audit_log": (IDS, "留痕：编号、种类、可信度"),
@@ -158,7 +161,7 @@ def test_every_table_has_a_line_in_the_list(tmp_path: Path) -> None:
         if listed - tables:
             problems.append(f"{library} 单子上有、库里没有：{sorted(listed - tables)}")
     assert not problems, problems
-    assert sum(len(one) for one in WITHDRAWAL.values()) == 71  # 69 张表，加账本的两个全文索引
+    assert sum(len(one) for one in WITHDRAWAL.values()) == 73  # 71 张表，加账本的两个全文索引
     assert {kind for one in WITHDRAWAL.values() for kind, _ in one.values()} <= {RAW, DROP, IDS, RECORD}
 
 

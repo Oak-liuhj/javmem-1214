@@ -66,7 +66,7 @@ from scope_world import (
     seen_by,
     take,
 )
-from share_world import DESK, build, fact_of
+from share_world import DESK, SHARE_PACKET_ID, build, fact_of
 from share_world import extract as share_extract
 from test_inv_access import spec_scope
 from test_share_fact import share
@@ -325,8 +325,8 @@ def test_everything_moves_with_the_new_id(tmp_path: Path, monkeypatch: pytest.Mo
 
 @pytest.mark.parametrize("frozen", [True, False] if FULL else [True])
 def test_a_shared_fact_whose_packet_turns_private_is_asked_about(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, frozen: bool) -> None:
-    """点名共享过的那一条，它的包重发成 private 的：原条不在原来那个范围里了。冻没冻结一样，都来问主人共享出去的那一条照旧留着
-    还是收回，不悄悄接着共享。"""
+    """点名共享过的那一条，它的包重发成 private 的：原条不在原来那个范围里了。冻没冻结一样，共享出去的那一条先藏起来（小包撤回），再问
+    主人删掉还是接着藏着（INV-S-3：private 的一律不能共享，放不回来；以前照“原条没了”问，他回答以前通用区一直看得到），不悄悄接着共享。"""
     world = build(tmp_path, monkeypatch)
     origin = fact_of(world, "工作单位", "business")
     share(world, origin)
@@ -336,7 +336,8 @@ def test_a_shared_fact_whose_packet_turns_private_is_asked_about(tmp_path: Path,
     world.intake()
     write(world, share_extract).close()
     remind(world.settings, "prod", force=True)  # 每天那一回兜底看一眼
-    assert [kind for _, kind in open_share_reviews(world)] == ["share_origin_gone"]
+    assert [kind for _, kind in open_share_reviews(world)] == ["share_origin_withdrawn"]
+    assert world.rows("SELECT state FROM shares")[0][0] == "hidden" and world.packet_row(SHARE_PACKET_ID)["withdrawn_at"] is not None  # type: ignore[index]
     assert not off(world)
 
 

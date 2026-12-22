@@ -74,6 +74,8 @@ def _cmd_patrol(args: argparse.Namespace, settings: Settings) -> int:
             emit(f"{prefix}{item.kind}：{item.message}{repeated}{ref}")
         for item in report.skipped:  # 不算要看的
             emit(f"{item.kind}：{item.message}")
+        for note in report.notes:  # 不用管，说一声
+            emit(note)
         emit(f"巡检：{len(items)} 件要看" if items else "巡检：没有要看的")
         if any(item.ref for item in items):
             emit("看过了不用再报的：javmem patrol --ack 〔〕里的编号，或者 --ack-kind 种类")
@@ -82,6 +84,12 @@ def _cmd_patrol(args: argparse.Namespace, settings: Settings) -> int:
 
 def register_versions(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """注册版本查询。"""
+    from javmem.application.operations import rebuild, release
+
+    for name, module, handler in (("rebuild", rebuild, _cmd_rebuild), ("release", release, _cmd_release)):
+        command = commands.add_parser(name, help=(module.__doc__ or name).splitlines()[0])
+        module.add_arguments(command)
+        command.set_defaults(func=handler)
     version = commands.add_parser("version", help="看版本")
     version.set_defaults(func=_cmd_version)
 
@@ -151,3 +159,15 @@ def register_patrol(commands: argparse._SubParsersAction[argparse.ArgumentParser
         "--ack-kind", action="append", default=[], metavar="种类", help="这一种现在的提醒都标看过了，可以写几次"
     )
     patrol.set_defaults(func=_cmd_patrol)
+
+
+def _cmd_rebuild(args: argparse.Namespace, settings: Settings) -> int:
+    from javmem.application.operations.rebuild import run_rebuild
+
+    return run_rebuild(args, settings)
+
+
+def _cmd_release(args: argparse.Namespace, settings: Settings) -> int:
+    from javmem.application.operations.release import run
+
+    return run(args, settings)

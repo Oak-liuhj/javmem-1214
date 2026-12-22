@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -146,7 +147,7 @@ def test_write_takes_its_lock_before_loading(world: World, monkeypatch: pytest.M
     order: list[str] = []
 
     def load(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
-        from javmem.infrastructure.storage.write_lock import WriteBusy, WriteLock
+        from javmem.application.extraction.write import WriteBusy, WriteLock
 
         try:
             WriteLock(world.data).close()
@@ -590,7 +591,8 @@ def test_a_quote_arriving_after_a_purge_is_still_withdrawn(world: World) -> None
     deliver(world, quoting("2026-11-05_2330", CONTENT))
     assert search(world, "11-15 出货") == []
     assert [row["cause"] for row in world.rows("SELECT cause FROM withdrawn_sentences WHERE packet_id = ?", P5)] == [P1]
-    assert all(len(row["key_hash"]) == 64 for row in world.rows("SELECT key_hash FROM withdrawn_texts"))  # 只有指纹
+    shapes = rf"[0-9a-f]{{64}}|whole::{P1}|whole:[0-9a-f]{{64}}:{P1}@[0-9]+[+]?~"  # 只有指纹、包号、说的时刻
+    assert all(re.fullmatch(shapes, row["key_hash"]) for row in world.rows("SELECT key_hash FROM withdrawn_texts"))
 
 
 def test_a_quote_of_text_withdrawn_in_the_old_ledger_is_withdrawn_in_the_rebuilt_one(

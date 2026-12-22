@@ -16,19 +16,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fake_embedding_server import FakeEmbeddingServer
 from helpers import CHAT_PACKET, MAIL_PACKET, World, build_packet
 from test_speed import full_scans
 
 import javmem.interfaces.extraction.write as cli
 from javmem.application.operations import patrol
 from javmem.application.operations.patrol import PatrolItem, WriteTimer, record_write_run, run_patrol
-from javmem.infrastructure.models.embedding import (
-    Embedder,
-    EmbeddingError,
-    EmbeddingReply,
-    FakeEmbeddings,
-    FakeEmbeddingServer,
-)
+from javmem.infrastructure.models.embedding import Embedder, EmbeddingError, EmbeddingReply, FakeEmbeddings
 from javmem.infrastructure.storage.ledger import (
     connect,
     latest_version,
@@ -100,6 +95,9 @@ def test_limits_are_read_from_the_environment() -> None:
         }
     )
     assert settings.patrol == PatrolLimits(300, 40, 5000, 1.5, 3.0, 10, 3)
+    assert not settings.patrol.recounted  # 点名撤回过的话重新算数了（4b）：默认不报
+    assert Settings.from_env({"JAVMEM_PATROL_RECOUNTED": "1"}).patrol.recounted
+    assert not Settings.from_env({"JAVMEM_PATROL_RECOUNTED": " 0 "}).patrol.recounted
 
 
 @pytest.mark.parametrize(
@@ -123,6 +121,8 @@ def test_limits_are_read_from_the_environment() -> None:
         ("JAVMEM_PATROL_WRITE_RUNS", "0"),
         ("JAVMEM_PATROL_WRITE_RUNS", "5000"),
         ("JAVMEM_PATROL_WRITE_MIN_RUNS", "1"),
+        ("JAVMEM_PATROL_RECOUNTED", "2"),
+        ("JAVMEM_PATROL_RECOUNTED", "yes"),
     ],
 )
 def test_bad_limits_are_refused(name: str, text: str) -> None:

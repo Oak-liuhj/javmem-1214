@@ -9,16 +9,16 @@
 from __future__ import annotations
 
 import shlex
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from javmem.application.operations.schedule.plan import LOGON, WEEKDAYS, WEEKLY, Plan
+from javmem.application.operations.schedule.plan import LOGON, WEEKDAYS, WEEKLY, Plan, Task
 
 BEGIN = "# BEGIN javmem schedule（javmem schedule install 打的；改 schedule.yaml 再打一遍，换掉这一段）"
 END = "# END javmem schedule"
 
 
-def crontab_lines(plan: Plan, commands: dict[str, Sequence[str]], log_dir: Path) -> list[str]:
+def crontab_lines(plan: Plan, commands: Mapping[str, Sequence[str]], log_dir: Path) -> list[str]:
     """commands：每条任务启动脚本后面的参数（schedule run …）。"""
     lines = [BEGIN]
     for task in plan.tasks:
@@ -40,3 +40,30 @@ def crontab_lines(plan: Plan, commands: dict[str, Sequence[str]], log_dir: Path)
             lines.append(f"{when} {command.replace('%', chr(92) + '%')}")  # crontab 里不转义的 % 是换行
     lines.append(END)
     return lines
+
+
+def plan_commands(plan: Plan, log_dir: Path) -> dict[str, Sequence[str]]:
+    """按任务名生成与计划任务一致的运行参数。"""
+    return {task.name: run_args(task, plan, log_dir) for task in plan.tasks}
+
+
+def run_args(task: Task, plan: Plan, log_dir: Path) -> list[str]:
+    """启动脚本后面的参数：schedule run --name … --log-dir … -- javmem 的参数。日志目录装的时候写死（数据目录的
+    logs/schedule/）：启动脚本读进来的设置以后变了，计划任务照旧写到装的那一处；status、手动跑的同一条也认那一处。"""
+    parts = [
+        "schedule",
+        "run",
+        "--name",
+        task.name,
+        "--log-dir",
+        str(log_dir),
+        "--keep-days",
+        str(plan.keep_days),
+        "--timeout-minutes",
+        f"{task.timeout_minutes:g}",
+    ]
+    if task.busy_retry_minutes:  # 那条命令忙（退出码 3）的话隔一会儿再试（plan 照单子算的）
+        parts += ["--busy-retry-minutes", f"{task.busy_retry_minutes:g}"]
+    if task.json_out:
+        parts.append("--json-out")
+    return [*parts, "--", *task.command]

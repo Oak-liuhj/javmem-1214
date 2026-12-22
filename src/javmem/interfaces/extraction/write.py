@@ -5,16 +5,18 @@ from __future__ import annotations
 import argparse
 import json
 import sqlite3
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 
-from javmem.application.extraction import precheck, reljudge
-from javmem.application.extraction.batch import load_queued, queued_packets
+from javmem.application.extraction import precheck, precheck_run, reljudge
+from javmem.application.extraction.batch import left_after_write, load_queued
 from javmem.application.extraction.extract import PRE_R_PROMPTS, prompt_for
 from javmem.application.extraction.recheck import apply_rechecks
 from javmem.application.extraction.verify import ERROR, verify_windows
 from javmem.application.extraction.write import (
     LedgerWriter,
+    WriteRun,
     run_write,
     writer_options,
 )
@@ -51,6 +53,32 @@ from javmem.interfaces.extraction.options import (
 from javmem.shared.runtime.config import ConfigError, Settings
 from javmem.shared.runtime.timeutil import iso
 from javmem.shared.runtime.usage import TokenLedger, token_ledger_path
+
+
+def _report_blocked_windows(run: WriteRun, write_errors: dict[str, int]) -> None:
+    """按抽取、复核、写账阶段给出续跑方法，避免写账失败时重复调用模型。"""
+    if run.permanent:
+        emit(
+            f"重调也没用、按规矩不发的窗口 {len(run.permanent)} 个（打码没打干净、太大、截断、拒答、private 这类），"
+            "挡住的包标成 failed（巡检会报，原因记在包登记里）：截断、拒答、格式错这类修好以后（提示词、模型设置）"
+            "跑 javmem extract --retry-failed；打码没打干净、太大的每次都重看，改好打码模式表、拆小以后照常跑 javmem extract"
+        )
+    if run.recheck_missing:
+        emit(
+            f"过了规则、还没有模型复核判定的窗口 {len(run.recheck_missing)} 个，包留着排队：先跑 javmem extract --recheck"
+        )
+    if run.recheck_permanent:
+        emit(
+            f"模型复核重调也没用的窗口 {len(run.recheck_permanent)} 个（截断、拒答、格式错这类，或者事实那一段打码没打干净、太大），"
+            "挡住的包标成 failed（巡检会报）：截断、拒答这类修好以后跑 javmem extract --recheck --retry-failed-recheck；"
+            "打码没打干净、太大的改好以后照常跑 javmem extract --recheck"
+        )
+    if write_errors:
+        emit(
+            f"写账出错、没写的窗口 {len(run.write_failed)} 个（{count_text(write_errors)}）："
+            f"{'、'.join(sorted(run.write_failed))}。对应的包已标成 failed，其他包照常写入。"
+            "下次运行 javmem write 会重试，不用重新抽取。"
+        )
 
 
 def _cmd_write(args: argparse.Namespace, settings: Settings) -> int:
@@ -133,7 +161,7 @@ def _cmd_write(args: argparse.Namespace, settings: Settings) -> int:
             checked = reljudge.apply_judgments(checked, store, judge_spec, patterns)
             judged_c = reljudge.summarize_judgments(checked)
         if prechecks is not None and fact_spec is not None:  # 进图前检查（J5.3）：过了规则的事实还没判完的窗口也不写
-            checked = precheck.apply(checked, store, fact_spec, patterns, strict=prechecks.strict)
+            checked = precheck_run.apply(checked, store, fact_spec, patterns, strict=prechecks.strict)
         conn = open_ledger(library)
         try:
             if args.fake_embeddings:
@@ -188,6 +216,8 @@ def _cmd_write(args: argparse.Namespace, settings: Settings) -> int:
             settings, args.library, embedder=embedder, cache=cache, tag=args.tag, gate=precheck.gate()
         )  # 开了进图前检查（J5.3）只放谁认过的
     stats = run.stats
+    # 与巡检、重建共用写账失败的口径。只汇总错误类型和位置，避免输出异常中的原文。
+    write_errors = dict(sorted(Counter(run.write_failed.values()).items()))
     summary["this_run"] = {
         "windows": len(checked),
         "windows_written": stats.windows,
@@ -221,6 +251,7 @@ def _cmd_write(args: argparse.Namespace, settings: Settings) -> int:
         "packets_waiting": len(run.waiting),
         "packets_failed": len(run.failed),  # 其中标成 failed 的（排队修）
         "windows_needing_retry_failed": len(run.permanent),
+        "windows_write_failed": write_errors,
         "checked_by": checked_by,
         "windows_without_recheck": len(run.recheck_missing) + len(run.recheck_permanent),
         "windows_needing_recheck_retry_failed": len(run.recheck_permanent),
@@ -241,7 +272,7 @@ def _cmd_write(args: argparse.Namespace, settings: Settings) -> int:
     if judge_spec is not None and judged_c is not None:
         summary["judge"] = {**judge_spec.describe(), **judged_c}
     if fact_spec is not None:  # 进图前检查（J5.3）：这一批判过的事实、挡下的、转人工的
-        summary["precheck"] = {**fact_spec.describe(), **precheck.summarize(checked)}
+        summary["precheck"] = {**fact_spec.describe(), **precheck_run.summarize(checked)}
     errors: dict[str, int] = {}
     for item in checked:
         if item.skipped == ERROR:
@@ -266,22 +297,7 @@ def _cmd_write(args: argparse.Namespace, settings: Settings) -> int:
     )
     if quote_requeued:
         emit(f"只在引用里看到过的话换了一份当证据，改回排队的包 {len(quote_requeued)} 个，下次 extract、write 重抽")
-    if run.permanent:
-        emit(
-            f"重调也没用、按规矩不发的窗口 {len(run.permanent)} 个（打码没打干净、太大、截断、拒答、private 这类），"
-            "挡住的包标成 failed（巡检会报，原因记在包登记里）：截断、拒答、格式错这类修好以后（提示词、模型设置）"
-            "跑 javmem extract --retry-failed；打码没打干净、太大的每次都重看，改好打码模式表、拆小以后照常跑 javmem extract"
-        )
-    if run.recheck_missing:
-        emit(
-            f"过了规则、还没有模型复核判定的窗口 {len(run.recheck_missing)} 个，包留着排队：先跑 javmem extract --recheck"
-        )
-    if run.recheck_permanent:
-        emit(
-            f"模型复核重调也没用的窗口 {len(run.recheck_permanent)} 个（截断、拒答、格式错这类，或者事实那一段打码没打干净、太大），"
-            "挡住的包标成 failed（巡检会报）：截断、拒答这类修好以后跑 javmem extract --recheck --retry-failed-recheck；"
-            "打码没打干净、太大的改好以后照常跑 javmem extract --recheck"
-        )
+    _report_blocked_windows(run, write_errors)
     if this["windows_without_judgment"]:
         emit(
             f"过了规则的关系还没判完（判断 C）的窗口 {this['windows_without_judgment']} 个，包留着排队："
@@ -298,14 +314,8 @@ def _cmd_write(args: argparse.Namespace, settings: Settings) -> int:
     )
     emit(graph_report.text())  # 主图（J5.2）
     if prompt in PRE_R_PROMPTS:  # 放现有关系是一次抽一个包：写完提醒还有几个排着（标成 failed 的另说）
-        found = queued_packets(settings, args.library)
-        left = [packet_id for packet_id, _, extraction in found if extraction != "failed"]
-        failed = len(found) - len(left)
-        if left:
-            emit(
-                f"还有 {len(left)} 个包排着：提示词带现有关系，一次抽一个包，接着 javmem extract"
-                + (f"（另有 {failed} 个标成了 failed）" if failed else "")
-            )
+        for note in left_after_write(settings, args.library):
+            emit(note)
     if run.stopped is not None:
         emit(f"停下了：{run.stopped}")
         return EXIT_STOPPED
@@ -315,7 +325,7 @@ def _cmd_write(args: argparse.Namespace, settings: Settings) -> int:
     if summary["facts_without_vector"]:
         emit(f"还有 {summary['facts_without_vector']} 条事实没有向量（向量服务拒了这几段文字），下次 javmem write 再补")
         return EXIT_ATTENTION
-    return EXIT_ATTENTION if batch.problems or run.without_result else EXIT_OK
+    return EXIT_ATTENTION if batch.problems or run.without_result or write_errors else EXIT_OK
 
 
 def register(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:

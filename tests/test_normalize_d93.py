@@ -14,8 +14,8 @@ from javmem.domain.extraction.normalize import (
     QUOTED,
     SIGNATURE,
     SIGNATURE_INFO,
-    classify_mail_body,
 )
+from javmem.domain.extraction.normalize_mail import classify_mail_body
 
 S = SIGNATURE
 # 计时测试的线：这几条防的是平方级变慢（没修以前要好几秒到半分钟以上）。原来是 2 秒，CI 的 Windows 机器忙时跑过
@@ -546,9 +546,9 @@ def test_many_short_runs_of_place_suffixes_stay_fast(body: str) -> None:
 )
 def test_the_place_check_keeps_its_shape(line: str, place: bool) -> None:
     """改成小循环以后认的东西不变：1 到 5 段，每段 1 到 10 个汉字加省、市、区、开发区这类结尾。"""
-    from javmem.domain.extraction import normalize
+    from javmem.domain.extraction import normalize_mail as normalize
 
-    assert normalize._zh_place(line) is place
+    assert normalize.zh_place(line) is place
 
 
 def test_the_place_loop_agrees_with_the_old_pattern() -> None:
@@ -556,7 +556,7 @@ def test_the_place_loop_agrees_with_the_old_pattern() -> None:
     import random
     import re
 
-    from javmem.domain.extraction import normalize
+    from javmem.domain.extraction import normalize_mail as normalize
 
     old = re.compile(r"(?:[一-鿿]{1,10}?(?:省|市|区|县|镇|乡|新区|开发区|工业区|工业园|园区|街道)){1,5}")
     pieces = ["示", "例", "市", "区", "县", "开发区", "工业园", "园区", "新区", "街道", "省"]
@@ -564,7 +564,7 @@ def test_the_place_loop_agrees_with_the_old_pattern() -> None:
     for _ in range(5000):
         line = "".join(rng.choice(pieces) for _ in range(rng.randint(1, 24)))
         if len(line) <= normalize._ZH_PLACE_WIDTH:
-            assert normalize._zh_place(line) == bool(old.fullmatch(line)), line
+            assert normalize.zh_place(line) == bool(old.fullmatch(line)), line
 
 
 @pytest.mark.parametrize("line", ["这事问店长", "大货价格再问一下店长", "库存的事找线长", "大货价格再问一下经理", "这件事告诉采购经理", "样品给业务"])

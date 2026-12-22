@@ -25,8 +25,6 @@ from javmem.application.intake.mailimport import (
     ImportReport,
     _decode_words,
     _lock,
-    convert_html,
-    html_to_text,
     import_mail,
     load_mail_config,
     parse_mail,
@@ -37,6 +35,7 @@ from javmem.domain.governance.redaction import default_patterns
 from javmem.domain.intake.packet import parse_packet, validate_packet
 from javmem.domain.intake.packet.model import MailSection
 from javmem.domain.intake.sources import Registry, load_registry
+from javmem.infrastructure.intake.textconv import convert_html, html_to_text
 from javmem.interfaces.commands.cli import main
 from javmem.shared.runtime.config import ConfigError, Settings
 

@@ -38,7 +38,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from javmem.shared.runtime.config import QUERY_LOG_SUFFIX, ConfigError, Settings, query_log_relative
+from javmem.infrastructure.operations.filelock import lock, unlock
+from javmem.shared.runtime.config import QUERY_LOG_SUFFIX, ConfigError, Settings, inside_repo, query_log_relative
 
 FORMAT = "javmem-query-log/1"
 ROW_PREFIX = b'{"format": "javmem-query-log/'  # 每一行都这样开头（format 排第一）：开头不是这样的文件不往里写
@@ -63,9 +64,9 @@ LOCK_BYTE = (
 _LINE_BREAKS = {" ": "\\u2028", " ": "\\u2029", "\x85": "\\u0085"}
 
 if os.name == "nt":
-    import msvcrt
+    pass
 else:
-    import fcntl
+    pass
 
 
 class LogBusy(OSError):
@@ -80,16 +81,11 @@ class NotAQueryLog(Exception):
 def _locked(path: Path, wait: float = CLEAN_WAIT) -> Iterator[None]:
     """问答日志的锁（旁边的 .lock）：追加一行、撤回时重写都拿它。拿不到每 LOCK_RETRY 秒再试，过了 wait 秒还拿不到抛 LogBusy。"""
     path.parent.mkdir(parents=True, exist_ok=True)
-    handle = open(path.with_name(path.name + LOCK_SUFFIX), "a+b")  # 锁要一直拿着，到 finally 才关
-    try:
+    with open(path.with_name(path.name + LOCK_SUFFIX), "a+b") as handle:  # 锁要一直拿着，最后才关
         deadline = time.monotonic() + wait
         while True:
             try:
-                if os.name == "nt":
-                    handle.seek(LOCK_BYTE)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:
-                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock(handle, LOCK_BYTE)
                 break
             except OSError:
                 if time.monotonic() >= deadline:
@@ -98,13 +94,7 @@ def _locked(path: Path, wait: float = CLEAN_WAIT) -> Iterator[None]:
         try:
             yield
         finally:
-            if os.name == "nt":
-                handle.seek(LOCK_BYTE)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-    finally:
-        handle.close()
+            unlock(handle, LOCK_BYTE)
 
 
 def _replace(temp: Path, path: Path) -> None:
@@ -588,8 +578,6 @@ def _foreign(path: Path, relative: str) -> None:
 def _check_place(data_dir: Path, relative: str) -> None:
     """这一本真正落在数据目录的 logs/ 底下、不在仓库里：logs（或者里面哪一层、这个文件自己）是链接、联接、指到别处的，
     不写（抛 NotAQueryLog）。配置时只核写法，配置以后才换成联接的要靠这里拦。"""
-    from javmem.shared.runtime.paths import inside_repo
-
     real = (data_dir / relative).resolve()
     if not real.is_relative_to(data_dir.resolve() / "logs") or inside_repo(real):
         raise NotAQueryLog(f"{relative} 真正落在数据目录的 logs/ 外面（logs 是链接、联接？）")

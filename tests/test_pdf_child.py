@@ -4,6 +4,8 @@
   javmem）单独报出来，不悄悄记成 unreadable。
 - 一封信里有一个 PDF 读到点还没读完，这封信后面的 PDF 不再读，也记 timeout。
 - 子进程自己设时限：父进程被杀了，它也会自己停。
+
+邮件导入那两条（起不来时不投包、一封信里一个 PDF 超时后面的不读）在 tests/extra/test_pdf_child_mail.py（D314 ③）。
 """
 
 from __future__ import annotations
@@ -11,22 +13,16 @@ from __future__ import annotations
 import subprocess
 import sys
 import time
-from datetime import datetime, timedelta, timezone
 from email.message import EmailMessage
 from pathlib import Path
 
 import pytest
 from pdfgen import make_fanout_pdf, make_pdf
-from test_attachments import MAIL_FIXTURES, PATTERNS, read
+from test_attachments import read
 
-from javmem.application.intake.mailimport import NOTE_PDF_SKIPPED, import_mail, load_mail_config
-from javmem.domain.intake.packet import parse_packet
-from javmem.domain.intake.sources import load_registry
 from javmem.infrastructure.intake import attachments as reader
-from javmem.interfaces.commands.cli import main
 
 PLAIN = make_pdf(["Unit price 9.8 USD."])
-ZONE = timezone(timedelta(hours=8))
 
 _STUB = {
     "converter": "class TextConverter:\n    pass\n",
@@ -89,41 +85,6 @@ def mail(path: Path, message_id: str, attachments: list[tuple[str, bytes]], *, m
     return path
 
 
-def imported(tmp_path: Path, *paths: Path):
-    registry = load_registry(MAIL_FIXTURES / "sources.yaml")
-    return import_mail(
-        list(paths),
-        source="mail-sales-a",
-        registry=registry,
-        config=load_mail_config(None, registry, "mail-sales-a"),
-        patterns=PATTERNS,
-        out_dir=tmp_path / "out",
-        work_dir=tmp_path / "work",
-        zone=ZONE,
-        now=datetime(2026, 11, 10, 9, 0, tzinfo=ZONE),
-    )
-
-
-def test_mail_import_stops_and_says_so_when_the_reader_cannot_start(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    source = mail(tmp_path / "in" / "docs.eml", "docs-0001", [("quote.pdf", PLAIN)])
-    monkeypatch.syspath_prepend(fake_pdfminer(tmp_path / "site", broken=True))
-    monkeypatch.setenv("JAVMEM_SOURCES_FILE", str(MAIL_FIXTURES / "sources.yaml"))
-    args = ["mail-import", str(source), "--source", "mail-sales-a", "--work-dir", str(tmp_path / "work"), "--out", str(tmp_path / "out")]
-    assert main(args) == 2
-    output = capsys.readouterr()
-    assert "读 PDF" in output.out + output.err
-    assert not list((tmp_path / "out").rglob("*.md"))  # 一个包都没投
-    assert not (tmp_path / "work" / "state" / "mail-sales-a.test.json").exists()  # 也没记成导过，装好再导一次就行
-    monkeypatch.undo()
-    monkeypatch.setenv("JAVMEM_SOURCES_FILE", str(MAIL_FIXTURES / "sources.yaml"))
-    assert main(args) == 0
-    [packet] = (tmp_path / "out" / "mail-sales-a").glob("*.md")
-    [body] = parse_packet(packet.read_bytes(), filename=packet.name).attachments
-    assert body.text == "full"
-
-
 def test_a_broken_dependency_of_pdfminer_also_counts_as_cannot_start(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """审阅第 6 条：起不来的检查只导了 pdfminer.pdfparser；pdfminer.pdfdocument 一导入就要 cryptography，
     它坏了（Windows 上常见的“DLL load failed”）照样过了检查，每个 PDF 又悄悄成了 unreadable。"""
@@ -133,39 +94,6 @@ def test_a_broken_dependency_of_pdfminer_also_counts_as_cannot_start(tmp_path: P
     monkeypatch.syspath_prepend(str(root))
     with pytest.raises(reader.PdfUnavailable):
         read(PLAIN, "application/pdf")
-
-
-# ---------- D79 第 12 条：一封信里有一个 PDF 超时，后面的不再读 ----------
-
-
-def test_after_one_pdf_of_a_mail_times_out_its_other_pdfs_are_not_read(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(reader, "PDF_SECONDS", 1)
-    launched: list[int] = []
-    real = reader.run_child  # 起读附件的子进程都走它（U3：Windows 上起来以后放进作业对象限内存）
-
-    def counting(*args: object, **kwargs: object) -> subprocess.CompletedProcess:
-        launched.append(1)
-        return real(*args, **kwargs)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(reader, "run_child", counting)
-    slow = make_fanout_pdf(30)
-    first = mail(tmp_path / "in" / "a.eml", "slow-0001", [("a.pdf", slow), ("b.pdf", slow), ("c.pdf", slow), ("note.txt", "备注".encode())])
-    second = mail(tmp_path / "in" / "b.eml", "fine-0001", [("quote.pdf", PLAIN)], minute=20)
-    started = time.monotonic()
-    report = imported(tmp_path, first, second)
-    assert len(launched) == 2  # 第 1 封只读了第一个 PDF，第 2 封照读
-    assert time.monotonic() - started < 20
-    assert report.attachments == {"none:timeout": 3, "full": 2}
-    assert report.notes.get(NOTE_PDF_SKIPPED) == 1
-    [packet] = (tmp_path / "out" / "mail-sales-a").glob("*.md")
-    found = {body.name: (body.text, body.reason) for body in parse_packet(packet.read_bytes(), filename=packet.name).attachments}
-    assert found == {
-        "a.pdf": ("none", "timeout"),
-        "b.pdf": ("none", "timeout"),
-        "c.pdf": ("none", "timeout"),
-        "note.txt": ("full", None),
-        "quote.pdf": ("full", None),
-    }
 
 
 # ---------- D79 第 15 条：子进程自己设时限 ----------

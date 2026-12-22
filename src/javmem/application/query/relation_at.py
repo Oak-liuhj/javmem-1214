@@ -122,6 +122,8 @@ def _answer_relation_at(view: LedgerView, request: _RelationAtRequest, out: dict
         if match is not None:
             hits.append((0 if match == "certain" else 1, -bounds.start[0], row["relation_id"], row, match))
             continue
+        if view.never_began(row):
+            continue  # 没开始过的，不拿来当前后最近的一条
         if bounds.start[0] >= request.at_end:
             if after is None or (bounds.start[0], row["relation_id"]) < (after[0], after[1]):
                 after = (bounds.start[0], row["relation_id"], row)

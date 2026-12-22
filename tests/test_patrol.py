@@ -525,3 +525,14 @@ def test_cli_init_makes_source_directories(world: World, capsys: pytest.CaptureF
     assert (data / "inbox-test" / "trial-bot" / ".tmp").is_dir()
     assert not (data / "inbox" / "trial-bot").exists()
     assert (data / "failed" / "trial-bot").is_dir()
+
+
+def test_status_files_nested_too_deep_are_reported_unreadable_not_raised(world: World) -> None:
+    """提速七审阅 低 4：备份、推第二份的记录（logs/backup-status.json、offsite-status.json）套得太深，原来抛 RecursionError，整个巡检
+    起不来、别的几十样一起没看。现在跟写坏了的一样，各报一条读不了。"""
+    logs = world.settings.logs_dir
+    logs.mkdir(parents=True, exist_ok=True)
+    for name in ("backup-status.json", "offsite-status.json"):
+        (logs / name).write_text("[" * 5000 + "]" * 5000, encoding="utf-8")
+    found = [item for item in run_patrol(world.settings) if item.kind in ("backup_stale", "offsite_stale")]
+    assert sorted((item.kind, "读不了" in item.message) for item in found) == [("backup_stale", True), ("offsite_stale", True)]

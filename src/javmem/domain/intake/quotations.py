@@ -24,3 +24,7 @@ def copy_key(text: str) -> str | None:
     if len(form) < COPY_MIN_CHARS:
         return None
     return hashlib.sha256(f"javmem-copy\n{form}".encode("utf-8")).hexdigest()
+
+
+# 跨来源迁移的批注也按撤回处理，避免附件重新入账。
+MOVED_CAUSE = "moved"

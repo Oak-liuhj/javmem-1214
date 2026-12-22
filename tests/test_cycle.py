@@ -330,8 +330,17 @@ def test_bad_arguments_change_nothing(world: World, at_now: Settings, changes: d
     assert not (world.data / ".cycle.lock").exists()
 
 
+def one_at_a_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """提示词是一次只抽一个包的那种（extract.PRE_R_PROMPTS）。真有的两版（l3-v22、v23）在额外那一份里（D314 ③）：拿 l3-v20 顶上，
+    只测一轮的循环，不靠那一半。"""
+    from javmem.application.extraction import extract
+
+    monkeypatch.setenv("JAVMEM_L3_PROMPT", "l3-v20")
+    monkeypatch.setattr(extract, "PRE_R_PROMPTS", frozenset({"l3-v20"}))
+
+
 def test_one_packet_at_a_time_prompt_loops(at_now: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("JAVMEM_L3_PROMPT", "l3-v22")
+    one_at_a_time(monkeypatch)
     left = iter([(3, 0), (2, 0), (1, 0), (0, 0), (0, 0)])
     monkeypatch.setattr(cycle, "backlog_packets", lambda settings, library: next(left, (0, 0)))
     stages = Stages(extract=(0, ok_extract()), write=(0, ok_write()))
@@ -340,7 +349,7 @@ def test_one_packet_at_a_time_prompt_loops(at_now: Settings, monkeypatch: pytest
 
 
 def test_one_packet_loop_stops_when_nothing_moves(at_now: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("JAVMEM_L3_PROMPT", "l3-v22")
+    one_at_a_time(monkeypatch)
     monkeypatch.setattr(cycle, "backlog_packets", lambda settings, library: (2, 0))
     stages = Stages(extract=(0, ok_extract()), write=(0, ok_write()))
     assert run(at_now, stages)[0] == 0

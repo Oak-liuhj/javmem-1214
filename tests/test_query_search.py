@@ -109,9 +109,9 @@ def test_time_filters_follow_the_valid_range_of_relations(qworld: World) -> None
 
 def test_filters_are_applied_before_the_candidate_cap(qworld: World, monkeypatch: pytest.MonkeyPatch) -> None:
     """审阅第 7 条：先取前 N 条候选、再在 Python 里按时间、对上几个词筛，后面对得上的就悄悄丢了。上限调到 1 来试。"""
-    from javmem.application.query import search as memory
+    from javmem.application.query import search as search_module
 
-    monkeypatch.setattr(memory, "MAX_CANDIDATES", 1)
+    monkeypatch.setattr(search_module, "MAX_CANDIDATES", 1)
     october = search(qworld, query="越南那批订单最近怎么样", limit=50, time_from="2026-10-01", time_to="2026-10-31")
     assert contents(october) == ["越南那批订单的定金到账"]  # 最早的那一条，按时间筛时一次多取
     both = search(qworld, query="定金 到账")
@@ -152,10 +152,10 @@ def test_hidden_names_do_not_push_visible_facts_out_of_the_ledger_pool(
     """没认出实体时，账本视图按原样的字对上一半的词、最近有人说的先拿上限那么多条，再换掉看不到的叫法数词。舱位那两条
     更新，原样的字里有“李明”：拿“李明”问，它们先占了名额、换掉以后又对不上，报关那几条就进不来了，和拿一个没有的名字
     问不一样（看不到的改变了看得到的名次和条数）。上限调小来试；按时间筛时的上限是 MAX_SCAN。"""
-    from javmem.application.query import search as memory
+    from javmem.application.query import search as search_module
 
     world = customs_world(world)
-    monkeypatch.setattr(memory, "MAX_SCAN" if dated else "MAX_CANDIDATES", cap)
+    monkeypatch.setattr(search_module, "MAX_SCAN" if dated else "MAX_CANDIDATES", cap)
     extra = {"time_from": "2026-10-01"} if dated else {}
 
     def ask(query: str) -> tuple[object, list[str], object]:
@@ -170,15 +170,15 @@ def test_hidden_names_do_not_push_visible_facts_out_of_the_ledger_pool(
 def test_the_ledger_pool_takes_at_most_max_pages(world: World, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
     """往下取有个头（MAX_PAGES 页）：一页一条、最多两页，两页都是带着“李明”的，报关那几条就够不着了（和 J5.4 全文那一路
     一样，取到头还不够的少几条），标准错误记一行，不带问话。"""
-    from javmem.application.query import search as memory
+    from javmem.application.query import search as search_module
 
     world = customs_world(world)
-    monkeypatch.setattr(memory, "MAX_CANDIDATES", 1)
-    monkeypatch.setattr(memory, "MAX_PAGES", 2)
+    monkeypatch.setattr(search_module, "MAX_CANDIDATES", 1)
+    monkeypatch.setattr(search_module, "MAX_PAGES", 2)
     assert search(world, query="李明 报关", limit=50)["answered_from"] == "raw"
     err = capsys.readouterr().err
     assert "取到 2 页还不够" in err and "李明" not in err and "报关" not in err
-    monkeypatch.setattr(memory, "MAX_PAGES", 3)
+    monkeypatch.setattr(search_module, "MAX_PAGES", 3)
     assert contents(search(world, query="李明 报关", limit=50)) == ["小李说报关行换了"]
 
 
@@ -186,10 +186,10 @@ def test_the_ledger_pool_takes_at_most_max_pages(world: World, monkeypatch: pyte
 def test_with_a_time_range_facts_out_of_it_still_take_their_places(world: World, monkeypatch: pytest.MonkeyPatch, cap: int) -> None:
     """按时间筛时名额照旧是“要看的条数”：时间段对不上的也占（和以前一样），只靠看不到的叫法对上的不占（审阅低第 3 条：
     原来的测试时间段都对得上）。到 11 月 2 日（只写日期的那一整天都算）只有报关那四条里最早的两条。"""
-    from javmem.application.query import search as memory
+    from javmem.application.query import search as search_module
 
     world = customs_world(world)
-    monkeypatch.setattr(memory, "MAX_SCAN", cap)
+    monkeypatch.setattr(search_module, "MAX_SCAN", cap)
 
     def ask(query: str) -> tuple[object, list[str], object]:
         answer = search(world, query=query, limit=50, time_to="2026-11-02")
@@ -374,7 +374,7 @@ def test_first_version_groups_need_visible_evidence_too(world: World, tmp_path) 
 
 def test_the_dictionary_is_one_per_identity(qworld: World) -> None:
     """词典只看身份：入参 partitions 只筛结果，不改词典（一个身份一份，分词器照身份记在进程里）；别名照身份看得到的放。"""
-    from javmem.application.query.search import search_dictionary
+    from javmem.application.query.search import search_dictionary as _dictionary
     from javmem.application.query.view import LedgerView
     from javmem.domain.governance.access import load_identity
     from javmem.infrastructure.storage.ledger import connect_readonly
@@ -385,7 +385,7 @@ def test_the_dictionary_is_one_per_identity(qworld: World) -> None:
         conn = connect_readonly(settings.library(identity.env).db_path)
         try:
             conn.execute("BEGIN")
-            return search_dictionary(LedgerView(conn, identity, settings, as_of=settings.now(), partitions=partitions))
+            return _dictionary(LedgerView(conn, identity, settings, as_of=settings.now(), partitions=partitions))
         finally:
             conn.close()
 

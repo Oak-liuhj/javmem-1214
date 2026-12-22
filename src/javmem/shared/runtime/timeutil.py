@@ -45,3 +45,29 @@ def epoch(moment: datetime) -> int:
 def local_timestamp() -> str:
     """按本机时区记录含偏移量的写入时间，业务排序仍使用 epoch。"""
     return iso(datetime.now(timezone.utc).astimezone())
+
+
+def safe_date(year: int, month: int, day: int | None):
+    """返回合法日期；输入超出日历范围时返回 None。"""
+    from datetime import date
+
+    try:
+        return date(year, month, day) if day is not None else None
+    except (ValueError, OverflowError):
+        return None
+
+
+def add_days(day, days: int):
+    """按天偏移，超出日期范围时返回 None。"""
+    from datetime import timedelta
+
+    try:
+        return day + timedelta(days=days)
+    except OverflowError:
+        return None
+
+
+def add_months(year: int, month: int, delta: int) -> tuple[int, int]:
+    """按月偏移，返回新的年和月。"""
+    index = year * 12 + month - 1 + delta
+    return index // 12, index % 12 + 1

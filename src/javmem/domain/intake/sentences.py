@@ -67,6 +67,13 @@ class Sentence:
     subject: str | None = None
 
 
+def sentence_order(sentence_id: str) -> tuple[object, ...]:
+    """照句子编号（包号#小节.行.句）排先后的键：小节、行、句按数比，第 10 行在第 9 行后面。不是数的（attachment、邮件头的
+    字段名）排在数后面，按字比。"""
+    packet, _, place = sentence_id.partition("#")
+    return (packet, *((0, int(part), "") if part.isdecimal() else (1, 0, part) for part in place.split(".")))
+
+
 def split_sentences(line: str) -> list[str]:
     """切一行。标点跟着前面那句，首尾的空白去掉，空的不要。"""
     parts = []

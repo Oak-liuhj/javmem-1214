@@ -9,7 +9,7 @@
 
 - **别名表只用来找：** L5 按名字对齐实体时，同一组的名字互相算数（名字找不到实体、别名也找不到时，按同组的别的名字找）；
   不写进账本的别名表，账本里的别名都要有原文的出处。
-- **词典：** words 加上别名表里的名字，问话切词（`javmem.domain.language.segment`）时当一个词。查询接口照身份切（`words_for`）：只放
+- **词典：** words 加上别名表里的名字，问话切词（`javmem.zh.segment`）时当一个词。查询接口照身份切（`words_for`）：只放
   名字规矩题 1 下这个身份看得到的配置里的名字（第二版里它算数的那些组的标准名、Bot 名单的标准名），别的写法要有看得到的
   出处，由查询那一边从账本的别名里加；words 照放，和看不到的名字写法一样的除外；第一版的组都不放。
 
@@ -32,11 +32,11 @@
       - {type: 人, names: [甲, 乙]}
     words: [人名]
 
-- **组里的名字一律对到标准名算出来的编号**（L5，javmem.application.extraction.write），实体的标准名就是组里第一个名字，和写的先后无关。
+- **组里的名字一律对到标准名算出来的编号**（L5，javmem.pipeline.write），实体的标准名就是组里第一个名字，和写的先后无关。
   名字是组里的一个，或者按斜杠、竖线、括号拆开以后每一段都是这一组的，才算这一组的。
 - **同一类型里一个写法只能在一组**（from_types 也算那一类型）；Bot 名单、不建实体的名字不能在组里；“不是同一个”的两个
   名字不能在同一组。对不上的报配置错误，什么都不动，等人改。
-- 别名表旁边的合并记录（合并工具写的，见 javmem.application.governance.entities）也是别名表的一部分，读的时候接在人写的这份后面。
+- 别名表旁边的合并记录（合并工具写的，见 javmem.entities）也是别名表的一部分，读的时候接在人写的这份后面。
 - 写错了报配置错误，消息里不带名字（只说第几组、第几条）。没配就是空的。
 """
 
@@ -46,6 +46,8 @@ import hashlib
 import json
 import os
 import re
+import threading
+from collections import OrderedDict
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -55,14 +57,14 @@ import yaml
 from javmem.shared.runtime.config import ConfigError
 from javmem.shared.runtime.yamlio import load_yaml
 
-GROUPS_VERSION = 2
-_MIN_GROUP_NAMES = 2
-
+BOT_SCHEMA_VERSION = 2
+MIN_ALIASES = 2
 
 ENTITY_TYPES = ("人", "公司或机构", "项目", "订单或合同", "地点", "资产")  # 和 L3 的一样（extract.ENTITY_TYPES）
 BOT = "Bot"  # 第七类实体（D13）：L3 现在的提示词还给不出这一类，名单里的写法 L5 改成它
 LEDGER_TYPES = (*ENTITY_TYPES, BOT)  # 账本里实体的类型
 FORMAT_V2 = "javmem-lexicon/2"
+GROUPS_VERSION = 2
 _PARTITION = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*", re.ASCII)
 _PIECES = re.compile(r"\s*[/／|｜]\s*|[()（）]")  # 名字里拼在一起的几个叫法：斜杠、竖线、括号
 _PARENS = re.compile(r"[(（][^()（）]*[)）]")
@@ -175,12 +177,12 @@ class Lexicon:
     def group_of(self, name: str, entity_type: str, partitions: Collection[str]) -> AliasGroup | None:
         """L3 给的名字对到哪一组（第二版才有）：名字是组里的一个，或者按斜杠、竖线、括号拆开以后每一段都是这一组的；
         L3 给的类型是组的类型或者 from_types；窗口的分区都在这一组算数的分区里。"""
-        if self.version < GROUPS_VERSION:
+        if self.version < BOT_SCHEMA_VERSION:
             return None
         found = self.group_by_key(_name_key(name), entity_type)
         if found is None:
             keys = [key for key in (_name_key(piece) for piece in _PIECES.split(name)) if key]
-            if len(keys) >= _MIN_GROUP_NAMES:
+            if len(keys) >= MIN_ALIASES:
                 every = {self._groups.get((entity_type, key)) for key in keys}
                 if len(every) == 1 and None not in every:
                     found = self.groups[every.pop()]  # type: ignore[index]
@@ -194,7 +196,7 @@ class Lexicon:
     def bot_of(self, name: str, mention: str, entity_type: str, speakers: Iterable[str]) -> BotEntry | None:
         """L3 给的名字是不是名单里的 Bot（第二版才有）。名单里的写法 L3 给什么类型都算；plain 的写法只在 L3 标成 Bot、
         或者窗口里这个 Bot 就是说话人时才算。名字对不上的，写法（mention）不是 plain 的也算。"""
-        if self.version < GROUPS_VERSION or not self.bots:
+        if self.version < BOT_SCHEMA_VERSION or not self.bots:
             return None
         speaker_keys = {_name_key(speaker) for speaker in speakers}
         for text, plain_ok in ((name, True), (mention, False)):
@@ -213,7 +215,7 @@ class Lexicon:
     def not_entity(self, name: str) -> bool:
         """不建实体的名字（第二版才有）：比对写法一样的，去掉括号里的说明以后一样的；path_like 的话，像文件路径、
         带扩展名的文件名的（组里、Bot 名单里写了的让路）。"""
-        if self.version < GROUPS_VERSION:
+        if self.version < BOT_SCHEMA_VERSION:
             return False
         key = _name_key(name)
         if key in self._not or _name_key(_PARENS.sub(" ", name)) in self._not:
@@ -246,7 +248,7 @@ class Lexicon:
         这里不放：不然一个它看不到的名字在不在别名表里，切出来不一样、答的跟着变，就能试出别名表里有没有它。words 那一项没有
         分区，照放，和这些不放的名字比对写法一样的除外。第一版的组不算主人配置里写的名字（规矩题 1 只认第二版），都不放。"""
         shown: list[str] = []
-        if self.version >= GROUPS_VERSION:
+        if self.version >= BOT_SCHEMA_VERSION:
             shown += [group.standard for group in self.groups if self.group_seen_by(group, partitions)]
             shown += [bot.standard for bot in self.bots]
             named = [
@@ -265,7 +267,7 @@ class Lexicon:
         body = {
             "version": self.version,
             "aliases": [[group_type, list(names)] for group_type, names in self.aliases]
-            if self.version < GROUPS_VERSION
+            if self.version < MIN_ALIASES
             else [],
             "groups": [
                 [g.type, list(g.names), list(g.where) if g.where is not None else None, list(g.from_types)]
@@ -329,7 +331,7 @@ def _v1(data: Mapping[str, object]) -> Lexicon:
         if group["type"] not in ENTITY_TYPES:
             raise ConfigError(f"别名表的第 {number} 组的类型要是 {'、'.join(ENTITY_TYPES)} 之一")
         names = _names(group["names"], f"第 {number} 组的 names")
-        if len(names) < _MIN_GROUP_NAMES:
+        if len(names) < MIN_ALIASES:
             raise ConfigError(f"别名表的第 {number} 组至少要有两个名字")
         groups.append((group["type"], names))
     words = _names(data.get("words") or [], "words")
@@ -387,7 +389,7 @@ def _parse_apart(value: object) -> list[Apart]:
         if not isinstance(item, dict) or set(item) != {"type", "names"} or item["type"] not in ENTITY_TYPES:
             raise ConfigError(f"别名表的{where}要写成 {{type: 类型, names: [名字, 名字]}}")
         names = _dedupe(_names(item["names"], f"{where}的 names"))
-        if len(names) < _MIN_GROUP_NAMES:
+        if len(names) < MIN_ALIASES:
             raise ConfigError(f"别名表的{where}至少要有两个名字")
         found.append(Apart(item["type"], names, where))
     return found
@@ -511,7 +513,47 @@ def load_lexicon(path: Path | None) -> Lexicon:
     return _v2(data, records)
 
 
-# ---------- 合并记录（合并工具写的，javmem.application.governance.entities，J3.6） ----------
+# ---------- 查询留着读好的别名表（H3.23 第四段） ----------
+
+KEEP_LEXICONS = 4  # 一个程序里留几份（一般只有一份别名表）
+_KEPT: OrderedDict[tuple[str, str, str], Lexicon] = OrderedDict()
+_KEPT_LOCK = threading.Lock()
+
+
+def lexicon_fingerprint(path: Path) -> tuple[str, str, str] | None:
+    """别名表和旁边的合并记录现在的内容指纹（路径、两个 sha256；没有合并记录的算空的）。读不了回 None。"""
+    try:
+        text = path.read_bytes()
+        merges = merges_path(path)
+        records = merges.read_bytes() if merges.exists() else b""
+    except OSError:
+        return None
+    return str(path), hashlib.sha256(text).hexdigest(), hashlib.sha256(records).hexdigest()
+
+
+def load_lexicon_kept(path: Path | None) -> Lexicon:
+    """同 load_lexicon，只是别名表、旁边的合并记录一个字节都没变时，回上一回读好的那一份：查询每问一句都要它，常开的程序里
+    省得每回重新解析。认的是内容的指纹，不是改动时刻：大小一样、改动时刻摆回原样的改法也认得出（tests/test_speed_query_net.py）。
+    读的时候文件正在被改（读前、读后指纹不一样）的那一份不留；读不了、写错了照 load_lexicon 报，也不留。"""
+    if path is None:
+        return EMPTY
+    before = lexicon_fingerprint(path)
+    if before is not None:
+        with _KEPT_LOCK:
+            kept = _KEPT.get(before)
+            if kept is not None:
+                _KEPT.move_to_end(before)
+                return kept
+    lexicon = load_lexicon(path)
+    if before is not None and lexicon_fingerprint(path) == before:
+        with _KEPT_LOCK:
+            _KEPT[before] = lexicon
+            while len(_KEPT) > KEEP_LEXICONS:
+                _KEPT.popitem(last=False)
+    return lexicon
+
+
+# ---------- 合并记录（合并工具写的，javmem.entities，J3.6） ----------
 #
 # 别名表旁边一个只追加的文件（lexicon.yaml 旁边的 lexicon.merges.jsonl），一行一条，只有编号、名字、时间，不带原话：
 #   merge：这几个名字是同一个（type、standard 标准名、names、where、from_types，另记 old_ids、new_id、proposal 备查）

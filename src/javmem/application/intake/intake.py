@@ -22,17 +22,14 @@ from pathlib import Path
 
 from javmem.domain.governance.redaction import RedactionPattern, load_patterns, scan_types
 from javmem.domain.intake.packet import Packet, Rejected, content_hash, parse_packet, validate_packet
-from javmem.domain.intake.packet.errors import BAD_HEADER, UNKNOWN_SOURCE
+from javmem.domain.intake.packet.errors import BAD_HEADER, OUTWARD_UNLISTED, UNKNOWN_SOURCE
+from javmem.domain.intake.packet.model import PacketHeader
 from javmem.domain.intake.sources import Registry, load_registry
+from javmem.infrastructure.operations.filelock import held
 from javmem.infrastructure.storage.ledger import open_ledger, transaction
 from javmem.infrastructure.storage.raw_index import replace_packet_sentences
-from javmem.shared.runtime.config import Library, Settings
+from javmem.shared.runtime.config import ConfigError, Library, Settings
 from javmem.shared.runtime.timeutil import epoch, iso
-
-if os.name == "nt":
-    import msvcrt
-else:
-    import fcntl
 
 UNKNOWN_DIR = "_unknown"
 SKIPPED_DIR = "skipped"
@@ -82,23 +79,8 @@ class IntakeReport:
 def intake_lock(data_dir: Path) -> Iterator[None]:
     """同一时间只有一个收件在跑。锁跟着进程走，进程死了系统会放开，不会卡死。"""
     data_dir.mkdir(parents=True, exist_ok=True)
-    with open(data_dir / ".intake.lock", "a+b") as handle:
-        try:
-            if os.name == "nt":
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            raise IntakeBusy("已经有一个收件在跑") from None
-        try:
-            yield
-        finally:
-            if os.name == "nt":
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:
-                fcntl.flock(handle, fcntl.LOCK_UN)
+    with held(data_dir / ".intake.lock", IntakeBusy("已经有一个收件在跑")):
+        yield
 
 
 def _numbered(stem: str, suffix: str, number: int) -> str:
@@ -178,11 +160,17 @@ class _LibraryIntake:
         registry: Registry,
         patterns: list[RedactionPattern],
         report: IntakeReport,
+        *,
+        outward_rebuild: bool = False,
     ) -> None:
         self.settings = settings
         self.library = library
         self.conn = conn
         self.registry = registry
+        # 整本重建的收件（javmem rebuild 明给 intake --outward-rebuild）：放出来源的包照归档收。不看环境变量：从用户的环境带进来的
+        # 会让平常的收件也收冒名包（复审 5-2）
+        self.outward_rebuild = outward_rebuild
+        self._bot_names: frozenset[str] | None = None  # 用到才读：别的 Bot 的名字（D343）
         self.patterns = patterns
         self.report = report
         self.data_dir = settings.require_data_dir()
@@ -270,6 +258,16 @@ class _LibraryIntake:
             return
 
         header = packet.header
+        if not self._outward_listed(header, packet.content_hash):
+            self._reject(
+                path,
+                directory,
+                Rejected(
+                    OUTWARD_UNLISTED, "明说才放的来源只收 javmem outward 自己投的包：放出清单里等着收的那一个、第 1 版"
+                ),
+                raw,
+            )
+            return
         pending = self.conn.execute(
             "SELECT 1 FROM packets WHERE packet_id = ? AND state = 'registered'", (header.packet_id,)
         ).fetchone()
@@ -314,6 +312,26 @@ class _LibraryIntake:
                 return
 
         self._accept(path, packet, replacing=current is not None)
+
+    def _outward_listed(self, header: PacketHeader, digest: str | None) -> bool:
+        """不是明说才放的来源的都算。是的：只收第 1 版、放出清单里等着收的这个包号、指纹跟 javmem 分号时记下的一样（javmem outward
+        自己出的那一份，投完当场收）；整本重建的收件（javmem rebuild 给 intake --outward-rebuild）照归档收，放出清单导回以后每一轮
+        照指纹核。"""
+        source = self.registry.sources.get(header.source)
+        if source is None or not source.outward:
+            return True
+        if header.revision != 1:
+            return False
+        if self.outward_rebuild:
+            return True
+        return (
+            digest is not None
+            and self.conn.execute(
+                "SELECT 1 FROM outward_releases WHERE packet_id = ? AND packet_hash = ? AND state = 'pending' AND undo_ref IS NULL",
+                (header.packet_id, digest),
+            ).fetchone()
+            is not None
+        )
 
     def _reject_by_position(self, path: Path, detail: str) -> None:
         self._reject(path, UNKNOWN_DIR, Rejected(UNKNOWN_SOURCE, detail))
@@ -383,8 +401,11 @@ class _LibraryIntake:
     def _register(self, path: Path, packet: Packet) -> None:
         header = packet.header
         now = self._now()
-        # 现在没有本地模型，private 的只进原文层，不抽取。排队的从收到这一刻起算（queued_at，迁移 0029）
-        extraction = "skipped" if header.privacy == "private" else "queued"
+        # 现在没有本地模型，private 的只进原文层，不抽取。点名共享的小包（来源登记 share: true，H3.4）也只进原文层：
+        # 说法由 javmem share 照主人点头的那一份写，不送模型。排队的从收到这一刻起算（queued_at，迁移 0029）
+        source = self.registry.sources.get(header.source)
+        shared = source is not None and source.share
+        extraction = "skipped" if header.privacy == "private" or shared else "queued"
         self.conn.execute(
             "INSERT INTO packets (packet_id, revision, source, env, framework, channel, mailbox, kind, created_at,"
             " covers_from, covers_to, covers_from_epoch, covers_to_epoch, partitions, sensitive, privacy, entities,"
@@ -516,13 +537,17 @@ class _LibraryIntake:
             current = self._current_row(packet_id)
             if current is not None:
                 self._retire(current, archived, now)
-            replace_packet_sentences(self.conn, packet)
-            # 新来的这一版里，复述、引用撤回内容的句子也标上撤回（指纹只认得出原来那一句）
-            from javmem.application.governance.withdraw import (
-                mark_on_arrival,  # 撤回那边引用收件这边的东西，放这里免得互相引用
-            )
+            # 新来的这一版里，复述、引用撤回内容的句子也标上撤回（指纹只认得出原来那一句）；Bot 又原样说了撤回过的话的挡住（D343）
+            from javmem.application.governance import repeats  # 撤回那边引用收件这边的东西，放这里免得互相引用
+            from javmem.application.governance.withdraw import mark_on_arrival
 
-            mark_on_arrival(self.conn, packet, now)
+            if self._bot_names is None:
+                self._bot_names = repeats.bot_names(self.settings)
+            if current is not None:
+                repeats.remember(self.conn, self._bot_names)  # 旧版本的原文句换掉以前，撤回过的先记下指纹
+                repeats.leaving(self.conn, packet, self._bot_names, now)
+            replace_packet_sentences(self.conn, packet)
+            mark_on_arrival(self.conn, packet, now, self._bot_names)
             for warning in packet.warnings:
                 add_warning(
                     self.conn,
@@ -538,6 +563,12 @@ class _LibraryIntake:
                 "UPDATE packets SET state = 'current', indexed_at = ? WHERE packet_id = ? AND revision = ?",
                 (now, packet_id, revision),
             )
+            if current is not None:
+                from javmem.application.extraction.write import (
+                    follow_packet,  # 处理线引用收件这边的东西，放这里免得互相引用
+                )
+
+                follow_packet(self.conn, packet_id)  # 冻结的事实：新的一版收窄了，可见范围跟着收（D340）
 
     def _retire(self, old: sqlite3.Row, archived: Path, now: str) -> None:
         """旧版本让位：留档的路径写回登记，它的警告不再提醒，派生的东西清掉。"""
@@ -640,10 +671,66 @@ def reconcile_library(settings: Settings, library: Library, conn: sqlite3.Connec
     return report
 
 
-def run_intake(settings: Settings) -> IntakeReport:
+def ingest_one(settings: Settings, library: Library, conn: sqlite3.Connection, path: Path) -> IntakeReport:
+    """收一个包：点名共享（H3.4，javmem.share）投进自己来源目录的那一个小包，当场收进来。和收件扫到这个文件时一样做
+    （校验、去重、登记、归档、收尾，不合格的照样进 failed/）。调用方要先拿收件锁（intake_lock）、对过账。"""
+    report = IntakeReport()
+    worker = _LibraryIntake(
+        settings, library, conn, load_registry(settings.sources_file), load_patterns(settings.redaction_file), report
+    )
+    worker._guarded(path, worker._process_file)
+    return report
+
+
+def _rebuilding(data_dir: Path) -> bool:
+    """这个数据目录是不是整本重建正在收包的新目录：rebuild 自己写的 rebuild/state.json 在、样子对、还没建完，而且还有库没做完
+    收包那一步。认的是重建自己的进度，不是账本里有没有包（重建一轮一轮收，第 2 轮起账本里就有包了）。"""
+    from javmem.application.operations.rebuild import STATE_DIR, STATE_FILE, STATE_FORMAT
+
+    try:
+        state = json.loads((data_dir / STATE_DIR / STATE_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    if not isinstance(state, dict) or state.get("format") != STATE_FORMAT or state.get("finished"):
+        return False
+    libraries = state.get("libraries")
+    if not isinstance(libraries, dict):
+        return False
+    return any(
+        isinstance(one, dict) and isinstance(one.get("done"), list) and "packets" not in one["done"]
+        for one in libraries.values()
+    )
+
+
+def _refuse_outward_rebuild_on_a_live_ledger(settings: Settings) -> None:
+    """--outward-rebuild 两道都过才开，不然一个文件都不动、报设置不对：
+    - 这是整本重建正在收包的新目录（_rebuilding：rebuild 自己写的进度；deploy2 12-20：正在用的库放出清单 0 行时，只看清单拦不住）；
+    - 账本里还没有放出清单（v0.12.1 复审第 8 条）。
+    同一个 Windows 账号上能写数据目录的照样能伪造 rebuild/state.json：跟 H3.5 一个级别，不另防；真有冒名包进来，下一轮放出照指纹
+    撤回、巡检报。"""
+    if not _rebuilding(settings.require_data_dir()):
+        raise ConfigError(
+            "--outward-rebuild 只给整本重建正在收包的新数据目录用（这里没有 rebuild/state.json、读不了，或者已经建完、"
+            "收包那一步做完了）：平常收件别用它"
+        )
+    for library in settings.libraries():
+        if not library.db_path.exists():
+            continue
+        conn = open_ledger(library)
+        try:
+            live = conn.execute("SELECT 1 FROM outward_releases LIMIT 1").fetchone() is not None
+        finally:
+            conn.close()
+        if live:
+            raise ConfigError(
+                f"[{library.name}] 这本账已经有放出清单：--outward-rebuild 只给整本重建的新账本用，平常收件别用它"
+            )
+
+
+def run_intake(settings: Settings, *, outward_rebuild: bool = False) -> IntakeReport:
     """跑一遍收件：先对账，再扫目录，正式库和测试库各一遍。
 
-    配置有问题在这里就报错，一个文件都不动。
+    配置有问题在这里就报错，一个文件都不动。outward_rebuild 只有整本重建给（intake --outward-rebuild）：放出来源的包照归档收。
     """
     data_dir = settings.require_data_dir()
     registry = load_registry(settings.sources_file)
@@ -651,10 +738,14 @@ def run_intake(settings: Settings) -> IntakeReport:
 
     report = IntakeReport()
     with intake_lock(data_dir):
+        if outward_rebuild:
+            _refuse_outward_rebuild_on_a_live_ledger(settings)
         for library in settings.libraries():
             conn = open_ledger(library)
             try:
-                worker = _LibraryIntake(settings, library, conn, registry, patterns, report)
+                worker = _LibraryIntake(
+                    settings, library, conn, registry, patterns, report, outward_rebuild=outward_rebuild
+                )
                 worker.mark_started()
                 worker.reconcile()
                 worker.scan()

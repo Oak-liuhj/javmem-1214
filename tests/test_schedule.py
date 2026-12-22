@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+from collections.abc import Iterator
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -17,7 +18,6 @@ import pytest
 from helpers import SHANGHAI, World
 
 from javmem.application.operations.schedule import runlog
-from javmem.application.operations.schedule.cron import BEGIN, END, crontab_lines
 from javmem.application.operations.schedule.plan import EXAMPLE, parse_plan
 from javmem.application.operations.schedule.status import gather
 from javmem.application.operations.schedule.windows import (
@@ -33,6 +33,7 @@ from javmem.application.operations.schedule.windows import (
     real_powershell,
     task_xml,
 )
+from javmem.interfaces.commands import cli
 from javmem.interfaces.operations import quiet
 from javmem.interfaces.operations import schedule_cli as schedule_cli
 from javmem.shared.runtime.config import ConfigError, Settings
@@ -160,7 +161,7 @@ def install(settings: Settings, path: Path, scheduler: object, *flags: str, plat
 
 def test_example_is_valid_yaml_with_every_task() -> None:
     found = load_yaml(EXAMPLE)
-    assert set(found["tasks"]) == {"round", "remind", "patrol", "backup", "versions", "graph-up"}
+    assert set(found["tasks"]) == {"round", "remind", "patrol", "backup", "versions", "graph-up", "query-service"}
     assert found["tasks"]["round"]["budget"] == 300000
     assert found["folder"] == "\\javmem\\"
 
@@ -277,6 +278,18 @@ def test_task_xml_runs_as_the_user_without_password(files: dict[str, Path]) -> N
                                                        NS) is not None
 
 
+def test_backup_and_round_run_at_normal_priority(files: dict[str, Path]) -> None:
+    """备份、一轮写 4（处理器、读写盘、内存都和手动跑一样），别的照旧 7（后台）。7 读写盘排在别人后面：备份拿着锁从盘上读，
+    会慢好几倍（12-12 在编的库上量过：16 秒对 3.5 秒）。"""
+    plan = parse_plan(plan_text(files))
+    now = datetime(2031, 3, 4, 22, 0)
+    found = {}
+    for task in plan.tasks:
+        xml = task_xml(task, user=USER, execute="x", arguments="", workdir="w", now=now)
+        found[task.name] = ET.fromstring(xml.encode("utf-16")).findtext("t:Settings/t:Priority", None, NS)
+    assert found == {"round": "4", "remind": "7", "patrol": "7", "backup": "4", "versions": "7", "graph-up": "7"}
+
+
 def test_action_runs_launcher_without_window(files: dict[str, Path], tmp_path: Path) -> None:
     plan = parse_plan(plan_text(files))
     args = schedule_cli.run_args(plan.tasks[0], plan, tmp_path / "logs" / "schedule")
@@ -375,7 +388,7 @@ def test_secret_in_command_line_is_refused(world: World, tmp_path: Path, files: 
     assert fake.created == []
 
 
-def test_xml_dir_and_posix_print(world: World, tmp_path: Path, files: dict[str, Path], fixed: Path) -> None:
+def test_xml_dir(world: World, tmp_path: Path, files: dict[str, Path], fixed: Path) -> None:
     fake = FakeScheduler()
     args = argparse.Namespace(schedule_command="install", file=str(write_plan(tmp_path, plan_text(files))), yes=False,
                               check=False, xml_dir=str(tmp_path / "xml"))
@@ -383,20 +396,6 @@ def test_xml_dir_and_posix_print(world: World, tmp_path: Path, files: dict[str, 
     written = sorted(path.name for path in (tmp_path / "xml").iterdir())
     assert written == sorted(f"{name}.xml" for name in ("round", "remind", "patrol", "backup", "versions", "graph-up"))
     assert (tmp_path / "xml" / "round.xml").read_bytes()[:2] in (b"\xff\xfe", b"\xfe\xff")
-    code, said = install(world.settings, write_plan(tmp_path, plan_text(files)), None, platform="posix")
-    assert code == 0 and BEGIN in said and END in said
-    assert any(line.startswith("30 6 * * * ") for line in said)
-    assert any(line.startswith("30 3 * * 1 ") for line in said)
-    assert any(line.startswith("@reboot sleep 60 && ") for line in said)
-    assert install(world.settings, write_plan(tmp_path, plan_text(files)), None, "--yes", platform="posix")[0] == 2
-
-
-def test_crontab_lines_quote_paths(files: dict[str, Path], tmp_path: Path) -> None:
-    plan = parse_plan(plan_text(files))
-    lines = crontab_lines(plan, schedule_cli.plan_commands(plan, tmp_path / "log dir"), tmp_path / "log dir")
-    patrol = next(line for line in lines if line.startswith("45 8 * * * "))
-    assert "schedule run --name patrol" in patrol and "--json-out -- patrol --json" in patrol
-    assert "'" in patrol.split(">>")[1]  # 带空格的日志目录加了引号
 
 
 # ---------- remove、start ----------
@@ -653,3 +652,131 @@ def test_quiet_runs_from_pythonw_style_command(tmp_path: Path) -> None:
     done = subprocess.run([sys.executable, "-X", "utf8", "-m", "javmem.interfaces.operations.quiet", "--log", str(log), "--",
                            sys.executable, "-c", "raise SystemExit(4)"], check=False)
     assert done.returncode == 4 and "完：退出码 4" in log.read_text(encoding="utf-8")
+
+
+# ---------- 常驻查询程序（F2，H3.23 第四段）：登录时起，一直开着 ----------
+
+SERVICE_TASK = "\n  query-service: {at: logon, delay_minutes: 2}\n"
+
+
+def test_the_query_service_task_starts_at_logon_and_has_no_time_limit(files: dict[str, Path]) -> None:
+    plan = parse_plan(plan_text(files, tasks=SERVICE_TASK))
+    (task,) = plan.tasks
+    assert (task.name, task.command, task.timeout_minutes, task.total_minutes) == ("query-service", ("query-service",), 0.0, 0.0)
+    assert task.when() == ["登录时（等 2 分钟）"] and "常驻查询程序" in task.describe
+    xml = task_xml(task, user=USER, execute="x.exe", arguments="", workdir="Q:\\", now=datetime(2031, 3, 7, tzinfo=SHANGHAI))
+    settings = ET.fromstring(xml.encode("utf-16")).find("t:Settings", NS)
+    assert settings is not None
+    assert settings.findtext("t:ExecutionTimeLimit", namespaces=NS) == "PT0S"  # 任务计划程序那一道也不限时
+    assert settings.findtext("t:Priority", namespaces=NS) == "4"  # 普通优先级：后台的会被挤在小核上（D321）
+    restart = settings.find("t:RestartOnFailure", NS)  # 任务计划程序认作失败的，隔一分钟再起，最多三回（专审 12-14 第 10 条）
+    assert restart is not None and (restart.findtext("t:Interval", namespaces=NS), restart.findtext("t:Count", namespaces=NS)) == (
+        "PT1M", "3")
+    # 另加一个按时间的触发，每 15 分钟一回、不限期，起点早就过去了（正在跑的不另起：IgnoreNew）：自己退出了的、起的时候口被占着的，
+    # 这么久里再起（第二回专审）。不挂在登录触发上：那样要登录那一下触发过才开始算，登录以后才装的、release.py 关了再开的都要等
+    # 下回登录（deploy2 第三回）。这个写法拿任务计划程序只核不装（TASK_VALIDATE_ONLY）核过：它收
+    logon, repeat = ET.fromstring(xml.encode("utf-16")).find("t:Triggers", NS)
+    assert logon.tag.endswith("LogonTrigger") and logon.find("t:Repetition", NS) is None
+    assert repeat.tag.endswith("TimeTrigger") and repeat.findtext("t:Repetition/t:Interval", namespaces=NS) == "PT15M"
+    assert repeat.find("t:Repetition/t:Duration", NS) is None  # 不限期
+    assert datetime.fromisoformat(repeat.findtext("t:StartBoundary", namespaces=NS)) < datetime(2026, 12, 14)  # 起点早就过去了
+    assert settings.findtext("t:MultipleInstancesPolicy", namespaces=NS) == "IgnoreNew"
+    assert "每 15 分钟看一回" in task.describe
+    args = schedule_cli.run_args(task, plan, Path("Q:\\logs"))
+    assert args[args.index("--timeout-minutes") + 1] == "0" and args[-2:] == ["--", "query-service"]
+
+
+@pytest.mark.parametrize(("tasks", "extra", "said"), [
+    ("\n  query-service: {at: '08:30'}\n", "", "只给登录时跑的"),
+    ("\n  query-service: {at: logon, timeout_minutes: 30}\n", "", "不认识的名字"),
+    (SERVICE_TASK, "library: test\n", "只给正式库"),
+])
+def test_the_query_service_task_is_checked(files: dict[str, Path], tasks: str, extra: str, said: str) -> None:
+    text = plan_text(files, tasks=tasks)
+    if extra:
+        text = text.replace("library: prod\n", extra)
+    with pytest.raises(ConfigError, match=said):
+        parse_plan(text)
+
+
+def test_schedule_run_with_no_time_limit_waits_for_the_program(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """--timeout-minutes 0：不限时，一直等它（常驻查询程序）；负的照旧不收。"""
+    seen: list[object] = []
+
+    def child(argv, *, env=None, cwd=None, timeout=None, stdout=None, stderr=None):  # noqa: ANN001
+        seen.append(timeout)
+        return 0
+
+    settings = Settings.from_env({"JAVMEM_DATA_DIR": str(tmp_path / "data"), "JAVMEM_TIMEZONE": "+08:00"})
+    (tmp_path / "data").mkdir()
+    args = argparse.Namespace(name="query-service", command=["--", "query-service"], log_dir=str(tmp_path / "logs"), keep_days=180,
+                              timeout_minutes=0.0, busy_retry_minutes=0.0, json_out=False)
+    assert runlog.run_task(args, settings, out=lambda text: None, child=child) == 0
+    assert seen == [None]
+    with pytest.raises(ConfigError):
+        runlog.run_task(argparse.Namespace(**{**vars(args), "timeout_minutes": -1.0}), settings, out=lambda text: None, child=child)
+
+
+def test_python_m_javmem_query_service_goes_straight_to_the_service() -> None:
+    """计划任务起的是 python -m javmem query-service：不进命令行那一层，直接是常驻查询程序（它自己的帮助）。"""
+    done = subprocess.run([sys.executable, "-X", "utf8", "-m", "javmem", "query-service", "--help"], capture_output=True, timeout=120,
+                          check=False, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
+    assert done.returncode == 0 and "常驻查询程序" in done.stdout.decode("utf-8")
+
+
+def test_only_the_always_on_task_gets_the_every_15_minutes_trigger(files: dict[str, Path]) -> None:
+    """按时间每 15 分钟的那个触发只给一直开着的（不限时的）：按时跑的那几条照旧只有自己的时刻。"""
+    plan = parse_plan(plan_text(files, tasks=SERVICE_TASK + "  patrol: {at: '08:45'}\n"))
+    for task in plan.tasks:
+        xml = task_xml(task, user=USER, execute="x.exe", arguments="", workdir="Q:\\", now=datetime(2031, 3, 7, tzinfo=SHANGHAI))
+        assert ("TimeTrigger" in xml) is (task.name == "query-service"), task.name
+
+
+# ---------- 真从命令行走（v0.11.1） ----------
+# v0.11.0 换上正式库以后，计划任务一跑就 TypeError：外层照 args.command 认是哪条命令，schedule run 自己的参数里也有一个 command（-- 后面那条），
+# 把外层的盖掉了。上面那些测试都直接叫 run_task，没有一条从 main() 走。
+
+
+def every_parser(parser: argparse.ArgumentParser) -> Iterator[argparse.ArgumentParser]:
+    yield parser
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for child in action.choices.values():
+                yield from every_parser(child)
+
+
+@pytest.mark.parametrize("tasks", [None, SERVICE_TASK], ids=["round、remind、patrol、backup、versions、graph-up", "query-service"])
+def test_every_task_s_own_line_gets_through_the_command_line(files: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+                                                             tasks: str | None) -> None:
+    """单子上每一条，照装进计划任务的那一行（run_args）从 main() 走：都到得了 run_task，-- 后面那条一字不差。"""
+    plan = parse_plan(plan_text(files) if tasks is None else plan_text(files, tasks=tasks))
+    seen: list[tuple[str, list[str]]] = []
+
+    def run_task(args: argparse.Namespace, settings: Settings, **rest: object) -> int:
+        seen.append((args.name, [part for part in args.command if part != "--"]))
+        return 0
+
+    monkeypatch.setattr(runlog, "run_task", run_task)
+    for task in plan.tasks:
+        assert cli.main(schedule_cli.run_args(task, plan, tmp_path / "logs")) == 0, task.name
+    assert seen == [(task.name, [part for part in task.command if part != "--"]) for task in plan.tasks] and seen
+
+
+def test_schedule_run_really_runs_a_command_from_the_command_line(tmp_path: Path) -> None:
+    """不换掉任何东西，真起子进程跑一条不动数据的：退出码 0，日志里有它打的字。"""
+    logs = tmp_path / "logs"
+    assert cli.main(["schedule", "run", "--name", "versions", "--log-dir", str(logs), "--", "versions", "--help"]) == 0
+    assert any("--check" in path.read_text(encoding="utf-8", errors="replace") for path in logs.rglob("*.log"))
+
+
+def test_no_command_s_own_arguments_hide_which_command_it_is() -> None:
+    """命令行上每条命令（连它底下的子命令）自己的参数，都不许跟外层认命令用的那两个同名：同名的会把外层的盖掉。"""
+    (commands,) = [action for action in cli.build_parser()._actions if isinstance(action, argparse._SubParsersAction)]
+    operations = {"versions", "cycle", "release", "rebuild", "sources", "schedule", "backup", "restore-check"}
+    assert operations <= set(commands.choices)
+    for name, parser in commands.choices.items():
+        for one in every_parser(parser):
+            clash = {action.dest for action in one._actions} & {"func", "forwarded"}
+            assert not clash, (name, clash)
+    for name in operations:
+        assert callable(commands.choices[name].get_default("func"))

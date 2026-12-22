@@ -37,9 +37,13 @@ python3 -m venv .venv
 .venv/bin/python -m pip install --no-deps --no-build-isolation -e .
 ```
 
-要跑测试的把 `main.txt` 换成 `dev.txt`（多了 pytest）。用 Claude 判软变化、跑 Graphiti 支线的另有两份锁文件，见 [docs/development.md](docs/development.md)。
+本地版一次安装即可使用邮件导入、查询、演示、回归和评测。模型服务和图数据库按需配置。
+
+要跑测试的把 `main.txt` 换成 `dev.txt`（多了 pytest、hypothesis、pytest-xdist）。用 Claude 判软变化、跑 Graphiti 支线的另有两份锁文件，见 [docs/development.md](docs/development.md)。
 
 ## 先看一遍演示（不要密钥）
+
+演示随 javmem 一起安装，使用内置示例和录制的回复。
 
 ```powershell
 .venv\Scripts\javmem demo --to $env:TEMP\javmem-demo

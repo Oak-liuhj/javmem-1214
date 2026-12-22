@@ -22,7 +22,17 @@ import threading
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 
-from javmem.shared.runtime.config import Settings
+
+def token_ledger_path(settings: object) -> Path:
+    """返回当前数据目录使用的 token 账本路径。"""
+    value = os.environ.get("JAVMEM_TOKEN_LEDGER", "").strip()
+    if value:
+        return Path(value)
+    require_data_dir = getattr(settings, "require_data_dir", None)
+    if not callable(require_data_dir):
+        raise TypeError("settings 必须提供 require_data_dir()")
+    return Path(require_data_dir()) / "logs" / "token-ledger.csv"
+
 
 OLD_FIELDS = (
     "at",
@@ -106,12 +116,3 @@ class TokenLedger:
                     except ValueError:
                         continue
             return total
-
-
-ENV_TOKEN_LEDGER = "JAVMEM_TOKEN_LEDGER"
-
-
-def token_ledger_path(settings: Settings) -> Path:
-    """抽取、写账、图同步和预算核算必须使用同一份用量记录。"""
-    value = os.environ.get(ENV_TOKEN_LEDGER, "").strip()
-    return Path(value) if value else settings.require_data_dir() / "logs" / "token-ledger.csv"

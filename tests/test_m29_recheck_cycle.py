@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 from helpers import SHANGHAI, World
-from test_cycle import NOW, Stages, make_args, ok_extract, ok_write, run, status
+from test_cycle import NOW, Stages, make_args, ok_extract, ok_write, one_at_a_time, run, status
 from test_cycle_review import summary
 from test_m29_cycle import EVENING, NIGHT, UNCLOSED, Killed, budget_of, killed_after, normal, opened, spend, tag_of
 from test_m29_schedule import FakeClock, busy_args
@@ -257,7 +257,7 @@ def test_m2_write_busy_without_any_extract_still_yields(world: World, waits: lis
 
 def test_m2_one_packet_loop_extract_busy_after_a_paid_pass_is_retried(world: World, waits: list[float],
                                                                        monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("JAVMEM_L3_PROMPT", "l3-v22")
+    one_at_a_time(monkeypatch)
     left = iter([(2, 0), (1, 0), (0, 0)])
     monkeypatch.setattr(cycle, "backlog_packets", lambda settings, library: next(left, (0, 0)))
     passes: list[int] = []
@@ -277,7 +277,7 @@ def test_m2_one_packet_loop_extract_busy_after_a_paid_pass_is_retried(world: Wor
 
 def test_m2_one_packet_loop_write_busy_then_free_goes_on(world: World, waits: list[float],
                                                           monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("JAVMEM_L3_PROMPT", "l3-v22")
+    one_at_a_time(monkeypatch)
     left = iter([(2, 0), (1, 0), (0, 0)])
     monkeypatch.setattr(cycle, "backlog_packets", lambda settings, library: next(left, (0, 0)))
     writes = iter([3, 3, (0, ok_write()), (0, ok_write())])

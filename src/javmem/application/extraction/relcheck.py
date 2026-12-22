@@ -94,6 +94,7 @@ from javmem.application.extraction.verify import (
     said_times,
     sentence_times,
     soft,
+    tally,
 )
 from javmem.domain.extraction.merge import OWNER_NAMES, name_key, owner_by_name
 from javmem.domain.extraction.normalize import QUOTED_ONLY
@@ -101,9 +102,8 @@ from javmem.domain.extraction.window import Window
 from javmem.domain.intake.packet.model import ROLE_OWNER
 from javmem.domain.language.lexicon import BOT, EMPTY, Lexicon
 
-_MIN_COMPOUND_PARTS = 2
-_MAX_MENTION_GAP = 4
-
+MAX_MENTION_GAP = 4
+MIN_NAME_PARTS = 2
 
 RULES: dict[str, str] = {
     "R1": "关系：原句逐字可查（每条证据照事实的 G1 核，没过的证据去掉，一条都不剩才不收）",
@@ -416,7 +416,7 @@ def _aliases_present(entity: Mapping[str, object], kind: str, ctx: _Window, lexi
 def _pieces_present(name: str, ctx: _Window) -> bool:
     pieces = [fold(piece) for piece in _PIECES.split(name)]
     pieces = [piece for piece in pieces if piece]
-    return len(pieces) >= _MIN_COMPOUND_PARTS and all(ctx.anywhere(piece) for piece in pieces)
+    return len(pieces) >= MIN_NAME_PARTS and all(ctx.anywhere(piece) for piece in pieces)
 
 
 def _end_present(
@@ -824,7 +824,7 @@ def _partial(pieces: Sequence[_Clause], at: int, ctx: _Window, stop: int, attach
     for low, high in clause.remaining:
         if low < after_word:
             continue
-        if mention_at >= 0 and high <= mention_at and mention_at - high <= _MAX_MENTION_GAP:
+        if mention_at >= 0 and high <= mention_at and mention_at - high <= MAX_MENTION_GAP:
             continue
         return True
     if at + 1 < len(pieces):
@@ -1106,23 +1106,7 @@ def summarize_relations(checks: Iterable[Sequence[RelationCheck]]) -> dict[str, 
     """这一批关系的数：多少条、过了几条、每条规则拦下多少（一条没过几条规则就各算一次）、按第一条没过的规则、原因、
     过了的关系上的记号（改了日子、说法出自谁这些）、去掉的证据、确定程度。不抄原文。"""
     relations = [relation for window in checks for relation in window]
-    by_rule: dict[str, int] = {}
-    by_code: dict[str, int] = {}
-    first: dict[str, int] = {}
-    notes: dict[str, int] = {}
-    dropped: dict[str, int] = {}
-    for relation in relations:
-        for rule in sorted({finding.rule for finding in relation.failures}, key=RULE_ORDER.index):
-            by_rule[rule] = by_rule.get(rule, 0) + 1
-        for code in sorted({finding.as_text() for finding in relation.failures}):
-            by_code[code] = by_code.get(code, 0) + 1
-        if relation.first_rule is not None:
-            first[relation.first_rule] = first.get(relation.first_rule, 0) + 1
-        if relation.passed:
-            for note in relation.notes:
-                notes[note] = notes.get(note, 0) + 1
-            for _, finding in relation.dropped:
-                dropped[finding.as_text()] = dropped.get(finding.as_text(), 0) + 1
+    by_rule, by_code, first, notes, dropped = tally(relations, RULE_ORDER)
     passed = [relation for relation in relations if relation.passed]
     return {
         "relations": len(relations),

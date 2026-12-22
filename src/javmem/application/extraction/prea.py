@@ -41,22 +41,31 @@ l3-v21）才做，选别的不做、也不加。
 
 from __future__ import annotations
 
-import hashlib
 import json
 import re
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import MAXYEAR, date, datetime, timedelta, timezone
+from datetime import date, datetime
 from typing import TYPE_CHECKING
 
+from javmem.application.extraction.notes import add_notes
+from javmem.application.extraction.notes import clean as _clean
+from javmem.application.extraction.notes import now as _now
 from javmem.application.extraction.render import RenderedWindow, render_window
 from javmem.domain.extraction.normalize import ATTACHMENT, FORWARDED, HEADER, NEW, QUOTED_ONLY, SIGNATURE_INFO
 from javmem.domain.extraction.window import Window, WindowBlock, WindowLine
 from javmem.domain.governance.redaction import RedactionPattern
 from javmem.domain.intake.packet.model import ORIGIN_SAID
 from javmem.domain.language.numbers import cn_number
-from javmem.shared.runtime.timeutil import MAX_DAY, MAX_MONTH, MONTHS_PER_QUARTER, QUARTERS_PER_YEAR, iso, shift_month
+from javmem.shared.runtime.timeutil import add_days as _add_days
+from javmem.shared.runtime.timeutil import add_months as _add_months
+from javmem.shared.runtime.timeutil import iso
+from javmem.shared.runtime.timeutil import safe_date as _day
+
+MAX_DAY = 31
+MAX_MONTH = 12
+MAX_YEAR = 9999
 
 if TYPE_CHECKING:
     from javmem.infrastructure.storage.store import ResultStore
@@ -66,7 +75,6 @@ NOTE_LABEL = "日子"
 NIGHT_END = 5  # 0 点到这个钟点以前说的，拿这一天和前一天各算一遍
 MAX_PER_LINE = 6  # 一行最多标几处
 
-_ESCAPE = str.maketrans({"〔": "［", "〕": "］", "\n": " ", "\r": " "})
 _SP = "[ 　]?"
 _NUM = r"\d{1,2}|[一二三四五六七八九十]{1,3}"
 _PREFIX = "上上个?|下下个?|上个?|下个?|这个?|本"
@@ -240,37 +248,10 @@ class Found:
     skip: str = ""
 
 
-def _clean(text: str) -> str:
-    """写进标注的：〔〕换成［］、换行换成空格，伪造不了别的标注和行。"""
-    return str(text).translate(_ESCAPE).strip()
-
-
-def _sha(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def _now() -> str:
-    return iso(datetime.now(timezone.utc).astimezone())
-
-
 def _number(text: str | None) -> int | None:
     if not text:
         return None
     return int(text) if text.isdigit() else cn_number(text)
-
-
-def _day(year: int, month: int, number: int | None) -> date | None:
-    try:
-        return date(year, month, number) if number is not None else None
-    except (ValueError, OverflowError):
-        return None
-
-
-def _add_days(day: date, days: int) -> date | None:
-    try:
-        return day + timedelta(days=days)
-    except OverflowError:
-        return None
 
 
 def _prefix(raw: str) -> str:
@@ -333,44 +314,19 @@ def _kind_of(match: re.Match[str]) -> str:
     return next(name for name in _KINDS if match.group(name) is not None)
 
 
-_DateResult = tuple[str, str, str]
-_DAYS_PER_WEEK = 7
-
-
-@dataclass(frozen=True, slots=True)
-class _DateExpression:
-    """同一个匹配项的原文、参照日和边界。只解析相对日期，不决定是否写回原文。"""
-
-    match: re.Match[str]
-    text: str
-    reference_day: date
-
-    @property
-    def start(self) -> int:
-        """原文中的起始偏移。"""
-        return self.match.start()
-
-    @property
-    def end(self) -> int:
-        """匹配结束后的第一个偏移。"""
-        return self.match.end()
-
-    @property
-    def before(self) -> str:
-        """前一个字用于排除连词和歧义。"""
-        return self.text[self.start - 1] if self.start else ""
-
-    @property
-    def after(self) -> str:
-        """末尾超出原文时没有后字。"""
-        return self.text[self.end : self.end + 1]
-
-    def _english_day(self) -> _DateResult:
-        day = _add_days(self.reference_day, _EN_DAYS[self.match.group(0).lower()])
+def _value_of(match: re.Match[str], text: str, day0: date) -> tuple[str, str, str]:
+    """一处的 (日子, 种类, 不标的原因)。"""
+    group = _kind_of(match)
+    start, end = match.span()
+    after = text[end] if end < len(text) else ""
+    before = text[start - 1] if start > 0 else ""
+    if group == "en_day":
+        day = _add_days(day0, _EN_DAYS[match.group(0).lower()])
         return (day.isoformat() if day else "", "天（英文）", "" if day else "日子不存在")
-
-    def _english_span(self) -> _DateResult:
-        shift, unit = _EN_SHIFT[self.match["en_rel"].lower()], self.match["en_unit"].lower()
+    if group == "en_same":
+        return "", "当天（英文）", "跟抬头同一天"
+    if group == "en_span":
+        shift, unit = _EN_SHIFT[match["en_rel"].lower()], match["en_unit"].lower()
         if unit == "week":
             return "", "一周（英文）", "只说了哪一周，不是一天"
         if shift == 0:
@@ -380,167 +336,117 @@ class _DateExpression:
                 "跟抬头同一个月" if unit == "month" else "跟抬头同一年",
             )
         if unit == "month":
-            year, month = shift_month(self.reference_day.year, self.reference_day.month, shift)
+            year, month = _add_months(day0.year, day0.month, shift)
             return f"{year:04d}-{month:02d}", "月（英文）", ""
-        return f"{self.reference_day.year + shift:04d}", "年（英文）", ""
-
-    def _year_inside_word(self, word: str) -> bool:
-        if self.text[self.start + 2 : self.start + 3] == "化":  # 减去年化、税后年化、说明年化：“年”是“年化”的
-            return True
-        if word == "去年" and self.before in _QU_BEFORE:  # 除去年费、失去年轻人
-            return True
-        if word == "明年" and self.before in _MING_BEFORE and self.after in _MING_AFTER["明年"]:
-            return True
-        if word == "后年" and (self.before in _HOU_BEFORE or self.after in _HOUNIAN_AFTER):
-            return True
-        if word == "前年" and (self.before in _QIAN_BEFORE or self.after == "度"):
-            return True
-        return False
-
-    def _year_and_month(self, year: int, shift: int) -> _DateResult:
-        month = _number(self.match["ym"])
-        kind = "年和月日" if self.match["yd"] else "年和月"
-        if shift == 0:
-            return "", kind, "跟抬头同一年"
-        if not month or not 1 <= month <= MAX_MONTH:
-            return "", kind, "日子不存在"
-        if self.match["yd"]:
-            day = _day(year, month, _number(self.match["yd"]))
-            return (day.isoformat() if day else "", kind, "" if day else "日子不存在")
-        if self.match["ymedge"]:
-            return f"{year:04d}-{month:02d} {_MONTH_EDGE[self.match['ymedge']]}", "年和月", ""
-        return f"{year:04d}-{month:02d}", kind, ""
-
-    def _relative_year(self) -> _DateResult:
-        word = self.match["yw"]
+        return f"{day0.year + shift:04d}", "年（英文）", ""
+    if group == "yw":
+        word = match["yw"]
         shift = _YEARS[word]
-        year = self.reference_day.year + shift
-        if self._year_inside_word(word):
+        year = day0.year + shift
+        if text[start + 2 : start + 3] == "化":  # 减去年化、税后年化、说明年化：“年”是“年化”的
             return "", "年", "前后连成了别的词"
-        if self.match["ym"]:
-            return self._year_and_month(year, shift)
-        if self.match["yedge"]:
+        if word == "去年" and before in _QU_BEFORE:  # 除去年费、失去年轻人
+            return "", "年", "前后连成了别的词"
+        if word == "明年" and before in _MING_BEFORE and after in _MING_AFTER["明年"]:
+            return "", "年", "前后连成了别的词"
+        if word == "后年" and (before in _HOU_BEFORE or after in _HOUNIAN_AFTER):
+            return "", "年", "前后连成了别的词"
+        if word == "前年" and (before in _QIAN_BEFORE or after == "度"):
+            return "", "年", "前后连成了别的词"
+        if match["ym"]:
+            explicit_month = _number(match["ym"])
+            kind = "年和月日" if match["yd"] else "年和月"
+            if shift == 0:
+                return "", kind, "跟抬头同一年"
+            if not explicit_month or not 1 <= explicit_month <= MAX_MONTH:
+                return "", kind, "日子不存在"
+            if match["yd"]:
+                day = _day(year, explicit_month, _number(match["yd"]))
+                return (day.isoformat() if day else "", kind, "" if day else "日子不存在")
+            if match["ymedge"]:
+                return f"{year:04d}-{explicit_month:02d} {_MONTH_EDGE[match['ymedge']]}", "年和月", ""
+            return f"{year:04d}-{explicit_month:02d}", kind, ""
+        if match["yedge"]:
             if shift == 0:
                 return "", "年头年底", "跟抬头同一年"
-            return f"{year:04d} {_YEAR_EDGE[self.match['yedge']]}", "年头年底", ""
+            return f"{year:04d} {_YEAR_EDGE[match['yedge']]}", "年头年底", ""
         if shift == 0:
             return "", "年", "跟抬头同一年"
         return f"{year:04d}", "年", ""
-
-    def _quarter(self) -> _DateResult:
-        prefix = _prefix(self.match["qp"])
-        if _compound(self.text, self.start, prefix):
+    if group == "qp":
+        prefix = _prefix(match["qp"])
+        if _compound(text, start, prefix):
             return "", "季度", "前面一个字和上、下、本连成了词"
         if _SHIFT[prefix] == 0:
             return "", "季度", "跟抬头同一个季度"
-        index = (
-            self.reference_day.year * QUARTERS_PER_YEAR
-            + (self.reference_day.month - 1) // MONTHS_PER_QUARTER
-            + _SHIFT[prefix]
-        )
+        index = day0.year * 4 + (day0.month - 1) // 3 + _SHIFT[prefix]
         # 算得出日历上的哪个季度，可是投资聊天里“下个季度的数字”多半是公司的财季：拿不准，不标（detail 里留着算出来的）
-        return (
-            f"{index // QUARTERS_PER_YEAR:04d}-Q{index % QUARTERS_PER_YEAR + 1}",
-            "季度",
-            "季度：多半说的是公司的财季，不一定是日历上的季度",
-        )
-
-    def _weekday(self) -> _DateResult:
-        prefix, weekday = _prefix(self.match["wp"]), self.match["wd"]
-        if _compound(self.text, self.start, prefix):
+        return f"{index // 4:04d}-Q{index % 4 + 1}", "季度", "季度：多半说的是公司的财季，不一定是日历上的季度"
+    if group == "wp":
+        prefix, weekday = _prefix(match["wp"]), match["wd"]
+        if _compound(text, start, prefix):
             return "", "星期几", "前面一个字和上、下、本连成了词"
-        if _not_weekday(self.text, self.end, weekday):
+        if _not_weekday(text, end, weekday):
             return "", "星期几", "后面连着量词、连成了别的词"
-        monday = _add_days(self.reference_day, -self.reference_day.weekday())
-        day = _add_days(monday, _SHIFT[prefix] * _DAYS_PER_WEEK + _WEEKDAYS[weekday]) if monday else None
+        monday = _add_days(day0, -day0.weekday())
+        day = _add_days(monday, _SHIFT[prefix] * 7 + _WEEKDAYS[weekday]) if monday else None
         return (day.isoformat() if day else "", "星期几", "" if day else "日子不存在")
-
-    def _relative_month(self) -> _DateResult:
-        prefix = _prefix(self.match["mp"])
-        if _compound(self.text, self.start, prefix):
+    if group == "mp":
+        prefix = _prefix(match["mp"])
+        if _compound(text, start, prefix):
             return "", "月", "前面一个字和上、下、本连成了词"
-        if self.after in _YUE_AFTER and not self.match["md"] and not self.match["medge"]:
+        if after in _YUE_AFTER and not match["md"] and not match["medge"]:
             return "", "月", "前后连成了别的词"
-        year, month = shift_month(self.reference_day.year, self.reference_day.month, _SHIFT[prefix])
-        if not 1 <= year <= MAXYEAR:
+        year, month = _add_months(day0.year, day0.month, _SHIFT[prefix])
+        if not 1 <= year <= MAX_YEAR:
             return "", "月", "日子不存在"
-        if self.match["md"]:
-            day = _day(year, month, _number(self.match["md"]))
+        if match["md"]:
+            day = _day(year, month, _number(match["md"]))
             return (day.isoformat() if day else "", "月和日", "" if day else "日子不存在")
         if _SHIFT[prefix] == 0:
-            return "", "月头月底" if self.match["medge"] else "月", "跟抬头同一个月"
-        if self.match["medge"]:
-            return f"{year:04d}-{month:02d} {_MONTH_EDGE[self.match['medge']]}", "月头月底", ""
+            return "", "月头月底" if match["medge"] else "月", "跟抬头同一个月"
+        if match["medge"]:
+            return f"{year:04d}-{month:02d} {_MONTH_EDGE[match['medge']]}", "月头月底", ""
         return f"{year:04d}-{month:02d}", "月", ""
-
-    def _week_span(self) -> _DateResult:
-        if self.match["wkend"]:
+    if group == "wkp":
+        if match["wkend"]:
             return "", "周末", "只说了哪一周的周末，不是一天"
-        if self.after in _NOT_WEEK:
+        if after in _NOT_WEEK:
             return "", "", ""  # 周期、周年：不是日子，不记
         return "", "一周", "只说了哪一周，不是一天"
-
-    def _relative_day(self) -> _DateResult:
-        word = self.match["day"]
-        if word.startswith("明") and self.before in _MING_BEFORE and self.after in _MING_AFTER.get(word, frozenset()):
+    if group == "day":
+        word = match["day"]
+        if word.startswith("明") and before in _MING_BEFORE and after in _MING_AFTER.get(word, frozenset()):
             return "", "天", "前后连成了别的词"
-        if word == "后天" and (self.before in _HOU_BEFORE or self.after in _HOUTIAN_AFTER):
+        if word == "后天" and (before in _HOU_BEFORE or after in _HOUTIAN_AFTER):
             return "", "天", "明后天、以后天天这种：拿不准"
-        if (
-            word == "后天"
-            and self.before == "会"
-            and self.text[max(0, self.start - 2) : self.start - 1] not in _WILL_SUBJECT
-        ):
+        if word == "后天" and before == "会" and text[max(0, start - 2) : start - 1] not in _WILL_SUBJECT:
             return "", "天", "前后连成了别的词"  # 开完会后天黑了、散会后天津：是“会后”
-        if word == "前天" and (self.before in _QIAN_BEFORE or self.after in _QIANTIAN_AFTER):
+        if word == "前天" and (before in _QIAN_BEFORE or after in _QIANTIAN_AFTER):
             return "", "天", "前后连成了别的词"
-        day = _add_days(self.reference_day, _DAYS[word])
+        day = _add_days(day0, _DAYS[word])
         return (day.isoformat() if day else "", "天", "" if day else "日子不存在")
-
-    def _unqualified_weekday(self) -> _DateResult:
-        if _not_weekday(self.text, self.end, self.match.group(0)[-1]):
+    if group == "same":
+        return "", "当天", "跟抬头同一天"
+    if group == "other":
+        return "", "说的是别的那一天", "当天、次日这种说的是别的那一天"
+    if group == "bare":
+        if _not_weekday(text, end, match.group(0)[-1]):
             return "", "", ""  # 一周一次、周一起：不是日子，不记
-        return "", "光写星期几", "每周几" if self.before == "每" else "光写星期几，分不清是哪一周"
-
-    def _relative_offset(self) -> _DateResult:
-        if (
-            self.match["ago_unit"] == "日" and self.match.group(0)[0].isdigit()
-        ):  # “24 日前交”是 24 号以前，不是 24 天以前
+        return "", "光写星期几", "每周几" if before == "每" else "光写星期几，分不清是哪一周"
+    if group == "weekend":
+        return "", "周末", "光写周末，不是一天"
+    if group == "bare_medge":
+        return "", "光写月底", "没写哪个月"
+    if group == "bare_yedge":
+        return "", "光写年底", "没写哪一年"
+    if group == "ago":
+        if match["ago_unit"] == "日" and match.group(0)[0].isdigit():  # “24 日前交”是 24 号以前，不是 24 天以前
             return "", "光写几号", "只写了几号，不知道是哪个月"
         return "", "几天前后", "几天前、几个月后：从哪天算拿不准"
-
-
-# 顺序与大正则中的主分组一致，不能用 lastgroup 代替，后者可能指向内部子组。
-_DATE_PARSERS = {
-    "en_day": _DateExpression._english_day,
-    "en_span": _DateExpression._english_span,
-    "yw": _DateExpression._relative_year,
-    "qp": _DateExpression._quarter,
-    "wp": _DateExpression._weekday,
-    "mp": _DateExpression._relative_month,
-    "wkp": _DateExpression._week_span,
-    "day": _DateExpression._relative_day,
-    "bare": _DateExpression._unqualified_weekday,
-    "ago": _DateExpression._relative_offset,
-}
-_UNRESOLVED_DATES: dict[str, _DateResult] = {
-    "en_same": ("", "当天（英文）", "跟抬头同一天"),
-    "same": ("", "当天", "跟抬头同一天"),
-    "other": ("", "说的是别的那一天", "当天、次日这种说的是别的那一天"),
-    "weekend": ("", "周末", "光写周末，不是一天"),
-    "bare_medge": ("", "光写月底", "没写哪个月"),
-    "bare_yedge": ("", "光写年底", "没写哪一年"),
-    "dayonly": ("", "光写几号", "只写了几号，不知道是哪个月"),
-}
-
-
-def _resolve_date(match: re.Match[str], text: str, reference_day: date) -> _DateResult:
-    """返回日期、日期类型和不标注的原因。相对时间必须以原话日期为准。"""
-    group = _kind_of(match)
-    parser = _DATE_PARSERS.get(group)
-    if parser is None:
-        return _UNRESOLVED_DATES.get(group, ("", "", ""))
-    return parser(_DateExpression(match, text, reference_day))
+    if group == "dayonly":
+        return "", "光写几号", "只写了几号，不知道是哪个月"
+    return "", "", ""
 
 
 _GAP = re.compile(r"[ 　]?[（(，,：:]?[ 　]?")
@@ -571,11 +477,11 @@ def _trim(match: re.Match[str], text: str) -> re.Match[str]:
     return match
 
 
-def _scan(text: str, reference_day: date) -> list[Found]:
+def _scan(text: str, day0: date) -> list[Found]:
     found: list[Found] = []
     for match in _PATTERN.finditer(text):
         match = _trim(_split_doubled(match, text), text)
-        value, kind, skip = _resolve_date(match, text, reference_day)
+        value, kind, skip = _value_of(match, text, day0)
         if not kind:
             continue
         if kind in ("光写星期几", "光写几号") and found and _GAP.fullmatch(text[found[-1].end : match.start()]):
@@ -622,10 +528,10 @@ def _beside(text: str, one: Found) -> str:
 def find_dates(text: str, said: datetime) -> list[Found]:
     """一句话（窗口里写出来的样子）里认出来的相对的日子，按出现的先后。标的 skip 是空的；认出来不标的，skip 写着为什么。
     said 是这句话抬头上的时间（带时区，按它自己的时区算哪一天）。"""
-    reference_day = said.date()
-    found = _scan(text, reference_day)
+    day0 = said.date()
+    found = _scan(text, day0)
     if said.hour < NIGHT_END:  # 半夜说的：拿前一天再算一遍，不一样的不标
-        earlier = _add_days(reference_day, -1)
+        earlier = _add_days(day0, -1)
         other = {(one.start, one.end): one for one in _scan(text, earlier)} if earlier else {}
         found = [
             replace(one, skip="半夜说的，拿不准是哪一天")
@@ -737,22 +643,8 @@ def window_notes(window: Window, rendered: RenderedWindow) -> tuple[dict[str, li
 
 def apply_notes(rendered: RenderedWindow, notes: Mapping[str, Sequence[Sequence[str]]]) -> RenderedWindow:
     """把标注写进窗口：那一行编号后面、已有的〔〕标注后面加〔日子：说法 = 日子；…〕。别的行一字不变；
-    shown（L4 比引文用的原文）不变。"""
-    if not notes:
-        return rendered
-    out = []
-    for row in rendered.text.split("\n"):
-        ref, space, rest = row.partition(" ")
-        pairs = notes.get(ref) if space else None
-        if pairs and ref in rendered.shown:
-            note = f"〔{NOTE_LABEL}：" + "；".join(f"{_clean(text)} = {_clean(value)}" for text, value in pairs) + "〕"
-            at = 0
-            while rest.startswith("〔", at) and "〕" in rest[at:]:  # 原文里的〔〕都换成了［］，开头的〔只能是我们的标注
-                at = rest.index("〕", at) + 1
-            row = f"{ref} {rest[:at]}{note}{rest[at:]}"
-        out.append(row)
-    text = "\n".join(out)
-    return replace(rendered, text=text, sha256=_sha(text))
+    shown（L4 比引文用的原文）不变（javmem.application.extraction.notes.add_notes）。"""
+    return add_notes(rendered, notes, NOTE_LABEL)
 
 
 # ---------- 抽之前标好、存进结果库 ----------

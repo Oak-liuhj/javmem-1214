@@ -63,6 +63,11 @@ from javmem.infrastructure.storage.ledger import connect_readonly
 from javmem.infrastructure.storage.store import RELATION_MARK, RELATIONS_HEADER, ResultStore
 from javmem.shared.runtime.timeutil import iso
 
+PROMPTS = {
+    "l3-v22": "a53b3d6ab0af7846403f5fbc49690aabc1d88886678764bc906caa250e187e75",  # sol 线：l3-v20 + 现有关系（J4.2 后一半）
+    "l3-v23": "51c6608323a954ee2561bd3de80e420ccc0e557989ded9711478ea1e09c948c6",  # luna 线：l3-v21 + 现有关系（J4.2 后一半）
+}
+
 _MIN_ALIAS_FIELDS = 2
 
 

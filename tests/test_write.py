@@ -15,7 +15,15 @@ from javmem.application.extraction.batch import load_queued
 from javmem.application.extraction.extract import map_output, prepare
 from javmem.application.extraction.verify import NO_RESULT, Checked, verify_window
 from javmem.application.extraction.write import LedgerWriter, ledger_summary, run_write
-from javmem.domain.extraction.merge import L5_VERSION, MULTI_VALUED, GroupFact, key_text, succession, usable_alias
+from javmem.domain.extraction.merge import (
+    L5_VERSION,
+    MULTI_VALUED,
+    GroupFact,
+    Statement,
+    key_text,
+    succession,
+    usable_alias,
+)
 from javmem.domain.extraction.window import Window, build_windows
 from javmem.domain.governance.redaction import default_patterns
 from javmem.infrastructure.models.embedding import EMBEDDING_DIM, FakeEmbeddings, unpack_vector
@@ -304,7 +312,7 @@ def test_frozen_fact_is_not_replaced_and_the_newer_one_waits_for_review(world: W
 
 
 def _said(fact_id: str, *moments: int, frozen: bool = False) -> GroupFact:
-    return GroupFact(fact_id, tuple((moment, f"t{moment}") for moment in moments), frozen)
+    return GroupFact(fact_id, tuple(Statement(moment, f"t{moment}") for moment in moments), frozen)
 
 
 def test_succession_rules() -> None:

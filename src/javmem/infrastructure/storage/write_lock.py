@@ -2,13 +2,9 @@
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
-if sys.platform == "win32":
-    import msvcrt
-else:
-    import fcntl
+from javmem.infrastructure.operations.filelock import give, take
 
 LOCK_FILE = ".write.lock"
 
@@ -21,27 +17,13 @@ class WriteLock:
     """一个数据目录同一时间只能有一个 javmem write。锁跟着进程走，进程死了系统会放开。"""
 
     def __init__(self, directory: Path) -> None:
-        """非阻塞地申请目录锁，已有写入者时抛出 WriteBusy。"""
+        """非阻塞申请目录锁；争用时报告写入忙。"""
         directory.mkdir(parents=True, exist_ok=True)
-        self._handle = open(directory / LOCK_FILE, "a+b")  # noqa: SIM115
-        try:
-            if sys.platform == "win32":
-                self._handle.seek(0)
-                msvcrt.locking(self._handle.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                fcntl.flock(self._handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
-            self._handle.close()
-            raise WriteBusy("这个数据目录已经有一个写账在跑") from None
+        self._handle = take(directory / LOCK_FILE, WriteBusy("这个数据目录已经有一个写账在跑"))
 
     def close(self) -> None:
-        """释放操作系统文件锁，锁文件本身保留以避免并发创建两个锁。"""
-        if sys.platform == "win32":
-            self._handle.seek(0)
-            msvcrt.locking(self._handle.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            fcntl.flock(self._handle, fcntl.LOCK_UN)
-        self._handle.close()
+        """释放当前目录的写入锁。"""
+        give(self._handle)
 
     def __enter__(self) -> WriteLock:
         return self

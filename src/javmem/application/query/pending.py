@@ -24,7 +24,6 @@ from typing import Any
 from javmem.application.query.raw_search import SENTENCE_COLUMNS, sentence_item
 from javmem.application.query.view import LedgerView
 from javmem.domain.governance import answers
-from javmem.domain.governance.review_policy import review_type
 
 MAX_PENDING = 5
 
@@ -40,8 +39,16 @@ ASK = {
     "correction_other": "只说了新的那一条：旧的那一条还算不算？",
 }
 # 和冻结的冲突里，原值那条没冻结、是主人原话说的那种（D204：外部内容后来说的不替代主人原话）：种类照旧，换这一句问
-OWNER_WORDS_ASK = "你说过的和后来外部内容（邮件、转发、附件）说的对不上：要不要照外部说的改？"
+# 主人点过照外部改的那一条也是这一句（D322）；哪封邮件、哪句话在 side 是 new 那一条的 evidence 里
+OWNER_WORDS_ASK = "你说过的、点过的和外部内容（邮件、转发、附件）说的对不上：要不要照外部说的改？问的时候说清是哪天、谁的哪封邮件、哪句话。"
 _ABOUT = ("manual_review", "correction", "correction_unmatched", "correction_other")
+
+
+def _review_type(kind: str, claims: Mapping[str, object]) -> str:
+    """细分以后的种类：和写账、javmem review 用的同一个（javmem.application.extraction.write._review_type）。用到才导入写账那一层。"""
+    from javmem.domain.governance.review_policy import review_type
+
+    return review_type(kind, claims)
 
 
 def _referenced(kind: str, claims: Mapping[str, object]) -> list[tuple[object, str]]:
@@ -135,7 +142,7 @@ def pending_for(view: LedgerView, entity_id: str) -> list[dict[str, Any]]:
             continue
         if not isinstance(claims, dict):
             continue
-        kind = review_type(str(review["kind"]), claims)
+        kind = _review_type(str(review["kind"]), claims)
         if kind not in ASK:
             continue  # 证据都撤回了的（内容撤回了）、认不出的种类：不给
         entry: dict[str, Any] = {
@@ -171,7 +178,7 @@ def pending_for(view: LedgerView, entity_id: str) -> list[dict[str, Any]]:
             )
         entry["items"] = items
         original = rows[0][0]
-        if kind == "frozen_conflict" and "relation_id" not in original.keys() and not original["frozen"]:  # type: ignore[union-attr]
+        if kind == "frozen_conflict" and not original["frozen"]:  # type: ignore[index]
             entry["ask"] = OWNER_WORDS_ASK
         if sentence is not None:
             entry["sentence"] = sentence_item(view.conn, sentence)

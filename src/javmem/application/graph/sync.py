@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import sqlite3
 import time
 from collections import Counter
@@ -30,7 +29,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, tzinfo
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, Protocol
 
 from javmem.application.graph.project import CHUNK, PROJECTION_VERSION, Item, Projector, chunks, scope_text, vector_sha
 from javmem.infrastructure.graph import dirty
@@ -44,18 +43,15 @@ from javmem.infrastructure.graph.neo import (
     MARKER,
     RELATION,
     SCOPE,
+    WIPE_BATCH,
     vector_blob,
     vector_floats,
 )
 from javmem.infrastructure.models.embedding import Embedder, EmbeddingError, EmbedStats, RecordCall, embed_all
+from javmem.infrastructure.operations.filelock import lock, unlock
 from javmem.infrastructure.storage.ledger import transaction
 from javmem.infrastructure.storage.vectors import VectorCache
 from javmem.shared.runtime.timeutil import iso
-
-if os.name == "nt":
-    import msvcrt
-else:  # pragma: no cover
-    import fcntl
 
 ITEM_KINDS = ("fact", "relation", "alias")  # 先写的三样；实体、范围按它们算
 
@@ -69,7 +65,7 @@ class GraphBusy(Exception):
 
 
 class Graph(Protocol):
-    """同步要的那几样（javmem.infrastructure.graph.neo.NeoGraph、javmem.evaluation.testing.memory_graph.MemoryGraph 都是）。"""
+    """同步要的那几样（javmem.infrastructure.graph.neo.NeoGraph、测试用的 tests/memory_graph.py 的 MemoryGraph 都是）。"""
 
     def check_marker(self, marker_id: str | None, library: str) -> None: ...
     def set_marker_projection(self, projection: str) -> None: ...
@@ -83,16 +79,21 @@ class Graph(Protocol):
     def upsert_facts(self, rows: Sequence[Mapping[str, Any]]) -> None: ...
     def upsert_relations(self, rows: Sequence[Mapping[str, Any]]) -> None: ...
     def delete(self, kind: str, ids: Sequence[str]) -> None: ...
-    def wipe(self, batch: int = 10_000) -> None: ...
+    def wipe(self, batch: int = WIPE_BATCH) -> None: ...
     def labels_and_types(self) -> tuple[dict[str, int], dict[str, int]]: ...
     def iter_items(self, kind: str, *, vectors: bool = True, page: int = 1000) -> Iterator[dict[str, Any]]: ...
 
 
 # ---------- 账本这边的状态 ----------
 
+# graph_state.projection 里的记号：图里可能还有以前的东西，没清干净——清空到一半停了，或者换上来的新账本接着旧账本那张图。清完了换成图的样子
+UNCLEAN = "unclean"
+
 
 @dataclass(frozen=True)
 class GraphState:
+    """上一次图同步留下的版本和绑定状态。"""
+
     enabled: bool
     marker_id: str | None
     gen: int
@@ -102,8 +103,22 @@ class GraphState:
     synced_at: str | None
     rebuilt_at: str | None
 
+    @property
+    def used(self) -> bool:
+        """图里可能有东西：这本账同步过，或者没清干净（UNCLEAN）。"""
+        return self.synced_at is not None or self.projection == UNCLEAN
+
+
+def _gate_item(kind: str, item_id: str, item: Item) -> GateItem:
+    """同步和一致性检查必须用同一个权限快照，缺少范围时不能放行。"""
+    partitions, sensitive = item.props["partitions"], item.props["sensitive"]
+    if not isinstance(partitions, (list, tuple)) or not isinstance(sensitive, (list, tuple)):
+        raise ValueError("图投影的可见范围无效")
+    return GateItem(kind, item_id, tuple(partitions), tuple(sensitive), dict(item.props), item.fingerprint())
+
 
 def read_state(conn: sqlite3.Connection) -> GraphState:
+    """读取当前账本中保存的图同步状态。"""
     row = conn.execute(
         "SELECT enabled, marker_id, gen, triggers, projection, gate, synced_at, rebuilt_at FROM graph_state WHERE id = 1"
     ).fetchone()
@@ -112,18 +127,18 @@ def read_state(conn: sqlite3.Connection) -> GraphState:
     return GraphState(bool(row[0]), row[1], int(row[2]), row[3], row[4], row[5], row[6], row[7])
 
 
-def enable(conn: sqlite3.Connection, marker_id: str) -> None:
+def enable(conn: sqlite3.Connection, marker_id: str, *, used: bool = False) -> None:
     """接上一个新图（javmem graph init）：记下标记、装上记欠账的触发器，清掉以前那个图的指纹、数数、欠着的
-    （下一次同步是整张的）。一个事务：装了一半不算。"""
+    （下一次同步是整张的）。一个事务：装了一半不算。used：图里已经有别的账本的东西（javmem release swap 换上来的新账本接着旧账本那张图）。"""
     with transaction(conn):
         conn.execute("DELETE FROM graph_items")
         conn.execute("DELETE FROM graph_entity_scopes")
         conn.execute("DELETE FROM graph_scopes")
         conn.execute("DELETE FROM graph_dirty")
         conn.execute(
-            "UPDATE graph_state SET enabled = 1, marker_id = ?, projection = NULL, gate = NULL, synced_at = NULL,"
+            "UPDATE graph_state SET enabled = 1, marker_id = ?, projection = ?, gate = NULL, synced_at = NULL,"
             " rebuilt_at = NULL WHERE id = 1",
-            (marker_id,),
+            (marker_id, UNCLEAN if used else None),
         )
         dirty.install_triggers(conn)
 
@@ -153,11 +168,7 @@ def graph_lock(
         deadline = time.monotonic() + wait
         while True:
             try:
-                if os.name == "nt":
-                    handle.seek(0)
-                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                else:  # pragma: no cover
-                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock(handle)
                 break
             except OSError:
                 left = deadline - time.monotonic()
@@ -167,11 +178,7 @@ def graph_lock(
         try:
             yield
         finally:
-            if os.name == "nt":
-                handle.seek(0)
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-            else:  # pragma: no cover
-                fcntl.flock(handle, fcntl.LOCK_UN)
+            unlock(handle)
 
 
 @contextmanager
@@ -205,6 +212,7 @@ class RelationVectors:
         model: str | None = None,
         sleep: Callable[[float], None] = time.sleep,
     ) -> None:
+        """初始化当前库的图同步批次。"""
         self.cache, self.embedder, self.record, self.sleep = cache, embedder, record, sleep
         self.stats = EmbedStats()
         self.broken = None
@@ -218,6 +226,7 @@ class RelationVectors:
         return self.model_name
 
     def fill(self, items: Sequence[Item]) -> None:
+        """补齐当前批次同步所需的向量。"""
         wanted = sorted({item.vector_text for item in items if item.vector_text})
         model = self.model
         if not wanted or model is None:
@@ -248,6 +257,8 @@ class SyncReport:
     # ok、not_set_up、disabled、no_password、no_driver、unavailable、refused、auth、busy、config、error、full_needed；
     # 管理命令接着同步（J5.6，graph.hook.after_admin）还有 idle（没有要同步的）、untracked（记欠账的触发器不全）、
     # unclean（上一回整张同步断在半路）
+    """一次同步的处理数量、欠账和错误状态。"""
+
     status: str = "ok"
     message: str = ""
     mode: str = "incremental"  # incremental 一点点；all 整张算一遍；rebuild 清空重来
@@ -267,6 +278,7 @@ class SyncReport:
     seconds: dict[str, float] = field(default_factory=dict)
 
     def as_dict(self) -> dict[str, object]:
+        """转换为可写入结构化报告的字段。"""
         return {
             "status": self.status,
             "message": self.message,
@@ -286,6 +298,7 @@ class SyncReport:
         }
 
     def text(self) -> str:
+        """生成命令行可读的同步结果。"""
         if self.status != "ok":
             if self.status in ("untracked", "unclean"):  # 下一次管理命令照样不同步：要跑的命令已经写在 message 里
                 owed = f"，欠着 {self.owed_after} 条" if self.owed_after else ""
@@ -381,17 +394,7 @@ class _Run:
                 for item in projected.values():
                     item.props["vector_model"] = self.vectors.model if self.vectors is not None else None
             if kind in ("fact", "relation") and projected:
-                gate_items = [
-                    GateItem(
-                        kind,
-                        item_id,
-                        tuple(cast(Sequence[str], item.props["partitions"])),
-                        tuple(cast(Sequence[str], item.props["sensitive"])),
-                        dict(item.props),
-                        item.fingerprint(),
-                    )
-                    for item_id, item in sorted(projected.items())
-                ]
+                gate_items = [_gate_item(kind, item_id, item) for item_id, item in sorted(projected.items())]
                 verdicts = self.report.gate.add(gate_items, self.gate.admit(self.conn, self.library, gate_items))
                 for key, verdict in verdicts.items():
                     if verdict is not Verdict.ADMIT:
@@ -773,12 +776,15 @@ def sync(
         moment = time.perf_counter()
         run.say("清空图……")
         # 先清账本这边记的，再清图：反过来的话断在中间，图空了、账本却记着“都在”，以后按指纹全当没变（审阅第 2 条）。
-        # 这样断在中间的，下一次同步看 graph_items 是空的，照样整张重建
+        # 这样断在中间的，下一次同步看 graph_items 是空的，照样整张重建；清完以前记着“没清干净”，别的命令不把它当空的
         with transaction(conn):
             conn.execute("DELETE FROM graph_items")
             conn.execute("DELETE FROM graph_entity_scopes")
             conn.execute("DELETE FROM graph_scopes")
+            conn.execute("UPDATE graph_state SET projection = ? WHERE id = 1", (UNCLEAN,))
         graph.wipe()
+        with transaction(conn):
+            conn.execute("UPDATE graph_state SET projection = ? WHERE id = 1", (key,))
         graph.drop_search_indexes()
         report.seconds["wipe"] = time.perf_counter() - moment
     if full:
@@ -902,17 +908,7 @@ def expected_lines(
     for kind in ("fact", "relation"):  # 检查放在读事务外面交（和同步一样：J5.3 的检查自己可能要写留痕）
         found = kept[kind]
         if found:
-            items = [
-                GateItem(
-                    kind,
-                    item_id,
-                    tuple(cast(Sequence[str], item.props["partitions"])),
-                    tuple(cast(Sequence[str], item.props["sensitive"])),
-                    dict(item.props),
-                    item.fingerprint(),
-                )
-                for item_id, item in sorted(found.items())
-            ]
+            items = [_gate_item(kind, item_id, item) for item_id, item in sorted(found.items())]
             result = gate.admit(conn, library, items)
             kept[kind] = {
                 key: item

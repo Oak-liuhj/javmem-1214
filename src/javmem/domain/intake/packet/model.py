@@ -31,6 +31,8 @@ OWNER_SPEAKER = "我"
 
 @dataclass(frozen=True)
 class ParseWarning:
+    """允许继续接收但需要记录的格式问题。"""
+
     kind: str
     line: int  # 文件的第几行，从 1 数
     detail: str = ""  # 不抄原文
@@ -38,6 +40,8 @@ class ParseWarning:
 
 @dataclass(frozen=True)
 class PacketHeader:
+    """记忆包来源、版本、时间及可见范围。"""
+
     packet_id: str
     revision: int
     created_at: datetime
@@ -54,6 +58,7 @@ class PacketHeader:
     entities: tuple[str, ...]
     continues: str | None
     mailbox: str | None
+    section_by: str | None = None  # session：一个小节一段会话（转换器照 1.2 的 section_by 写），时间倒退只在小节里比
 
     @property
     def tags(self) -> tuple[str, ...]:
@@ -63,6 +68,8 @@ class PacketHeader:
 
 @dataclass
 class TextLine:
+    """原文中的单行及其出处。"""
+
     text: str  # 去掉缩进和首尾空白，逐字
     quoted: bool  # 去掉缩进后以 "> " 开头的行
     file_line: int
@@ -82,11 +89,14 @@ class Utterance:
 
     @property
     def has_text(self) -> bool:
+        """判断该行是否有可供处理的原文。"""
         return any(line.text for line in self.lines)
 
 
 @dataclass
 class ChatSection:
+    """一段连续的对话记录。"""
+
     number: int  # 第几个原话小节，就是 position.section
     file_line: int
     utterances: list[Utterance]
@@ -94,6 +104,8 @@ class ChatSection:
 
 @dataclass(frozen=True)
 class Address:
+    """邮件中的地址及显示名称。"""
+
     name: str | None
     addr: str
 
@@ -103,6 +115,8 @@ class Address:
 
 @dataclass(frozen=True)
 class MailHeaders:
+    """邮件头中的发送方、收件方和线程信息。"""
+
     message_id: str
     thread_id: str
     in_reply_to: str | None
@@ -119,6 +133,8 @@ class MailHeaders:
 
 @dataclass
 class MailSection:
+    """一封邮件的原文及其元信息。"""
+
     number: int  # 第几封，就是 position.section
     file_line: int
     headers: MailHeaders
@@ -127,6 +143,8 @@ class MailSection:
 
 @dataclass
 class AttachmentNote:
+    """附件处理状态和缺失原因。"""
+
     number: int  # 附件小节里第几行，不算空行，就是 position.line
     file_line: int
     text: str
@@ -164,6 +182,8 @@ NONE_REASONS = (
 
 @dataclass(frozen=True)
 class AttachmentLine:
+    """带原文位置的附件文本。"""
+
     number: int  # 附件小节里第几行，和说明连着数，不算空行、### 那一行和 yaml，就是 position.line
     file_line: int
     text: str  # 去掉两格缩进，逐字
@@ -187,6 +207,8 @@ class AttachmentBody:
 
 @dataclass
 class Packet:
+    """通过格式校验的记忆包。"""
+
     header: PacketHeader
     text: str  # 统一换行符、去掉 BOM 之后的全文
     content_hash: str

@@ -6,9 +6,18 @@ import sqlite3
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
-from javmem.application.extraction.verify import Checked, Proof, fold_map
+from javmem.application.extraction.verify import (
+    Checked,
+    Proof,
+    fold_map,
+)
 from javmem.application.extraction.writing.evidence import EvidenceRepository
-from javmem.application.extraction.writing.records import WriteStats, evidence_position, ledger_json, scope_from_row
+from javmem.application.extraction.writing.records import (
+    WriteStats,
+    evidence_position,
+    ledger_json,
+    scope_from_row,
+)
 from javmem.domain.extraction.merge import (
     FIRST_PERSON,
     OWNER_NAME,
@@ -23,7 +32,10 @@ from javmem.domain.extraction.merge import (
     scope_key,
     usable_alias,
 )
-from javmem.domain.extraction.normalize import ATTACHMENT, Scope
+from javmem.domain.extraction.normalize import (
+    ATTACHMENT,
+    Scope,
+)
 from javmem.domain.extraction.window import Window
 from javmem.domain.intake.packet.model import ORIGIN_SAID, ROLE_BOT, ROLE_OWNER
 from javmem.domain.intake.sentences import MASKED
@@ -177,44 +189,51 @@ class EntityResolver:
             if bot is not None:  # Bot 名单（D13、D92）：L3 给什么类型都改成 Bot，编号按 Bot 加标准名算
                 entity_id = self._standard_entity(BOT, bot.standard, now)
                 keys[entity_key] = entity_id
-                self._record_aliases(item, entity_id, (name, mention), now)
+                self._remember_names(item, entity_id, now, name, mention)
                 continue
             group = self.lexicon.group_of(name, entity_type, scope.partitions)
-            if group is not None:
-                # 预设分组以标准名称确定编号，不能随入库顺序变化。
-                parts = name_parts(name, group.type)
-                entity_id = self._standard_entity(group.type, group.standard, now)
-            else:
+            if group is not None:  # 别名表第二版的组：对到标准名算出来的编号，和先后无关（J3.6）
+                entity_type = group.type
                 parts = name_parts(name, entity_type)
-                entity_id = self._resolve_name(item, key, name, entity_type, parts, now)
-            if self.has_open_ambiguity(entity_id, scope):
+                entity_id = self._standard_entity(group.type, group.standard, now)
+                if self.open_ambiguity(entity_id, scope):
+                    ambiguous.add(entity_id)
+                keys[entity_key] = entity_id
+                self._remember_names(item, entity_id, now, name, mention, *parts.every)
+                continue
+            parts = name_parts(name, entity_type)
+            entity_id = self._resolve_by_name(item, name, entity_type, parts, now)
+            if self.open_ambiguity(entity_id, scope):
                 ambiguous.add(entity_id)
             keys[entity_key] = entity_id
-            self._record_aliases(item, entity_id, (name, mention, *parts.every), now)
+            self._remember_names(item, entity_id, now, name, mention, *parts.every)
         return keys, ambiguous
 
-    def _record_aliases(self, item: Checked, entity_id: str, names: Sequence[str], now: str) -> None:
+    def _remember_names(self, item: Checked, entity_id: str, now: str, *names: str) -> None:
+        """每种有效叫法只记一次，保留原文中首次出现的顺序。"""
         for text in dict.fromkeys(names):
             if text and usable_alias(text):
                 self._alias(item, entity_id, text, now)
 
-    def _resolve_name(self, item: Checked, key: str, name: str, entity_type: str, parts: NameParts, now: str) -> str:
-        """只复用唯一候选。多个候选必须保留歧义，等待后续裁决。"""
+    def _resolve_by_name(self, item: Checked, name: str, entity_type: str, parts: NameParts, now: str) -> str:
+        """仅在当前权限范围内按别名归并；多个候选保留歧义，交由主人确认。"""
+        key = name_key(name)
+        scope = item.window.scope
         entity_id = entity_id_of(entity_type, key)
-        if self.conn.execute("SELECT 1 FROM entities WHERE entity_id = ?", (entity_id,)).fetchone() is None:
-            candidates = self._alias_candidates(key, entity_type, item.window.scope)
+        if not self.used_in(entity_id, scope):  # 这个范围里还没用着：和没建过一样，先照这个范围的别名找
+            candidates = self._alias_candidates(key, entity_type, scope)
             if not candidates:
-                candidates = self._other_name_candidates(key, parts, entity_type, item.window.scope)
+                candidates = self._other_name_candidates(key, parts, entity_type, scope)
             candidates = self._not_apart(candidates, key, entity_type)
             if len(candidates) == 1:
                 entity_id = candidates[0]
             else:
-                self.conn.execute(
-                    "INSERT INTO entities (entity_id, canonical_name, type, created_at, updated_at, name_key)"
+                cursor = self.conn.execute(  # 别的范围里先有了同名的，用的是同一行
+                    "INSERT OR IGNORE INTO entities (entity_id, canonical_name, type, created_at, updated_at, name_key)"
                     " VALUES (?, ?, ?, ?, ?, ?)",
                     (entity_id, name, entity_type, now, now, key),
                 )
-                self.stats.entities_created += 1
+                self.stats.entities_created += cursor.rowcount
                 if candidates:
                     self._ambiguous(entity_id, name, entity_type, candidates, item.window, now)
         return entity_id
@@ -283,6 +302,31 @@ class EntityResolver:
         self.stats.entities_created += cursor.rowcount
         return entity_id
 
+    def used_in(self, entity_id: str, scope: Scope) -> bool:
+        """这个可见范围里用着这个实体没有：有它的事实、关系、别名的出处，或者没处理的歧义（和 _drop_orphan_entities 留不留一个
+        实体看的一样，只是只看这个范围的）。实体照名字算编号，几个范围共用一行：只在别的范围里有的，当这里没有，不然看不到的
+        一包话先用了同一个名字，就能把这边按别名认出来的一个人拆成两个（D30；H3.23 A3）。"""
+        mine = (entity_id, ledger_json(list(scope.partitions)), ledger_json(list(scope.sensitive)))
+        if self.conn.execute(
+            "SELECT 1 FROM facts WHERE subject_entity_id = ?1 AND scope_partitions = ?2 AND scope_sensitive = ?3"
+            " UNION ALL SELECT 1 FROM fact_entities AS x JOIN facts AS f ON f.fact_id = x.fact_id"
+            " WHERE x.entity_id = ?1 AND f.scope_partitions = ?2 AND f.scope_sensitive = ?3"
+            " UNION ALL SELECT 1 FROM relations WHERE subject_entity_id = ?1 AND scope_partitions = ?2 AND scope_sensitive = ?3"
+            " UNION ALL SELECT 1 FROM relations WHERE object_entity_id = ?1 AND scope_partitions = ?2 AND scope_sensitive = ?3"
+            " UNION ALL SELECT 1 FROM relations WHERE org_entity_id = ?1 AND scope_partitions = ?2 AND scope_sensitive = ?3"
+            " LIMIT 1",
+            mine,
+        ).fetchone():
+            return True
+        rows = self.conn.execute(
+            "SELECT DISTINCT p.partitions, p.sensitive FROM aliases AS a JOIN evidence AS v ON v.alias_id = a.alias_id"
+            " JOIN packets AS p ON p.packet_id = v.packet_id AND p.revision = v.revision WHERE a.entity_id = ?",
+            (entity_id,),
+        ).fetchall()
+        return any(scope_from_row(row["partitions"], row["sensitive"]) == scope for row in rows) or self.open_ambiguity(
+            entity_id, scope
+        )
+
     def _alias_candidates(self, key: str, entity_type: str, scope: Scope) -> list[str]:
         """按别名找实体：只认出处和这个窗口可见范围一样的别名（D30：看不到的内容不能把两个叫法连起来）。"""
         rows = self.conn.execute(
@@ -298,9 +342,7 @@ class EntityResolver:
             {row["entity_id"] for row in rows if scope_from_row(row["partitions"], row["sensitive"]) == scope}
         )
 
-    def has_open_ambiguity(
-        self, entity_id: str, scope: Scope, known: dict[tuple[str, str], bool] | None = None
-    ) -> bool:
+    def open_ambiguity(self, entity_id: str, scope: Scope, known: dict[tuple[str, str], bool] | None = None) -> bool:
         """这个实体在这个可见范围里有没有处理的歧义（D30：别的范围里的歧义不算）。没记范围的旧条目哪个范围都算。
 
         known 不是 None 时，查过的（实体、范围）记在里面，再问就不再查：调用的地方要保证这期间待确认没有变（_supersede）。"""
@@ -333,7 +375,7 @@ class EntityResolver:
     def _ambiguous(
         self, entity_id: str, name: str, entity_type: str, candidates: Sequence[str], window: Window, now: str
     ) -> None:
-        if self.has_open_ambiguity(entity_id, window.scope) or self._decided_ambiguity(entity_id, window.scope):
+        if self.open_ambiguity(entity_id, window.scope) or self._decided_ambiguity(entity_id, window.scope):
             return  # 还没处理的不重复进；主人定过的（两边都留）不再问：包重发以后实体删了又建，决定还算数
         claims = {
             "entity_id": entity_id,
@@ -367,34 +409,59 @@ class EntityResolver:
             raw = self.conn.execute("SELECT * FROM raw_sentences WHERE sentence_id = ?", (line.sentence_id,)).fetchone()
             if raw is None:
                 continue
-            key = name_key(text)
-            alias_id = alias_id_of(entity_id, key)
-            cursor = self.conn.execute(
-                "INSERT OR IGNORE INTO aliases (alias_id, entity_id, alias, status, created_at, alias_key)"
-                " VALUES (?, ?, ?, 'verified', ?, ?)",
-                (alias_id, entity_id, text, now, key),
-            )
-            self.stats.aliases_created += cursor.rowcount
-            # 同一个实体、同一个写法以前记过（编号可能是旧规则算的），用它实际的编号
-            existing = self.conn.execute(
-                "SELECT alias_id FROM aliases WHERE alias_id = ? OR (entity_id = ? AND alias = ?) ORDER BY alias_id = ? DESC",
-                (alias_id, entity_id, text, alias_id),
-            ).fetchone()
-            if existing is None:
-                return
-            self.conn.execute(
-                "INSERT OR IGNORE INTO evidence (alias_id, packet_id, revision, sentence_id, quote, position, created_at, window_id,"
-                " source, origin, speaker_role, sentence_hash, message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    existing["alias_id"],
-                    line.packet_id,
-                    line.revision,
-                    line.sentence_id,
-                    quote,
-                    ledger_json(evidence_position(raw)),
-                    now,
-                    item.window.window_id,
-                    *self.evidence.metadata(line.packet_id, line.revision, line.sentence_id),
-                ),
+            self.put_alias(
+                entity_id,
+                text,
+                now,
+                line.packet_id,
+                line.revision,
+                line.sentence_id,
+                quote,
+                ledger_json(evidence_position(raw)),
+                item.window.window_id,
             )
             return
+
+    def put_alias(
+        self,
+        entity_id: str,
+        name: str,
+        now: str,
+        packet_id: str,
+        revision: int,
+        sentence_id: str,
+        quote: str,
+        position: str,
+        window_id: str,
+    ) -> None:
+        """记一个“也叫”（编号照写法算；同一个实体、同一个写法以前记过的，编号可能是旧规则算的，用它实际的编号），连同它出自
+        的那一句（证据：来源这些照包登记、原文索引）。写账认出来的、共享带出去的名字一样（减肥块 5 并的两处）。"""
+        key = name_key(name)
+        alias_id = alias_id_of(entity_id, key)
+        cursor = self.conn.execute(
+            "INSERT OR IGNORE INTO aliases (alias_id, entity_id, alias, status, created_at, alias_key)"
+            " VALUES (?, ?, ?, 'verified', ?, ?)",
+            (alias_id, entity_id, name, now, key),
+        )
+        self.stats.aliases_created += cursor.rowcount
+        existing = self.conn.execute(
+            "SELECT alias_id FROM aliases WHERE alias_id = ? OR (entity_id = ? AND alias = ?) ORDER BY alias_id = ? DESC",
+            (alias_id, entity_id, name, alias_id),
+        ).fetchone()
+        if existing is None:
+            return
+        self.conn.execute(
+            "INSERT OR IGNORE INTO evidence (alias_id, packet_id, revision, sentence_id, quote, position, created_at, window_id,"
+            " source, origin, speaker_role, sentence_hash, message_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                existing["alias_id"],
+                packet_id,
+                revision,
+                sentence_id,
+                quote,
+                position,
+                now,
+                window_id,
+                *self.evidence.metadata(packet_id, revision, sentence_id),
+            ),
+        )

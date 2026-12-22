@@ -11,7 +11,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
-from javmem.application.extraction import precheck, prer, reljudge
+from javmem.application.extraction import precheck_run, prer, reljudge
 from javmem.application.extraction.batch import load_queued
 from javmem.application.extraction.extract import (
     PRE_R_PROMPTS,
@@ -25,7 +25,7 @@ from javmem.application.extraction.extract import (
 )
 from javmem.application.extraction.prea import PRE_A_VERSION
 from javmem.application.extraction.preb import LocalModel, PreB, PreBSettings
-from javmem.application.extraction.recheck import plan_recheck, run_recheck, summarize_recheck
+from javmem.application.extraction.recheck_run import plan_recheck, run_recheck, summarize_recheck
 from javmem.application.extraction.verify import verify_windows
 from javmem.application.extraction.write import writer_options
 from javmem.application.governance.withdraw import requeue_packets
@@ -220,7 +220,7 @@ def _cmd_extract(args: argparse.Namespace, settings: Settings) -> int:
                     + "；L3 还没结果的窗口抽完才知道"
                 )
                 if fact_spec is not None:  # 进图前检查（J5.3）：过了规则的事实，和判断 C 一样数
-                    facts = precheck.plan_fact_judge(
+                    facts = precheck_run.plan_fact_judge(
                         plan_items,
                         store,
                         fact_spec,
@@ -337,7 +337,7 @@ def _cmd_extract(args: argparse.Namespace, settings: Settings) -> int:
                 }
                 if prechecks is not None and fact_spec is not None and judge_result.stopped is None:
                     # 进图前检查（J5.3）：过了规则的事实也照判断 C 的两档判，同一个标签、预算、截止时间
-                    fact_result = precheck.run_fact_judge(
+                    fact_result = precheck_run.run_fact_judge(
                         judged_items,
                         fact_spec,
                         store,
@@ -348,8 +348,8 @@ def _cmd_extract(args: argparse.Namespace, settings: Settings) -> int:
                         options=replace(options, retry_failed=args.retry_failed_judge),
                         log=emit,
                     )
-                    facts_now = precheck.summarize(
-                        precheck.apply(judged_now, store, fact_spec, patterns, strict=prechecks.strict)
+                    facts_now = precheck_run.summarize(
+                        precheck_run.apply(judged_now, store, fact_spec, patterns, strict=prechecks.strict)
                     )
                     # 还没判完的窗口只算事实的：判断 C 还没判完的另算（和 verify 一样，审阅第 11 条）
                     facts_now["windows_waiting"] = int(cast(int, facts_now["windows_waiting"])) - int(

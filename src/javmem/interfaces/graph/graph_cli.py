@@ -26,6 +26,7 @@ from pathlib import Path
 from javmem.application.graph.hook import default_gate, embedding_recorder
 from javmem.application.graph.project import PROJECTION_VERSION
 from javmem.application.graph.sync import (
+    UNCLEAN,
     GraphBusy,
     GraphNotSetUp,
     RelationVectors,
@@ -46,12 +47,10 @@ from javmem.infrastructure.models.embedding import ENV_MODEL as ENV_EMBEDDING_MO
 from javmem.infrastructure.models.embedding import Embedder, EmbeddingSettings, FakeEmbeddings, OpenAIEmbeddings
 from javmem.infrastructure.storage.ledger import LedgerError, open_ledger
 from javmem.infrastructure.storage.vectors import VectorCache
-from javmem.shared.runtime.config import ConfigError, Settings
-from javmem.shared.runtime.paths import inside_repo
+from javmem.shared.runtime.config import ConfigError, Settings, inside_repo
 
-_MAX_CHUNK_SIZE = 5000
-_MAX_IDS_SHOWN = 20
-
+MAX_CHUNK_SIZE = 5000
+PREVIEW_LIMIT = 20
 
 EXIT_OK = 0
 EXIT_ATTENTION = 1
@@ -104,8 +103,8 @@ def run(args: argparse.Namespace, settings: Settings, out: Callable[[str], None]
         if args.graph_command == "export" and args.out and inside_repo(Path(args.out)):
             out("导不了：--out 在仓库里。导出里有内容，要放仓库外")
             return EXIT_INPUT
-        if args.graph_command in ("sync", "rebuild") and not 1 <= args.chunk <= _MAX_CHUNK_SIZE:
-            out(f"--chunk 要在 1 到 {_MAX_CHUNK_SIZE} 之间")
+        if args.graph_command in ("sync", "rebuild") and not 1 <= args.chunk <= MAX_CHUNK_SIZE:
+            out("--chunk 要在 1 到 5000 之间")
             return EXIT_INPUT
         if args.graph_command == "rebuild" and not args.yes:
             out("整张重建会先把图清空：确定的话加 --yes")
@@ -296,9 +295,12 @@ def _status(settings: Settings, library: str, out: Callable[[str], None]) -> int
     if not state.enabled:
         out("这本账还没接上图（javmem graph init）")
         return EXIT_ATTENTION
-    out(
-        f"接上的图：标记 {str(state.marker_id)[:8]}…，图的样子 {state.projection or '还没整张同步过'}，检查 {state.gate or '-'}"
+    shape = (
+        "没清干净（里面可能还有以前的东西，下一次同步先清空）"
+        if state.projection == UNCLEAN
+        else state.projection or "还没整张同步过"
     )
+    out(f"接上的图：标记 {str(state.marker_id)[:8]}…，图的样子 {shape}，检查 {state.gate or '-'}")
     out(f"上次同步：{state.synced_at or '还没有'}；上次整张同步：{state.rebuilt_at or '还没有（下一次同步是整张的）'}")
     names = (("fact", "事"), ("relation", "关系"), ("alias", "别名"), ("entity", "实体"), ("scope", "范围"))
     out("图里（上次写进去的）：" + "、".join(f"{label} {items.get(kind, 0)}" for kind, label in names))
@@ -344,7 +346,7 @@ def _check(settings: Settings, args: argparse.Namespace, graph: neo.NeoGraph, ou
         ids = found[key]
         out(
             f"{label}：{len(ids)}"
-            + (f"（{'、'.join(ids[:_MAX_IDS_SHOWN])}{'……' if len(ids) > _MAX_IDS_SHOWN else ''}）" if ids else "")
+            + (f"（{'、'.join(ids[:20])}{'……' if len(ids) > PREVIEW_LIMIT else ''}）" if ids else "")
         )
     return EXIT_ATTENTION if any(found.values()) else EXIT_OK
 

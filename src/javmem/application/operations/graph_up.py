@@ -192,9 +192,32 @@ def _mounts(docker: Docker, name: str, env: Mapping[str, str]) -> tuple[bool | N
     return running.strip().lower() == "true", sources
 
 
-def _ours(sources: Sequence[str], data: Path) -> bool:
-    from javmem.infrastructure.graph.mounts import same_dir
+_DESKTOP = "/run/desktop/mnt/host/"
+_DRIVE = re.compile(r"([a-zA-Z])(/.*)?$")  # /run/desktop/mnt/host/ 后面一个字母就是盘符（e/…）；wsl/… 这种不是
 
+
+def host_dir(source: str) -> Path | None:
+    """容器挂载的来源 → 本机的目录。Docker Desktop 写成 /run/desktop/mnt/host/q/… 的换成 Q:/…；
+    /run/desktop/mnt/host/ 后面不是盘符的（WSL 的挂载）认不出，回 None。别的照原样。
+    （原来在 javmem.regress.graph，回归搬进额外那一份以后挪到这里，D314 ③；回归那边照旧从这里拿。）"""
+    text = source.replace("\\", "/")
+    if text.lower().startswith(_DESKTOP):
+        found = _DRIVE.match(text[len(_DESKTOP) :])
+        if found is None:
+            return None
+        return Path(found.group(1).upper() + ":" + (found.group(2) or "/"))
+    return Path(text)
+
+
+def same_dir(source: str, want: Path) -> bool:
+    """容器挂载的来源是不是本机的 want 这个目录（大小写、斜杠方向、末尾的斜杠都不算）。"""
+    found = host_dir(source)
+    if found is None:
+        return False
+    return str(found).replace("\\", "/").lower().rstrip("/") == str(want).replace("\\", "/").lower().rstrip("/")
+
+
+def _ours(sources: Sequence[str], data: Path) -> bool:
     return any(same_dir(source, data / "data") for source in sources)
 
 

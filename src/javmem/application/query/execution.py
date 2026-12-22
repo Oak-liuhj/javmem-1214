@@ -17,7 +17,13 @@ from javmem.application.query.common import (
     log_denied,
 )
 from javmem.application.query.view import LedgerView
-from javmem.domain.governance.access import Identity, UnknownIdentity, load_identity
+from javmem.domain.governance.access import (
+    SEE_ALL_REFUSED,
+    Identity,
+    UnknownIdentity,
+    load_identity,
+    see_all_allowed,
+)
 from javmem.infrastructure.storage.ledger import connect_readonly, latest_version, schema_version
 from javmem.shared.runtime.config import ConfigError, Settings
 from javmem.shared.runtime.timeutil import iso
@@ -66,6 +72,11 @@ def run_tool(
     except UnknownIdentity:
         log_denied(settings, settings.caller, tool, UNKNOWN_IDENTITY, as_of)
         return failure(tool, UNKNOWN_IDENTITY, "不认识这个身份。")
+    if not see_all_allowed(
+        identity
+    ):  # 拿这一回读好的身份再核一回：直接调的也挡住，跟 TOOLS 那一道之间也没有空子（第四回专审第 3 条）
+        log_denied(settings, identity.name, tool, FORBIDDEN, as_of)
+        return failure(tool, FORBIDDEN, SEE_ALL_REFUSED)
     try:
         request = parse(arguments, settings)
         forbidden = identity.forbidden_partitions(getattr(request, "partitions", None) or [])

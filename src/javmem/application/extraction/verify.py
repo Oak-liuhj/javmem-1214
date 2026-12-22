@@ -59,7 +59,7 @@ from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from decimal import Decimal
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from javmem.application.extraction.extract import PROMPT_VERSION, Model, prepare
 from javmem.application.extraction.render import RenderedWindow
@@ -74,7 +74,16 @@ from javmem.domain.extraction.normalize import QUOTED_ONLY, Scope
 from javmem.domain.extraction.states import MemoryStatus
 from javmem.domain.extraction.time_evidence import COARSER_PRECISION as COARSER_PRECISION
 from javmem.domain.extraction.time_evidence import Times as Times
-from javmem.domain.extraction.time_evidence import date_matches, days_of, fits_time, mask_dates, strip_times
+from javmem.domain.extraction.time_evidence import (
+    bare_years,
+    date_matches,
+    days_of,
+    fits_time,
+    mask_dates,
+    mask_spans,
+    same_days,
+    strip_times,
+)
 from javmem.domain.extraction.time_evidence import matches_time as matches_time
 from javmem.domain.extraction.time_evidence import said_times as said_times
 from javmem.domain.extraction.time_evidence import sentence_times as sentence_times
@@ -96,7 +105,7 @@ _MAX_SHORT_CLAIM_UNITS = 2
 if TYPE_CHECKING:
     from javmem.application.extraction.relcheck import RelationCheck
 
-L4_VERSION = "l4-v8"  # v5：J2.14 中文规则（口语的数、时刻的写法、语气词、软性变化、否定词后面的那个词）
+L4_VERSION = "l4-v9"  # v5：J2.14 中文规则（口语的数、时刻的写法、语气词、软性变化、否定词后面的那个词）
 # v6（D101）：证据全是只在引用里看到过的话（quoted_only）的事实一律 inferred
 # v7（J4.3）：关系也核（javmem.application.extraction.relcheck 的 R1 到 R6）；事实的核法和 v6 一样
 # v8（D210、D213）：关系加隶属于（允许表、结束词），任职于的结束词认部门；事实的核法和 v7 一样
@@ -143,10 +152,13 @@ def fold_quote(quote: str) -> str:
 
 @dataclass(frozen=True)
 class Finding:
+    """核对规则命中项及说明。"""
+
     rule: str  # L3、G1 到 G7
     code: str
 
     def as_text(self) -> str:
+        """将命中的规则和原因格式化为可读说明。"""
         return f"{self.rule}:{self.code}"
 
 
@@ -177,6 +189,8 @@ class Proof:
 
 @dataclass
 class FactCheck:
+    """单条事实的核对结果及原文依据。"""
+
     index: int  # 在 L3 结果里是第几条，从 0 数
     raw: Mapping[str, object]  # L3 的这条事实，原样
     proofs: list[Proof] = field(default_factory=list)
@@ -193,6 +207,7 @@ class FactCheck:
 
     @property
     def passed(self) -> bool:
+        """返回通过核验的结果或通过状态。"""
         return not self.failures
 
     @property
@@ -204,6 +219,8 @@ class FactCheck:
 
 @dataclass
 class WindowCheck:
+    """按单个窗口汇总事实和关系的核验结果。"""
+
     window_id: str
     scope: Scope
     facts: list[FactCheck]
@@ -215,18 +232,22 @@ class WindowCheck:
 
     @property
     def passed(self) -> list[FactCheck]:
+        """返回通过核验的结果或通过状态。"""
         return [fact for fact in self.facts if fact.passed]
 
     @property
     def quarantined(self) -> list[FactCheck]:
+        """选出未通过核对的事实。"""
         return [fact for fact in self.facts if not fact.passed]
 
     @property
     def passed_relations(self) -> list[RelationCheck]:
+        """返回可以进入合并阶段的关系。"""
         return [relation for relation in self.relations if relation.passed]
 
     @property
     def quarantined_relations(self) -> list[RelationCheck]:
+        """返回需要隔离处理的关系。"""
         return [relation for relation in self.relations if not relation.passed]
 
 
@@ -434,6 +455,7 @@ def _window_facts(refs: Mapping[str, EvidenceRef], extras: Sequence[str]) -> _Wi
             clocks |= found.clock
     spoken = said_times(ref.block.said_at for ref in refs.values())
     spoken.update(times)
+    spoken.years |= set().union(*map(bare_years, texts)) if texts else set()
     everything = texts + list(extras)
     return _WindowFacts(
         numbers=_source_numbers(everything),
@@ -561,15 +583,9 @@ class _Value:
     raw: str = ""  # 写的那个数，去掉千分位（按数值比用）
 
 
-def _mask(text: str, spans: Iterable[tuple[int, int]]) -> str:
-    for start, end in spans:
-        text = text[:start] + " " * (end - start) + text[end:]
-    return text
-
-
 def _values(text: str, *, skip_dates: bool, skip: Sequence[tuple[int, int]] = ()) -> list[_Value]:
     """text 是 normalize_quantity 以后的。skip_dates：G6 查的那几种日期写法、时刻里的数不算；skip 里的那几段也不算。"""
-    masked = _mask(text, skip)
+    masked = mask_spans(text, skip)
     if skip_dates:
         masked = mask_dates(masked)
     found = []
@@ -624,13 +640,13 @@ def _claim_values(claim: str, skip: Sequence[tuple[int, int]] = ()) -> list[_Val
     """事实里的数：阿拉伯数字（日期、时刻里的不算），加上中文写的小数（三点五万、百分之三十）、后面跟着量词的中文数。
     skip 里的那几段不算（当日期对得上原文的月日、几号、季度）。"""
     values = _values(claim, skip_dates=True, skip=skip)
-    masked = _mask(claim, skip)
+    masked = mask_spans(claim, skip)
     for word in _NOT_CN_NUMBER:
         masked = masked.replace(word, " " * len(word))
     masked = _NOT_CN_AMOUNT.sub("  ", masked)
     decimals = zh_numbers.cn_decimals(masked)
     values += [_Value(number, None, alternatives, False) for _, _, number, alternatives in decimals]
-    masked = _mask(masked, [(start, end) for start, end, _, _ in decimals])
+    masked = mask_spans(masked, [(start, end) for start, end, _, _ in decimals])
     for match in _CN_FACT_NUMBER.finditer(masked):
         run = match.group(2) or match.group(3)
         if zh_numbers.after_digit(masked, match.start()) and all(char in "十百千万亿" for char in run):
@@ -1239,10 +1255,6 @@ def _times_differ(one: str, other: str, said: datetime) -> bool:
     return bool(mine) and bool(theirs) and not mine & theirs
 
 
-def _same_days(one: str, other: str, said: datetime) -> bool:
-    return bool(days_of(one, said) & days_of(other, said))
-
-
 def _alike(part: str, fact_text: str) -> bool:
     """（G5）汉字两个一组一半以上在事实里；很短的再一个字一个字比。"""
     if _overlap(part, fact_text) >= _CLAUSE_OVERLAP:
@@ -1263,7 +1275,7 @@ def _hedged_about(texts: Iterable[tuple[str, datetime]], fact_text: str) -> list
                     continue
                 if _alike(plain, fact_text):
                     found.append(clause)
-                elif _same_days(plain, fact_text, said):  # 日子对上了（“明天”写成了“11/11”）：去掉日子再比别的
+                elif same_days(plain, fact_text, said):  # 日子对上了（“明天”写成了“11/11”）：去掉日子再比别的
                     rest = strip_times(plain)
                     if not _content_units(rest) or _alike(rest, strip_times(fact_text)):
                         found.append(clause)
@@ -1469,21 +1481,69 @@ def check_time(
     都对不上的再看窗口里别的行。
     """
     evidence = Times()
-    moments = sorted({proof.said_at for proof in proofs})
-    for shown, said in dict.fromkeys((proof.shown, proof.said_at) for proof in proofs):
-        evidence.update(sentence_times(shown, said))
-
-    # 事实正文可以提及发言时刻，但不能据此补写事件发生时间。
-    claim_times = Times()
-    claim_times.update(evidence)
-    claim_times.update(said_times(moments))
+    clocks: set[tuple[int, int]] = set()
+    seen: set[tuple[str, datetime]] = set()
+    for proof in proofs:
+        if (proof.shown, proof.said_at) not in seen:
+            seen.add((proof.shown, proof.said_at))
+            found = sentence_times(proof.shown, proof.said_at)
+            evidence.update(found)
+            evidence.years |= bare_years(proof.shown)
+            clocks |= found.clock
+    spoken = said_times(proof.said_at for proof in proofs)
+    for_text = Times()
+    for_text.update(evidence)
+    for_text.update(spoken)
+    findings: list[Finding] = []
     notes: list[str] = []
     claim = str(fact.get("text") or "") + " " + str(fact.get("value") or "")
-    dates_ok = _supported_dates(claim, moments, claim_times, window, notes)
-    clocks_ok = _supported_clocks(claim, moments, claim_times, window, notes)
-    findings = [] if dates_ok and clocks_ok else [Finding("G6", "time_unsupported")]
-    occurred_at, precision = _event_time(fact, proofs, evidence, window, notes)
-    return findings, notes, occurred_at, precision
+    said_moments = sorted({proof.said_at for proof in proofs})
+    unsupported = False
+    for said in said_moments[:1]:
+        for one in text_times(claim, said):
+            if fits_time(one, for_text):
+                continue
+            if fits_time(one, window.spoken):
+                notes.append("G6:time_elsewhere")
+                continue
+            unsupported = True
+            break
+    allowed_clocks = clocks | {(moment.hour, moment.minute) for moment in said_moments}
+    for hour, minute in zh_clock.hhmm(normalize_quantity(claim)):
+        if (hour, minute) in allowed_clocks:
+            continue
+        if (hour, minute) in window.clocks:
+            notes.append("G6:time_elsewhere")
+            continue
+        unsupported = True
+        break
+    if unsupported:
+        findings.append(Finding("G6", "time_unsupported"))
+    raw_value = fact.get("occurred_at")
+    if raw_value is None or (isinstance(raw_value, str) and not raw_value.strip()):
+        return findings, notes, None, "unknown"
+    parsed = parse_occurred(raw_value)
+    value = parsed.local(proofs[0].said_at.utcoffset()) if parsed is not None else None
+    if value is None:
+        notes.append("G6:time_dropped")
+        return findings, notes, None, "unknown"
+    if fact.get("time_precision") != value.precision:
+        notes.append("G6:precision_fixed")
+    precision: str | None = value.precision
+    while precision is not None:
+        lowered = precision != value.precision
+        if matches_time(value, precision, evidence):
+            if lowered:
+                notes.append("G6:precision_lowered")
+            return findings, notes, value.at(precision), precision
+        if matches_time(value, precision, window.times):
+            notes.append("G6:time_elsewhere")
+            if lowered:
+                notes.append("G6:precision_lowered")
+            return findings, notes, value.at(precision), precision
+        precision = COARSER_PRECISION[precision]
+    notes.append("G6:time_dropped")
+    return findings, notes, None, "unknown"
 
 
 def _supported_dates(
@@ -1679,6 +1739,7 @@ def check_fact(
     entities: Mapping[str, Mapping[str, object]],
     window: _WindowFacts,
 ) -> FactCheck:
+    """按规则顺序核查事实与其引用的证据。"""
     result = FactCheck(index=index, raw=fact)
     result.status = VERIFIED if fact.get("certainty") == "stated" else INFERRED
     _validate_fact_input(fact, result)
@@ -1775,23 +1836,7 @@ def summarize_checks(checks: Sequence[WindowCheck]) -> dict[str, object]:
     from javmem.application.extraction.relcheck import summarize_relations
 
     facts = [fact for check in checks for fact in check.facts]
-    by_rule: dict[str, int] = {}
-    by_code: dict[str, int] = {}
-    first: dict[str, int] = {}
-    notes: dict[str, int] = {}
-    dropped: dict[str, int] = {}
-    for fact in facts:
-        for rule in sorted({finding.rule for finding in fact.failures}, key=RULE_ORDER.index):
-            by_rule[rule] = by_rule.get(rule, 0) + 1
-        for code in sorted({finding.as_text() for finding in fact.failures}):
-            by_code[code] = by_code.get(code, 0) + 1
-        if fact.first_rule is not None:
-            first[fact.first_rule] = first.get(fact.first_rule, 0) + 1
-        if fact.passed:
-            for note in fact.notes:
-                notes[note] = notes.get(note, 0) + 1
-            for _, finding in fact.dropped:
-                dropped[finding.as_text()] = dropped.get(finding.as_text(), 0) + 1
+    by_rule, by_code, first, notes, dropped = tally(facts, RULE_ORDER)
     return {
         "l4_version": L4_VERSION,
         "windows": len(checks),
@@ -1869,3 +1914,26 @@ def verify_windows(
             continue
         checked.append(Checked(window, rendered, key, extraction, check))
     return checked
+
+
+def tally(items: Iterable[Any], rule_order: Sequence[str]) -> tuple[dict[str, int], ...]:
+    """一批事实（或者关系）的数（summarize_checks、relcheck.summarize_relations 一样的那一段）：每条规则拦下多少（一条没过
+    几条规则就各算一次，照 rule_order 的先后）、每个原因多少、按第一条没过的规则、过了的上面的记号、过了的去掉的证据。"""
+    by_rule: dict[str, int] = {}
+    by_code: dict[str, int] = {}
+    first: dict[str, int] = {}
+    notes: dict[str, int] = {}
+    dropped: dict[str, int] = {}
+    for item in items:
+        for rule in sorted({finding.rule for finding in item.failures}, key=rule_order.index):
+            by_rule[rule] = by_rule.get(rule, 0) + 1
+        for code in sorted({finding.as_text() for finding in item.failures}):
+            by_code[code] = by_code.get(code, 0) + 1
+        if item.first_rule is not None:
+            first[item.first_rule] = first.get(item.first_rule, 0) + 1
+        if item.passed:
+            for note in item.notes:
+                notes[note] = notes.get(note, 0) + 1
+            for _, finding in item.dropped:
+                dropped[finding.as_text()] = dropped.get(finding.as_text(), 0) + 1
+    return by_rule, by_code, first, notes, dropped

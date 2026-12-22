@@ -108,7 +108,7 @@ def test_freeze_refuses_unknown_and_hidden_facts(world: World) -> None:
 
 
 def test_freeze_is_busy_while_writing(world: World) -> None:
-    from javmem.infrastructure.storage.write_lock import WriteLock
+    from javmem.application.extraction.write import WriteLock
 
     deliver(world, day_packet("2026-11-01", "我：越南那批订单 11-15 出货。"))
     write(world, ship_extract).close()
@@ -241,7 +241,7 @@ def test_open_items_older_than_30_days_keep_both(world: World, capsys: pytest.Ca
 
 
 def test_reminder_counts_but_does_not_expire_while_writing(world: World) -> None:
-    from javmem.infrastructure.storage.write_lock import WriteLock
+    from javmem.application.extraction.write import WriteLock
 
     frozen_and_contradicted(world)
     created = datetime.fromisoformat(str(world.rows("SELECT created_at FROM review_queue")[0]["created_at"]))

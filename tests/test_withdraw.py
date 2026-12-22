@@ -488,3 +488,73 @@ def test_a_mail_packet_that_shared_a_window_is_queued_even_without_the_store(wor
     report = withdraw(world.settings, "prod", packets=[MAIL_ID], store_dir=tmp_path / "no-store")
     assert report.store_windows == 0 and later in report.requeued  # 新建的空结果库里什么都没有，账本自己认得出
     assert world.packet_row(later)["extraction"] == "queued"
+
+
+# ---------- 审阅写账那一份低 4：尺子走不到、平常的测试也没钉住的两处 ----------
+
+
+def test_a_frozen_fact_keeps_the_evidence_left_when_one_of_its_packets_is_withdrawn(
+        world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """冻结的事实证据在两个包里（两个来源）、说法已经没了：整本重建时抽不出它，照导出的补回来（没有说法，证据落在新账本里两个包的
+    同一句上）。撤回其中一个包：指着它的证据删掉，剩下那个包的证据留着、事实不藏，来源照剩下的算。"""
+    from test_withdraw_review import rebuilt_world
+    from test_write import ship_extract, write
+
+    from javmem.application.governance.decisions import export_decisions, import_decisions
+    from javmem.application.governance.review import freeze
+
+    first = day_packet("2026-11-01", "我：越南那批订单 11-15 出货。")
+    second = day_packet("2026-11-02", "我：越南那批订单 11-15 出货。", source="books-bot")
+    deliver(world, first)
+    deliver(world, second, folder="inbox/books-bot")
+    write(world, ship_extract).close()
+    [fact] = world.rows("SELECT fact_id, sources FROM facts WHERE value = '11-15'")
+    assert json.loads(fact["sources"]) == ["books-bot", "desk-bot"]
+    freeze(world.settings, "prod", [fact["fact_id"]])
+    exported = export_decisions(world.settings, "prod")
+
+    new = rebuilt_world(tmp_path, monkeypatch)
+    deliver(new, first)
+    deliver(new, second, folder="inbox/books-bot")
+    write(new, lambda window: {"entities": [], "facts": []}).close()  # 重建时抽不出它
+    assert import_decisions(new.settings, "prod", exported).recreated == [fact["fact_id"]]
+    assert new.rows("SELECT count(*) AS n FROM fact_claims WHERE fact_id = ?", fact["fact_id"])[0]["n"] == 0
+    assert sorted(row["packet_id"] for row in new.rows("SELECT packet_id FROM evidence WHERE fact_id = ?", fact["fact_id"])) == [
+        "2026-11-01_2330_desk-bot", "2026-11-02_2330_books-bot"]
+
+    withdraw(new.settings, "prod", packets=["2026-11-01_2330_desk-bot"])
+
+    left = new.rows("SELECT packet_id FROM evidence WHERE fact_id = ?", fact["fact_id"])
+    assert [row["packet_id"] for row in left] == ["2026-11-02_2330_books-bot"]
+    [after] = new.rows("SELECT * FROM facts WHERE fact_id = ?", fact["fact_id"])
+    assert after["withdrawn_at"] is None and after["pending_reason"] is None and after["frozen"] == 1
+    assert json.loads(after["sources"]) == ["books-bot"]
+
+
+def test_withdrawing_the_first_sentence_of_a_fact_claim_moves_who_said_it_and_when(world: World) -> None:
+    """一处事实说法有三句证据、头一句是别人（老周）说的：按句撤回头一句，这处说法的说话人、最早说的时候跟着换成新的头一句。"""
+    from test_write import l3_fact, write
+
+    def keys(window):  # type: ignore[no-untyped-def]
+        lines = [line for line in window.targets if "钥匙" in line.text]
+        fact = l3_fact(window, lines[0].text.rstrip("。"), "备用钥匙和钥匙柜的事")
+        fact["evidence"] = [{"ref": line.ref, "quote": line.text.rstrip("。")} for line in lines]
+        return {"entities": [], "facts": [fact]}
+
+    deliver(world, day_packet("2026-11-03", "老周：备用钥匙放在前台第二个抽屉。", "我：钥匙柜的密码改成了六位数。",
+                              "我：钥匙我放回前台了。"))
+    write(world, keys).close()
+    [claim] = world.rows("SELECT * FROM fact_claims")
+    proofs = json.loads(claim["proofs"])
+    assert len(proofs) == 3 and claim["speaker"] == "老周" and claim["said_from_epoch"] == proofs[0]["said_epoch"]
+
+    withdraw(world.settings, "prod", sentences=[proofs[0]["sentence_id"]])
+
+    [after] = world.rows("SELECT * FROM fact_claims WHERE claim_id = ?", claim["claim_id"])
+    left = json.loads(after["proofs"])
+    assert [proof["sentence_id"] for proof in left] == [proof["sentence_id"] for proof in proofs[1:]]
+    assert after["speaker"] == left[0]["speaker"] != "老周"
+    assert after["speaker_role"] == left[0]["speaker_role"]
+    assert (after["said_from"], after["said_from_epoch"]) == (left[0]["said_at"], left[0]["said_epoch"])
+    assert after["said_from_epoch"] > claim["said_from_epoch"]
+    assert (after["said_to"], after["said_to_epoch"]) == (left[-1]["said_at"], left[-1]["said_epoch"])

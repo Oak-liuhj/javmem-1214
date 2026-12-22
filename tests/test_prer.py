@@ -12,8 +12,8 @@ from test_relations_write import bank_extract, resent
 from test_relcheck import BANK, OWNER, STOCK, relation
 from test_write import day_packet, deliver, write
 
-from javmem.application.extraction import prer, recheck, relcheck
-from javmem.application.extraction.batch import load_queued, queued_packets
+from javmem.application.extraction import prer, recheck_run, relcheck
+from javmem.application.extraction.batch import load_queued
 from javmem.application.extraction.extract import (
     PRE_A_PROMPTS,
     PRE_R_PROMPTS,
@@ -385,13 +385,6 @@ def test_cli_other_prompts_extract_the_whole_queue(world: World, monkeypatch: py
         assert conn.execute("SELECT count(DISTINCT window_id) FROM windows").fetchone()[0] == 2
 
 
-def test_queued_packets_come_in_export_order(world: World) -> None:
-    deliver(world, day_packet("2026-11-06", "我：6 张。"), day_packet("2026-11-05", "我：5 张。"))
-    assert [(packet_id, state) for packet_id, _, state in queued_packets(world.settings, "prod")] == [
-        (DAY5, "queued"), ("2026-11-06_2330_desk-bot", "queued")
-    ]
-
-
 # ---------- 撤回、彻底删除 ----------
 
 
@@ -479,7 +472,7 @@ def test_the_fact_recheck_does_not_send_the_block(world: World) -> None:
                        pre_r=prer.PreR(world.settings.library("prod").db_path))
         (item,) = verify_windows(windows, store, fake, PATTERNS, prompt=SOL_R)
     assert RELATIONS_HEADER in item.rendered.text
-    request = recheck.build_request(item, PATTERNS)
+    request = recheck_run.build_request(item, PATTERNS)
     assert request is not None and RELATIONS_HEADER not in request.text and "X1 票据还在海港银行" in request.text
 
 
@@ -624,8 +617,8 @@ def test_review_mail_one_packet_then_plain_write_moves_on(
     world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """邮件包一次抽一个：抽时切出来的窗口，要和写账时切出来的一样（不然写不进去，一直抽同一个）；写账不点名包时也只写最早那个。"""
-    from test_quote_only import deliver as deliver_mail
-    from test_quote_only import mail, mail_packet
+    from quote_world import deliver as deliver_mail
+    from quote_world import mail, mail_packet
 
     first = mail_packet(3, mail("<m1@example.org>", "2026-11-03T09:00:00+08:00", ["Crates leave on Friday."]))
     second = mail_packet(4, mail("<m2@example.org>", "2026-11-04T09:00:00+08:00", ["Thanks, noted."], reply_to="<m1@example.org>"))
@@ -641,10 +634,10 @@ def test_review_mail_one_packet_then_plain_write_moves_on(
 def test_review_one_packet_windows_match_write_packet_windows(world: World) -> None:
     """拆开的邮件包 M1 ← M2 ← M3，M2 写完了，M1、M3 排着：只抽 M1 时窗口里不能带上 M3 的上一包 M2 当上文。"""
     from helpers import build_mail_packet
-    from test_quote_only import deliver as deliver_mail
-    from test_quote_only import mail
+    from quote_world import deliver as deliver_mail
+    from quote_world import mail
 
-    from javmem.interfaces.extraction.options import one_packet
+    from javmem.application.extraction.batch import one_packet
 
     def part(day: int, prev: str | None, message: str, reply: str | None, text: str) -> str:
         fields = {"continues": prev} if prev else {}

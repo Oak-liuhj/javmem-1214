@@ -6,12 +6,14 @@ import argparse
 import json
 import sqlite3
 import time
+from collections import Counter
 from collections.abc import Iterable
 from pathlib import Path
 
 from javmem.application.intake.convert12 import ConvertReport, convert_directory, load_convert_config
 from javmem.application.intake.intake import (
     ACCEPTED,
+    ERROR,
     FAILED,
     RECOVERED,
     REPLACED,
@@ -88,15 +90,17 @@ def _cmd_intake(args: argparse.Namespace, settings: Settings) -> int:
     """跑一遍收件。--watch 时一直跑，每隔几秒一遍，Ctrl+C 停。"""
     if args.watch is None:
         try:
-            report = run_intake(settings)
+            report = run_intake(settings, outward_rebuild=args.outward_rebuild)
         except IntakeBusy as busy:
             emit(str(busy))
             return EXIT_BUSY
         _print_intake(report)
-        return EXIT_ATTENTION if report.count(INTAKE_ERROR) else EXIT_OK
+        return EXIT_ATTENTION if report.count(ERROR) else EXIT_OK
 
     if args.watch <= 0:
         raise ConfigError("--watch 要大于 0")
+    if args.outward_rebuild:
+        raise ConfigError("--outward-rebuild 只给整本重建跑一遍收件用，不能跟 --watch 一起")
     try:
         while True:
             try:
@@ -139,6 +143,12 @@ def _print_convert(report: ConvertReport) -> None:
     emit(f"附件：{count_text(_sum_counts(p.attachments for p in report.packages))}")
     emit(f"打码：{count_text(_sum_counts(p.redactions for p in report.packages))}")
     emit(f"警告：{count_text(_sum_counts(p.warnings for p in report.packets))}")
+    if report.retractions or report.unresolved:  # 给了 --refs 的（D482）：隔批的撤回、改正
+        reasons = Counter(str(one["reason"]) for one in report.unresolved)
+        emit(
+            f"隔批的撤回、改正：写成撤回单 {len(report.retractions)} 项，没写的 {len(report.unresolved)} 项"
+            + (f"（{count_text(dict(reasons))}）" if reasons else "")
+        )
 
 
 def _cmd_convert(args: argparse.Namespace, settings: Settings) -> int:
@@ -161,6 +171,7 @@ def _cmd_convert(args: argparse.Namespace, settings: Settings) -> int:
         revision=args.revision,
         max_chars=args.max_chars,
         attachments_dir=Path(args.attachments) if args.attachments else None,
+        refs_dir=Path(args.refs) if args.refs else None,
     )
     if args.report:
         Path(args.report).write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=1), encoding="utf-8")
@@ -229,6 +240,11 @@ def register(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> N
 
     intake = commands.add_parser("intake", help="收件：校验、去重、登记、归档")
     intake.add_argument("--watch", type=float, metavar="秒", help="一直跑，每隔这么多秒收一遍")
+    intake.add_argument(
+        "--outward-rebuild",
+        action="store_true",
+        help="整本重建用（javmem rebuild 给）：明说才放的放出来源的包照归档收；平常别用",
+    )
     intake.set_defaults(func=_cmd_intake)
 
 
@@ -247,6 +263,11 @@ def register_imports(commands: argparse._SubParsersAction[argparse.ArgumentParse
         help="附件的文件在 目录/<1.2 包号>/ 下，按 relative_path 找。不写就在 1.2 包所在的目录找。只读",
     )
     convert.add_argument("--report", help="把逐包、逐条的结果写成 JSON。不要放在收件目录里")
+    convert.add_argument(
+        "--refs",
+        metavar="目录",
+        help="投过的 1.2 包（上一包、撤回改正指着的），只当参照、不写出来：隔批的撤回、改正写进报告的 retractions（D482，feed12 给）",
+    )
     convert.set_defaults(func=_cmd_convert)
 
     mail = commands.add_parser("mail-import", help="把 .eml、.mbox 转成邮件包")

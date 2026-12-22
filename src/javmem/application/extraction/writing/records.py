@@ -14,6 +14,7 @@ from javmem.domain.extraction.normalize import Scope
 class WriteStats:
     """同一批写入共享的计数，按窗口累计。"""
 
+    asking_dropped: int = 0  # 问句推断的说法不能作为新证据。
     windows: int = 0
     windows_skipped: int = 0  # 同一个结果库的键、同一版规则已经写过的，不重写
     windows_stale: int = 0  # 取窗口以后包换了版本、撤回了，不写

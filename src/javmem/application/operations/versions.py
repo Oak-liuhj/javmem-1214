@@ -33,11 +33,6 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from javmem.application.operations.probes import ProbeCall
-
 import argparse
 import hashlib
 import json
@@ -50,6 +45,7 @@ from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timezone
 from importlib import metadata
 from pathlib import Path
+from typing import TYPE_CHECKING, TypeGuard
 from urllib.parse import urlsplit
 
 FORMAT = "javmem-versions/1"
@@ -70,6 +66,7 @@ Out = Callable[[str], None]
 
 
 def code_info() -> dict[str, object]:
+    """返回本地代码版本与检出状态。"""
     import javmem
 
     root = Path(javmem.__file__).resolve().parents[2]
@@ -86,7 +83,16 @@ def code_info() -> dict[str, object]:
             )
             # --no-optional-locks（D245）：git status 不顺手改写那个仓库的 .git/index，几个会话同时用 git 时不撞索引的锁
             dirty = subprocess.run(
-                ["git", "--no-optional-locks", "-C", str(root), "status", "--porcelain", "--", "src"],
+                [
+                    "git",
+                    "--no-optional-locks",
+                    "-C",
+                    str(root),
+                    "status",
+                    "--porcelain",
+                    "--",
+                    "src",
+                ],
                 capture_output=True,
                 encoding="utf-8",
                 timeout=30,
@@ -101,15 +107,17 @@ def code_info() -> dict[str, object]:
 
 
 def python_info() -> dict[str, object]:
+    """记录解释器和运行环境版本。"""
     return {"version": platform.python_version(), "implementation": platform.python_implementation()}
 
 
 def packages() -> dict[str, str]:
-    """这个环境里装的每个包（名字小写、`_` 换成 `-`）和版本；javmem 自己不列（版本在“代码”里）。"""
+    """这个环境里装的每个包（名字小写、`_` 换成 `-`）和版本；javmem 自己不列（版本在“代码”里），旧环境的拆包标记
+    javmem-extra 也不列（便于和旧版本基准比较）。"""
     found: dict[str, str] = {}
     for dist in metadata.distributions():
         name = (dist.metadata.get("Name") or "").strip().lower().replace("_", "-")
-        if name and name != "javmem":
+        if name and name not in ("javmem", "javmem-extra"):
             found[name] = dist.version
     return dict(sorted(found.items()))
 
@@ -118,15 +126,16 @@ def packages() -> dict[str, str]:
 
 
 def open_readonly(path: Path) -> sqlite3.Connection:
-    """只读打开（巡检读结果库也用它）。旁边没有 -wal 的用 immutable（不在旁边留 -shm）。"""
+    """只读打开（巡检读结果库也用它）。旁边没有 -wal 的用 immutable（不在旁边留 -shm）。文件不在的报错，不建一个空的。"""
     uri = path.resolve().as_uri()
     wal = path.with_name(path.name + "-wal")
-    conn = sqlite3.connect(f"{uri}?mode=ro" if wal.exists() else f"{uri}?immutable=1", uri=True, timeout=5)
+    conn = sqlite3.connect(f"{uri}?mode=ro" if wal.exists() else f"{uri}?mode=ro&immutable=1", uri=True, timeout=5)
     conn.row_factory = sqlite3.Row
     return conn
 
 
 def ledger_info(data_dir: Path | None) -> dict[str, object]:
+    """获取当前库的账本版本。"""
     from javmem.infrastructure.storage.ledger import latest_version
     from javmem.shared.runtime.config import LIBRARY_NAMES
 
@@ -151,6 +160,7 @@ def ledger_info(data_dir: Path | None) -> dict[str, object]:
 
 
 def rules() -> dict[str, str]:
+    """列出本次运行实际使用的规则版本。"""
     from javmem.application.extraction.prea import PRE_A_VERSION
     from javmem.application.extraction.preb import PRE_B_VERSION
     from javmem.application.extraction.precheck import GATE_VERSION
@@ -169,6 +179,7 @@ def rules() -> dict[str, str]:
     from javmem.domain.language.search import VERSION as SEARCH_NORM_VERSION
     from javmem.infrastructure.graph.dirty import TRIGGERS_VERSION
 
+    pre_r = {"pre_r": PRE_R_VERSION}
     return {
         "L1": L1_VERSION,
         "L2": L2_VERSION,
@@ -177,7 +188,7 @@ def rules() -> dict[str, str]:
         "L5": L5_VERSION,
         "pre_a": PRE_A_VERSION,
         "pre_b": PRE_B_VERSION,
-        "pre_r": PRE_R_VERSION,
+        **pre_r,
         "precheck": GATE_VERSION,
         "correct_words": CORRECT_WORDS_VERSION,
         "answers": ANSWERS_VERSION,
@@ -197,8 +208,8 @@ def prompts(env: Mapping[str, str] | None = None) -> dict[str, str]:
     from javmem.application.extraction.extract import ENV_PROMPT_FILE, PROMPTS, prompt_fingerprint, read_prompt_file
     from javmem.application.extraction.samecheck import JUDGE_PROMPT_VERSION as MERGE_VERSION
     from javmem.application.extraction.samecheck import judge_fingerprint as merge_fingerprint
-    from javmem.application.extraction.soft.judge import PROMPT_VERSION as SOFT_VERSION
-    from javmem.application.extraction.soft.judge import prompt_fingerprint as soft_fingerprint
+    from javmem.application.extraction.soft.verdicts import PROMPT_VERSION as SOFT_VERSION
+    from javmem.application.extraction.soft.verdicts import prompt_fingerprint as soft_fingerprint
     from javmem.shared.runtime.config import ConfigError
 
     out = {f"l3:{version}": prompt_fingerprint(version) for version in sorted(PROMPTS)}
@@ -225,6 +236,7 @@ def prompts(env: Mapping[str, str] | None = None) -> dict[str, str]:
 
 
 def is_official(url: str, official: str) -> bool:
+    """判断是否使用正式发布的配置。"""
     return url.rstrip("/").lower() == official.rstrip("/").lower()
 
 
@@ -239,6 +251,7 @@ def models(env: Mapping[str, str]) -> dict[str, object]:
     """要的是哪个：照环境变量（和抽、写账时读的同一套），写错了的照实写“写错了”，不报配置错误。密钥只说设没设。"""
     from javmem.application.extraction import preb, reljudge
     from javmem.application.extraction.extract import prompt_from_env
+    from javmem.domain.governance import answers
     from javmem.infrastructure.models import claude, embedding, llm
     from javmem.shared.runtime.config import ConfigError
 
@@ -295,6 +308,7 @@ def models(env: Mapping[str, str]) -> dict[str, object]:
         "url_set": bool(env.get(reljudge.ENV_URL, "").strip()),
     }
     out["precheck"] = env.get("JAVMEM_PRECHECK", "").strip() or "off"
+    out["chat_answers"] = env.get(answers.ENV_ANSWERS, "").strip() or "off"
     return out
 
 
@@ -391,7 +405,11 @@ def served(stores: Iterable[Path], soft_stores: Iterable[Path], ledger: Path | N
 # ---------- 探针 ----------
 
 
-def _probe_recorder(ledger: Path | None, tag: str) -> Callable[[ProbeCall], None] | None:
+if TYPE_CHECKING:
+    from javmem.application.operations.probes import ProbeCall, Record
+
+
+def _probe_recorder(ledger: Path | None, tag: str) -> Record | None:
     if ledger is None:
         return None
     from javmem.shared.runtime.usage import TokenLedger
@@ -405,24 +423,24 @@ def _probe_recorder(ledger: Path | None, tag: str) -> Callable[[ProbeCall], None
                 "tag": tag,
                 "purpose": call.purpose,
                 "model": call.model,
-                "window_id": f"probe#{call.index}",  # type: ignore[attr-defined]
+                "window_id": f"probe#{call.index}",
                 "cache_key": "",
                 "attempt": getattr(call, "attempt", 1),
-                "status": call.status,  # type: ignore[attr-defined]
+                "status": call.status,
                 "input_tokens": call.input_tokens,
-                "output_tokens": call.output_tokens,  # type: ignore[attr-defined]
+                "output_tokens": call.output_tokens,
                 "reasoning_tokens": 0,
                 "cached_tokens": 0,
                 "seconds": round(call.seconds, 3),
             }
-        )  # type: ignore[attr-defined]
+        )
 
     return record
 
 
 def run_probes(
     env: Mapping[str, str],
-    record: Callable[[ProbeCall], None] | None,
+    record: Record | None,
     embedder: object | None = None,
     local: object | None = None,
     say: Callable[[str], None] | None = None,
@@ -473,6 +491,7 @@ def run_probes(
 
 
 def neo4j_info(env: Mapping[str, str]) -> dict[str, object]:
+    """收集主图服务与驱动版本。"""
     from javmem.infrastructure.graph.config import GraphSettings
     from javmem.infrastructure.graph.neo import GraphAuthError, GraphUnavailable, NeoGraph
     from javmem.shared.runtime.config import LIBRARY_NAMES, ConfigError
@@ -547,6 +566,7 @@ def snapshot(
     local: object | None = None,
     say: Callable[[str], None] | None = None,
 ) -> dict[str, object]:
+    """收集本地运行的可复现版本信息。"""
     env = os.environ if env is None else env
     data = _data_dir(env)
     ledger = token_ledger(env)
@@ -575,7 +595,17 @@ def snapshot(
 # ---------- 比 ----------
 
 
-def _measured(value: object) -> bool:
+def _section(snapshot: Mapping[str, object], key: str) -> Mapping[str, object]:
+    """历史版本允许缺少某一节，损坏的快照不能当作空结果比较。"""
+    value = snapshot.get(key)
+    if value is None:
+        return {}
+    if not isinstance(value, Mapping):
+        raise ValueError(f"版本快照中的 {key} 不是对象")
+    return value
+
+
+def _measured(value: object) -> TypeGuard[Mapping[str, object]]:
     return isinstance(value, Mapping) and not ({"skipped", "error", "busy"} & set(value))
 
 
@@ -586,7 +616,7 @@ def _busy(value: object) -> bool:
 
 def _old_version(saved: object, now: object) -> bool:
     """两边都量到了，可基准是旧版探针存的（比如 pq1，这次是 pq2）：比不了，要重存，不是变了（D229 ⑫）。"""
-    return _measured(saved) and _measured(now) and saved.get("version") != now.get("version")  # type: ignore[union-attr]
+    return _measured(saved) and _measured(now) and saved.get("version") != now.get("version")
 
 
 def _dict_changes(label: str, before: Mapping[str, object], after: Mapping[str, object]) -> list[str]:
@@ -613,9 +643,9 @@ def _dict_section(label: str, key: str) -> Callable[[Mapping[str, object], Mappi
 
 def _models_changes(saved: Mapping[str, object], now: Mapping[str, object]) -> Changes:
     different = []
-    before, after = saved.get("models") or {}, now.get("models") or {}
+    before, after = _section(saved, "models"), _section(now, "models")
     for key in sorted(set(before) | set(after)):  # type: ignore[arg-type]
-        one, two = before.get(key), after.get(key)  # type: ignore[union-attr]
+        one, two = before.get(key), after.get(key)
         if one != two:
             different.append(
                 f"模型：{key} {json.dumps(one, ensure_ascii=False)} → {json.dumps(two, ensure_ascii=False)}"
@@ -627,12 +657,12 @@ def _models_changes(saved: Mapping[str, object], now: Mapping[str, object]) -> C
 def _served_changes(saved: Mapping[str, object], now: Mapping[str, object]) -> Changes:
     different: list[str] = []
     notes: list[str] = []
-    before = (saved.get("served") or {}).get("models") or {}  # type: ignore[union-attr]
-    after = (now.get("served") or {}).get("models") or {}  # type: ignore[union-attr]
-    if before and not (now.get("served") or {}).get("read"):  # type: ignore[union-attr]
+    before = _section(_section(saved, "served"), "models")
+    after = _section(_section(now, "served"), "models")
+    if before and not (_section(now, "served")).get("read"):
         different.append(f"服务商实际给的：这次一个结果库、账都没读到（基准里有 {len(before)} 个模型），说不清变没变")
     for key in sorted(set(before) - set(after)):
-        if (now.get("served") or {}).get("read"):  # type: ignore[union-attr]
+        if (_section(now, "served")).get("read"):
             notes.append(f"服务商实际给的：基准里有 {key}，这次没读到")
     for key in sorted(set(before) & set(after)):
         if before[key].get("name") != after[key].get("name"):
@@ -649,14 +679,14 @@ def probe_changes(saved: Mapping[str, object], now: Mapping[str, object]) -> dic
     """每一个探针（embedding、qwen）各比各的。"""
     from javmem.application.operations import probes
 
-    before, after = saved.get("probes") or {}, now.get("probes") or {}
+    before, after = _section(saved, "probes"), _section(now, "probes")
     out: dict[str, Changes] = {}
     for key, check in (("embedding", probes.compare_embed), ("qwen", probes.compare_qwen)):
-        one, two = before.get(key), after.get(key)  # type: ignore[union-attr]
+        one, two = before.get(key), after.get(key)
         different: list[str] = []
         notes: list[str] = []
         if _busy(two):  # 一直有别人在用：说不清变没变，可也不是量不了（D229 ⑫：别当成变了）
-            notes.append(f"探针 {key}：这回没量到（{two.get('busy')}），不算不一样：空的时候再 --check")  # type: ignore[union-attr]
+            notes.append(f"探针 {key}：这回没量到（{two.get('busy')}），不算不一样：空的时候再 --check")
         elif not _measured(one):
             if _measured(two):
                 notes.append(f"探针 {key}：基准里没量到，这次量到了（重新 --save 才有得比）")
@@ -665,11 +695,11 @@ def probe_changes(saved: Mapping[str, object], now: Mapping[str, object]) -> dic
                 (two or {}).get("skipped") or (two or {}).get("error")
                 if isinstance(two, Mapping)
                 else after.get("skipped")
-            )  # type: ignore[union-attr]
+            )
             different.append(f"探针 {key}：这次没量到（{why}），说不清变没变")
         elif _old_version(one, two):
             notes.append(
-                f"探针 {key}：基准是旧版探针（{one.get('version')}）存的，这次是 {two.get('version')}，"  # type: ignore[union-attr]
+                f"探针 {key}：基准是旧版探针（{one.get('version')}）存的，这次是 {two.get('version')}，"
                 "比不了：要重存（javmem versions --save）"
             )
         else:
@@ -686,13 +716,13 @@ def _probes_changes(saved: Mapping[str, object], now: Mapping[str, object]) -> C
 def _neo4j_changes(saved: Mapping[str, object], now: Mapping[str, object]) -> Changes:
     different: list[str] = []
     notes: list[str] = []
-    before, after = saved.get("neo4j") or {}, now.get("neo4j") or {}
+    before, after = _section(saved, "neo4j"), _section(now, "neo4j")
     if not _measured(after) and "skipped" in after:  # type: ignore[operator]
-        if any(_measured(value) for value in before.values()):  # type: ignore[union-attr]
+        if any(_measured(value) for value in before.values()):
             notes.append("主图：这次没查（加 --graph 才查）")
     else:
         for key in sorted(set(before) | set(after)):  # type: ignore[arg-type]
-            one, two = before.get(key), after.get(key)  # type: ignore[union-attr]
+            one, two = before.get(key), after.get(key)
             if _measured(one) and _measured(two) and one != two:
                 different.append(
                     f"主图 {key}：{json.dumps(one, ensure_ascii=False)} → {json.dumps(two, ensure_ascii=False)}"
@@ -792,21 +822,21 @@ def record_status(
             continue
         entry: dict[str, object] = {"at": at, "baseline_at": base_at, "baseline_sha256": digest, "different": count}
         if name == "probes":
-            before, after = saved.get("probes") or {}, found.get("probes") or {}
+            before, after = _section(saved, "probes"), _section(found, "probes")
             detail = probe_changes(saved, found)
             entry["probes"] = {key: len(different) for key, (different, _) in detail.items()}
             entry["no_baseline"] = [
                 key for key in detail if not _measured(before.get(key)) and _measured(after.get(key))
-            ]  # type: ignore[union-attr]
+            ]
             entry["unmeasured"] = [
                 key
                 for key in detail
-                if not _measured(before.get(key))  # type: ignore[union-attr]
-                and isinstance(after.get(key), Mapping)
-                and "error" in after.get(key)
+                if not _measured(before.get(key))
+                and isinstance(current_probe := after.get(key), Mapping)
+                and "error" in current_probe
             ]  # type: ignore[union-attr, operator]
-            entry["busy"] = [key for key in detail if _busy(after.get(key))]  # type: ignore[union-attr]
-            entry["old_version"] = [key for key in detail if _old_version(before.get(key), after.get(key))]  # type: ignore[union-attr]
+            entry["busy"] = [key for key in detail if _busy(after.get(key))]
+            entry["old_version"] = [key for key in detail if _old_version(before.get(key), after.get(key))]
         entries[name] = entry
     only = set(only)
     status = {
@@ -834,53 +864,63 @@ def _short(digest: object) -> str:
     return str(digest)[:12] if digest else "?"
 
 
-def describe(found: Mapping[str, object]) -> list[str]:
-    code = found["code"]
-    lines = [f"javmem versions（{found['at']}）"]
-    commit = code.get("commit")  # type: ignore[union-attr]
-    dirty = code.get("dirty")  # type: ignore[union-attr]
-    lines.append(
-        f"代码：{code.get('javmem')}，提交 {commit[:12] if commit else '（不是从仓库装的，看不到）'}"  # type: ignore[union-attr]
-        + ("（src 有没提交的改动）" if dirty else "")
-    )
-    python = found["python"]
-    lines.append(
-        f"Python {python['version']}（{python['implementation']}）；装着的包 {len(found['packages'])} 个"  # type: ignore[index, arg-type]
-        "（--json 看全的）"
-    )
-    ledger = found["ledger"]
-    lines.append(
-        "账本：代码 {code} 版；".format(code=ledger["code"])  # type: ignore[index]
-        + "、".join(
-            f"{name} {ledger.get(name) if ledger.get(name) is not None else '（没有）'}"  # type: ignore[union-attr]
-            for name in ("prod", "test")
-        )
-    )
-    lines.append("规则：" + "、".join(f"{key} {value}" for key, value in found["rules"].items()))  # type: ignore[union-attr]
-    lines.append("提示词：" + "、".join(f"{key} {_short(value)}" for key, value in found["prompts"].items()))  # type: ignore[union-attr]
-    lines.append("模型（要的）：")
-    for key, value in found["models"].items():  # type: ignore[union-attr]
-        lines.append(f"  {key}：{json.dumps(value, ensure_ascii=False)}")
-    for warning in unofficial(found["models"]):  # type: ignore[arg-type]
-        lines.append(f"  ！{warning}")
-    served_models = found["served"]["models"]  # type: ignore[index]
-    lines.append(
-        f"服务商实际给的（最近一次，读了 {len(found['served']['read'])} 个文件）：" + ("" if served_models else "没有")
-    )  # type: ignore[index, arg-type]
+def _describe_served(found: Mapping[str, object]) -> list[str]:
+    """对照配置展示实际返回的模型名和历史变更。"""
+    lines: list[str] = []
+    served = _section(found, "served")
+    served_models = served["models"]
+    files_read = served["read"]
+    if not isinstance(files_read, list) or not isinstance(served_models, Mapping):
+        raise ValueError("版本快照中的服务商记录无效")
+    lines.append(f"服务商实际给的（最近一次，读了 {len(files_read)} 个文件）：" + ("" if served_models else "没有"))
     for key, value in served_models.items():
         others = [name for name in value["names"] if name != value["name"]]
         lines.append(
             f"  {key} → {value['name']}（{value['at']}，{value['from']}）"
             + (f"；以前还回过 {'、'.join(others)}" if others else "")
         )
-    probes_found = found["probes"]
+    return lines
+
+
+def describe(found: Mapping[str, object]) -> list[str]:
+    """输出版本快照的可读摘要。"""
+    code = _section(found, "code")
+    lines = [f"javmem versions（{found['at']}）"]
+    commit = code.get("commit")
+    dirty = code.get("dirty")
+    lines.append(
+        f"代码：{code.get('javmem')}，提交 {str(commit)[:12] if commit else '（不是从仓库装的，看不到）'}"
+        + ("（src 有没提交的改动）" if dirty else "")
+    )
+    python = _section(found, "python")
+    lines.append(
+        f"Python {python['version']}（{python['implementation']}）；装着的包 {len(found['packages'])} 个"  # type: ignore[index, arg-type]
+        "（--json 看全的）"
+    )
+    ledger = _section(found, "ledger")
+    lines.append(
+        "账本：代码 {code} 版；".format(code=ledger["code"])  # type: ignore[index]
+        + "、".join(
+            f"{name} {ledger.get(name) if ledger.get(name) is not None else '（没有）'}" for name in ("prod", "test")
+        )
+    )
+    lines.append("规则：" + "、".join(f"{key} {value}" for key, value in _section(found, "rules").items()))
+    lines.append("提示词：" + "、".join(f"{key} {_short(value)}" for key, value in _section(found, "prompts").items()))
+    lines.append("模型（要的）：")
+    for key, value in _section(found, "models").items():
+        lines.append(f"  {key}：{json.dumps(value, ensure_ascii=False)}")
+    for warning in unofficial(_section(found, "models")):  # type: ignore[arg-type]
+        lines.append(f"  ！{warning}")
+    lines.extend(_describe_served(found))
+    probes_found = _section(found, "probes")
     if "skipped" in probes_found:  # type: ignore[operator]
         lines.append(f"探针：没跑（{probes_found['skipped']}）")  # type: ignore[index]
     else:
         for key in ("embedding", "qwen"):
-            one = probes_found.get(key) or {}  # type: ignore[union-attr]
+            one = probes_found.get(key) or {}
             if _measured(one):
-                count = len(one.get("vectors") or one.get("answers") or [])
+                samples = one.get("vectors") or one.get("answers") or []
+                count = len(samples) if isinstance(samples, (list, dict)) else 0
                 lines.append(
                     f"探针 {key}：{one.get('model')}，{count} 条，版本 {one.get('version')}"
                     + (f"，指纹 {_short(one.get('sha256'))}" if one.get("sha256") else "")
@@ -894,11 +934,11 @@ def describe(found: Mapping[str, object]) -> list[str]:
                 lines.append(f"探针 {key}：这回没量到（{one.get('busy')}）")
             else:
                 lines.append(f"探针 {key}：没量到（{one.get('skipped') or one.get('error')}）")
-    neo = found["neo4j"]
+    neo = _section(found, "neo4j")
     if "skipped" in neo:  # type: ignore[operator]
         lines.append(f"主图：没查（{neo['skipped']}）")  # type: ignore[index]
     else:
-        for key, value in neo.items():  # type: ignore[union-attr]
+        for key, value in neo.items():
             lines.append(f"主图 {key}：{json.dumps(value, ensure_ascii=False)}")
     return lines
 
@@ -907,6 +947,7 @@ def describe(found: Mapping[str, object]) -> list[str]:
 
 
 def add_arguments(parser: argparse.ArgumentParser) -> None:
+    """注册版本检查相关的命令参数。"""
     parser.add_argument("--json", action="store_true", help="输出 JSON（全的）")
     parser.add_argument(
         "--save",
@@ -959,8 +1000,8 @@ def _same_file(one: Path, two: Path) -> bool:
 
 
 def run(args: argparse.Namespace, out: Out = print) -> int:
-    from javmem.shared.runtime.config import ENV_DATA_DIR
-    from javmem.shared.runtime.paths import inside_repo
+    """执行版本检查并返回退出码。"""
+    from javmem.shared.runtime.config import ENV_DATA_DIR, inside_repo
 
     if args.save is not None and args.check is not None:
         out("--save 和 --check 一次只做一样")
@@ -994,8 +1035,9 @@ def run(args: argparse.Namespace, out: Out = print) -> int:
     saved = None
     digest = ""
     if args.check is not None:
+        assert target is not None
         try:
-            raw = target.read_bytes()  # type: ignore[union-attr]
+            raw = target.read_bytes()
             digest = baseline_digest(raw)
             saved = json.loads(raw.decode("utf-8"))
         except FileNotFoundError:
@@ -1026,13 +1068,13 @@ def run(args: argparse.Namespace, out: Out = print) -> int:
         for line in describe(found):
             out(line)
     if args.save is not None:  # 先写到旁边再换上去：巡检同一时刻读，不会读到写了一半的
-        busy = [key for key, value in found["probes"].items() if _busy(value)]  # type: ignore[union-attr]
+        busy = [key for key, value in _section(found, "probes").items() if _busy(value)]
         if busy:  # 重存基准也照“两遍对得上”：对不上就不存，原来那一份不动（D229 ⑫）
             out(f"没存：探针 {'、'.join(busy)} 这回没量到（一直有别人在用），存下的基准里就没有它；空的时候再 --save")
             return EXIT_CONFIG
-        error = _write_beside(target, json.dumps(found, ensure_ascii=False, indent=1) + "\n")  # type: ignore[arg-type]
-        if error is not None:
-            out(f"没存上（{type(error).__name__}）：{target}")
+        write_error = _write_beside(target, json.dumps(found, ensure_ascii=False, indent=1) + "\n")  # type: ignore[arg-type]
+        if write_error is not None:
+            out(f"没存上（{type(write_error).__name__}）：{target}")
             return EXIT_CONFIG
         out(f"存好了：{target}")
         return EXIT_OK

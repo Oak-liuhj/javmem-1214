@@ -3,59 +3,11 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import replace
 
 from javmem.application.extraction import precheck, reljudge
-from javmem.application.extraction.batch import Batch, load_queued, queued_packets
+from javmem.application.extraction.batch import one_packet as one_packet
 from javmem.infrastructure.models.llm import FakeModel, LLMSettings, ModelName
-from javmem.shared.runtime.config import ConfigError, Settings
-
-
-def one_packet(settings: Settings, library: str, batch: Batch, *, verb: str = "抽") -> tuple[Batch, list[str]]:
-    """提示词带现有关系时一次只处理一个包：这一批里导出最早的那个（包头的 covers_to，一样的按包号，和预处理 B 的先后一样）。
-    选定以后照“只点名这一个包”重新取一遍（上文、邮件往来串里以前的信都只照这个包算），切出来的窗口和 javmem write --packet
-    这个包时一样，键才对得上。返回只剩它的一批，和要打出来的话：还有几个排着；点了名、导出更早的还没写账的，提醒一句。"""
-    if not batch.packets:
-        return batch, []
-    queued = queued_packets(settings, library)
-    state = {packet_id: extraction for packet_id, _, extraction in queued}
-
-    def order(packet: object) -> tuple[float, str]:
-        return (packet.header.covers_to.timestamp(), packet.packet_id)  # type: ignore[attr-defined]
-
-    # 写账标成 failed 的（有重调也没用的窗口，排队修）先跳过：不然它排在最前面，一次一个包就一直挑它；只剩它们的时候才挑
-    waiting = [packet for packet in batch.packets if state.get(packet.packet_id) != "failed"]
-    first = min(waiting or batch.packets, key=order)
-    when = order(first)
-    passed = [
-        packet.packet_id for packet in batch.packets if state.get(packet.packet_id) == "failed" and order(packet) < when
-    ]
-    left = [packet_id for packet_id, _, extraction in queued if packet_id != first.packet_id and extraction != "failed"]
-    earlier = [
-        packet_id
-        for packet_id, epoch, extraction in queued
-        if packet_id != first.packet_id and extraction != "failed" and (epoch, packet_id) < when
-    ]
-    if verb == "抽":
-        lines = [
-            f"这次只抽 {first.packet_id}（一次一个包，这一批里导出最早的那个）；"
-            + (
-                f"还有 {len(left)} 个包排着：先 javmem write --packet {first.packet_id} 写完这个包，再接着抽"
-                if left
-                else "没有别的包排着"
-            )
-        ]
-    else:
-        lines = [f"这次只{verb} {first.packet_id}（提示词带现有关系：一次一个包，这一批里导出最早的那个）"]
-    if passed:
-        lines.append(
-            f"导出更早的 {len(passed)} 个包标成了 failed（有重调也没用的窗口），先跳过；修好以后 javmem extract --retry-failed --packet 包号"
-        )
-    if earlier and verb == "抽":
-        lines.append(f"注意：导出更早的 {len(earlier)} 个包还没写账，这个包看不到它们写进账本的关系")
-    alone = load_queued(settings, library, packet_ids=[first.packet_id])
-    problems = [*batch.problems, *(one for one in alone.problems if one not in batch.problems)]
-    return replace(alone, problems=problems), lines
+from javmem.shared.runtime.config import ConfigError
 
 
 def results_model(args: argparse.Namespace) -> FakeModel | ModelName:

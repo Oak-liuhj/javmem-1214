@@ -1,6 +1,10 @@
-"""只读查询用例。部署身份限定可见范围，所有数据源都须遵守同一范围。
+"""查询接口（J5.5，query-api.md）：一个 MCP 服务，五个只读工具。
 
-tools 只注册并分发工具，execution 处理账本读事务，view 读取可见账本。
-search、entity_card、timeline、relation_at 与 raw_search 分别实现五个工具。
-graphhook 连接图查询，qalog 记录问答，stdio 协议由 interfaces.query.mcp 处理。
+- `common`：五个工具共用的外层、出错、入参、时间、拒绝的日志。
+- `view`：账本视图，事实、关系、别名、实体从账本只读地查，过滤都在 SQL 里。
+- `tools`：五个工具（raw_search 就是原文层的 `javmem.infrastructure.storage.raw_index.raw_search`）。
+- `graphhook`：给主图检索（J5.4）留的口子。
+- `mcp`：stdio 上的 MCP 服务（`javmem serve`）。
+
+这里不导入下面的模块：原文层（javmem.application.query.raw_search）要用 common，导入 tools 会绕回原文层。
 """

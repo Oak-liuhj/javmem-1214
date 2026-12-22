@@ -18,10 +18,9 @@ from javmem.shared.runtime.config import ConfigError
 from javmem.shared.runtime.timeutil import iso
 from javmem.shared.runtime.yamlio import load_yaml
 
-_C0_LIMIT = 0x20
-_DELETE_CONTROL = 0x7F
-_C1_LAST = 0x9F
-
+C1_MAX = 0x9F
+DELETE_CODEPOINT = 0x7F
+SPACE_CODEPOINT = 0x20
 
 MAX_RAW_CHARS = 20_000  # 规范第 2 节：原话超过 2 万字就拆
 TMP_DIR = ".tmp"
@@ -42,7 +41,7 @@ def _yaml_escape(char: str) -> str:
         return _YAML_ESCAPES[char]
     code = ord(char)
     # YAML 不收这些字符的原样写法，U+0085、U+2028、U+2029 还会被当成换行
-    if code < _C0_LIMIT or _DELETE_CONTROL <= code <= _C1_LAST:
+    if code < SPACE_CODEPOINT or DELETE_CODEPOINT <= code <= C1_MAX:
         return f"\\x{code:02X}"
     if char in "  ﻿￾￿":
         return f"\\u{code:04X}"
@@ -109,6 +108,7 @@ def front_matter(
     continues: str | None = None,
     revision: int = 1,
     mailbox: str | None = None,
+    section_by: str | None = None,
 ) -> str:
     """包头，字段顺序和规范第 14 节的例子一样。privacy 现在一律 normal（规范第 4 节）。"""
     lines = [
@@ -133,6 +133,8 @@ def front_matter(
     ]
     if continues is not None:
         lines.append(f"continues: {yaml_scalar(continues)}")
+    if section_by is not None:
+        lines.append(f"section_by: {yaml_scalar(section_by)}")
     if revision != 1:
         lines.append(f"revision: {revision}")
     lines.append("---")

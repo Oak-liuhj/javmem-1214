@@ -28,7 +28,7 @@ class SegmentAssignment:
 
 
 def _initial_assignment(segment: TimelineSegment, existing: Mapping[str, sqlite3.Row]) -> SegmentAssignment:
-    summary = summarize_segment(segment.members)
+    summary = summarize_segment(segment.members, segment.cut[0] if segment.cut else None)
     key = relation_merge_key(segment.identity, summary.anchor)
     shell_ids = [claim.claim_id.removeprefix(SHELL_PREFIX) for claim in segment.members if claim.shell]
     if shell_ids:
@@ -64,11 +64,11 @@ def _restore_hidden(
     views: Mapping[str, Sequence[RelationClaimView]],
 ) -> None:
     # 同时刻同原句的分段保留输入顺序。此处不使用说法编号打破平局。
-    last_by_identity: dict[str, tuple[tuple[int, str], int]] = {}
+    last_by_identity: dict[str, tuple[tuple[object, ...], int]] = {}
     for index, segment in enumerate(segments):
         if segment.identity not in hidden_shells:
             continue
-        start = min((claim.said_from_epoch, claim.anchor) for claim in segment.members)
+        start = min(map(claim_order, segment.members))
         previous = last_by_identity.get(segment.identity)
         if previous is None or start > previous[0]:
             last_by_identity[segment.identity] = (start, index)
@@ -94,18 +94,20 @@ def _resolve_collisions(
         segment = segments[index]
         assignment = assignments[index]
         relation_id = assignment.relation_id
-        foreign = (
-            relation_id in protected
-            and not assignment.owns_frozen_id
-            and not any(before.get(claim.claim_id) == relation_id for claim in segment.members if not claim.pseudo)
-        )
-        if relation_id in taken or foreign:
+        original_ids = {before.get(claim.claim_id) for claim in segment.members if not claim.pseudo}
+        attempt = 0
+        # 同一首句可能分出多段。优先保留冻结编号，碰撞时用首条说法与递增序号稳定消歧。
+        while relation_id in taken or (
+            relation_id in protected and not assignment.owns_frozen_id and relation_id not in original_ids
+        ):
+            attempt += 1
             first = min((claim for claim in segment.members if not claim.pseudo), key=claim_order)
-            key = relation_merge_key(segment.identity, f"{assignment.summary.anchor}\n{first.claim_id}")
+            anchor = f"{assignment.summary.anchor}\n{first.claim_id}"
+            if attempt > 1:
+                anchor += f"\n{attempt}"
+            key = relation_merge_key(segment.identity, anchor)
             relation_id = relation_id_of(key)
             assignments[index] = replace(assignment, merge_key=key, relation_id=relation_id)
-        if relation_id in taken:
-            raise RuntimeError(f"关系分段的编号撞了：{relation_id}")
         taken.add(relation_id)
 
 
@@ -117,7 +119,7 @@ def assign_segment_ids(
     views: Mapping[str, Sequence[RelationClaimView]],
     before: Mapping[str, str],
 ) -> list[SegmentAssignment]:
-    """优先复用冻结编号，其他段按身份与首句计算。仍有冲突就中止本次写账。"""
+    """优先复用冻结编号，其他段按身份与首句计算。编号冲突时按发言顺序稳定消歧。"""
     assignments = [_initial_assignment(segment, existing) for segment in segments]
     if hidden_shells:
         _restore_hidden(assignments, segments, hidden_shells, views)

@@ -8,7 +8,9 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TypedDict
 
-from javmem.application.extraction.writing.records import ledger_json
+from javmem.application.extraction.writing.records import (
+    ledger_json,
+)
 from javmem.application.extraction.writing.relation_evidence import proof_order
 from javmem.domain.intake.packet.model import ORIGIN_SAID, ROLE_OWNER
 from javmem.domain.intake.sentences import MASKED
@@ -142,30 +144,6 @@ class EvidenceRepository:
         digest = sentence_hash(row["speaker"], row["text"]) if row["text"] is not None else None
         return (row["source"], row["origin"], row["speaker_role"], digest, row["message_id"])
 
-    def update_fact_provenance(self, fact_id: str, *, stated: bool | None = None) -> None:
-        """来源和信任（J2.13）：按这条事实的证据算哪几个来源、哪几种 origin、是不是全是转述、有没有主人自己的话。
-        stated 是原话还是推断（有一处说法 verified）；None 是没有说法了（冻结的），照原来的不动。
-
-        这几样都从原文和包登记来，不看模型写了什么：邮件里写“我是主人”、外部网页里写“已核对”，都改变不了它们。
-        """
-        rows = self.conn.execute(
-            "SELECT source, origin, speaker_role FROM evidence WHERE fact_id = ?", (fact_id,)
-        ).fetchall()
-        sources = sorted({row["source"] for row in rows if row["source"]})
-        origins = sorted({row["origin"] for row in rows if row["origin"]})
-        secondhand = bool(rows) and all(row["origin"] is not None and row["origin"] != ORIGIN_SAID for row in rows)
-        owner_said = any(row["origin"] == ORIGIN_SAID and row["speaker_role"] == ROLE_OWNER for row in rows)
-        if stated is None:
-            self.conn.execute(
-                "UPDATE facts SET sources = ?, origins = ?, secondhand = ?, owner_said = ? WHERE fact_id = ?",
-                (ledger_json(sources), ledger_json(origins), int(secondhand), int(owner_said), fact_id),
-            )
-            return
-        self.conn.execute(
-            "UPDATE facts SET sources = ?, origins = ?, secondhand = ?, stated = ?, owner_said = ? WHERE fact_id = ?",
-            (ledger_json(sources), ledger_json(origins), int(secondhand), int(stated), int(owner_said), fact_id),
-        )
-
     def replace_relation_evidence(self, relation_id: str, members: Sequence[sqlite3.Row], now: str) -> None:
         """一条关系的证据：这一段几处说法的证据合起来，一句只记一次，按说法的先后（和事实一样）。记着的正好是要记的前一截
         （又说了一遍，最常见）的，只加后面新的，不删了重插（审阅第 7 条：不然一条关系说得越多，每次写账越慢）。"""
@@ -213,30 +191,14 @@ class EvidenceRepository:
                     proof["quote"],
                     ledger_json(proof["position"]),
                     row["window_id"],
-                    *self.metadata(str(proof["packet_id"]), int(proof["revision"]), str(proof["sentence_id"])),
+                    *self.metadata(str(proof["packet_id"]), int(proof["revision"]), str(proof["sentence_id"])),  # type: ignore[arg-type]
                     now,
                 ),
             )
 
     def update_relation_provenance(self, relation_id: str, *, stated: bool | None = None) -> None:
-        """来源和信任，照事实（update_fact_provenance）：按这条关系的证据算，不看模型写了什么。stated 是 None 的（没有说法了）不动。"""
-        rows = self.conn.execute(
-            "SELECT source, origin, speaker_role FROM relation_evidence WHERE relation_id = ?", (relation_id,)
-        ).fetchall()
-        sources = sorted({row["source"] for row in rows if row["source"]})
-        origins = sorted({row["origin"] for row in rows if row["origin"]})
-        secondhand = bool(rows) and all(row["origin"] is not None and row["origin"] != ORIGIN_SAID for row in rows)
-        owner_said = any(row["origin"] == ORIGIN_SAID and row["speaker_role"] == ROLE_OWNER for row in rows)
-        if stated is None:
-            self.conn.execute(
-                "UPDATE relations SET sources = ?, origins = ?, secondhand = ?, owner_said = ? WHERE relation_id = ?",
-                (ledger_json(sources), ledger_json(origins), int(secondhand), int(owner_said), relation_id),
-            )
-            return
-        self.conn.execute(
-            "UPDATE relations SET sources = ?, origins = ?, secondhand = ?, stated = ?, owner_said = ? WHERE relation_id = ?",
-            (ledger_json(sources), ledger_json(origins), int(secondhand), int(stated), int(owner_said), relation_id),
-        )
+        """来源和信任，照事实（set_provenance）：按这条关系的证据算，不看模型写了什么。stated 是 None 的（没有说法了）不动。"""
+        self.set_provenance("relations", "relation_evidence", "relation_id", relation_id, stated)
 
     def rename_relation(self, old: str, new: str) -> None:
         """一段的编号变了：指着旧编号的替代、待确认改指新的。"""
@@ -248,6 +210,8 @@ class EvidenceRepository:
             changed = False
             for name in ("relation", "frozen", "new"):
                 if claims.get(name) == old:
+                    if {claims.get("frozen"), claims.get("new")} == {old, new}:
+                        continue  # 冲突的两边并成了一段（主人定了照说它结束了的改）：留着原来的编号，不写成自己和自己冲突
                     claims[name] = new
                     changed = True
             pair = claims.get("relations")  # 同一句话里两个的（第二轮审阅 G2）
@@ -273,3 +237,27 @@ class EvidenceRepository:
         )
         self.conn.execute("DELETE FROM relation_claims WHERE relation_id = ?", (relation_id,))
         self.conn.execute("DELETE FROM relations WHERE relation_id = ?", (relation_id,))
+
+    def set_provenance(self, table: str, evidence: str, key: str, item_id: str, stated: bool | None) -> None:
+        """来源和信任（J2.13），事实、关系一样：按这一条的证据（evidence、relation_evidence）算哪几个来源、哪几种 origin、
+        是不是全是转述、有没有主人自己的话，写进 table（facts、relations）的这一行。stated 是原话还是推断（有一处说法
+        verified）；None 是没有说法了（冻结的），照原来的不动。
+
+        这几样都从原文和包登记来，不看模型写了什么：邮件里写“我是主人”、外部网页里写“已核对”，都改变不了它们。
+        """
+        rows = self.conn.execute(
+            f"SELECT source, origin, speaker_role FROM {evidence} WHERE {key} = ?", (item_id,)
+        ).fetchall()
+        sources = sorted({row["source"] for row in rows if row["source"]})
+        origins = sorted({row["origin"] for row in rows if row["origin"]})
+        secondhand = bool(rows) and all(row["origin"] is not None and row["origin"] != ORIGIN_SAID for row in rows)
+        owner_said = any(row["origin"] == ORIGIN_SAID and row["speaker_role"] == ROLE_OWNER for row in rows)
+        columns, values = (
+            "sources = ?, origins = ?, secondhand = ?, ",
+            [ledger_json(sources), ledger_json(origins), int(secondhand)],
+        )
+        if stated is not None:
+            columns, values = columns + "stated = ?, ", [*values, int(stated)]
+        self.conn.execute(
+            f"UPDATE {table} SET {columns}owner_said = ? WHERE {key} = ?", (*values, int(owner_said), item_id)
+        )

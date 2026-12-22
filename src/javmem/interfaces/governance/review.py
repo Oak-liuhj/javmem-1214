@@ -4,29 +4,52 @@ from __future__ import annotations
 
 import argparse
 import json
-from collections.abc import Sequence
 from pathlib import Path
-from typing import cast
 
 from javmem.application.extraction import precheck
+from javmem.application.extraction.write import (
+    SHARE_ORIGIN_WITHDRAWN,
+    SHARE_REASONS,
+)
 from javmem.application.governance.decisions import export_decisions, import_decisions
 from javmem.application.governance.review import (
     KIND_TEXT,
     OWNER_WORDS_TEXT,
+    PRIVATE_SHARE_TEXT,
+    RETOLD_TEXT,
     ReviewError,
     ReviewItem,
     counts,
     decide,
     freeze,
+    lapsed_line,
     open_items,
     owner_words,
     remind,
+    retold,
+    said_lines,
 )
-from javmem.application.intake.intake import IntakeBusy
-from javmem.infrastructure.storage.ledger import LedgerError, connect_readonly, open_ledger, schema_version
+from javmem.application.intake.intake import (
+    IntakeBusy,
+)
+from javmem.domain.extraction.soft import rules as soft_rules
+from javmem.infrastructure.storage.ledger import (
+    LedgerError,
+    connect_readonly,
+    latest_version,
+    schema_version,
+)
+from javmem.infrastructure.storage.store import StoreBusy
 from javmem.infrastructure.storage.write_lock import WriteBusy
-from javmem.interfaces.commands.console import EXIT_ATTENTION, EXIT_BUSY, EXIT_OK, count_text, emit, print_error
-from javmem.interfaces.governance.projection import graph_after_admin, say_graph
+from javmem.interfaces.commands.console import (
+    EXIT_ATTENTION,
+    EXIT_BUSY,
+    EXIT_OK,
+    count_text,
+    emit,
+    print_error,
+)
+from javmem.interfaces.governance.projection import graph_after_admin, ledger_to_look, say_graph
 from javmem.shared.runtime.config import ConfigError, Settings
 
 
@@ -51,7 +74,10 @@ def _cmd_freeze(args: argparse.Namespace, settings: Settings) -> int:
 def _print_review_item(item: ReviewItem) -> None:
     detail = item.detail
     owner = owner_words(item)  # 和主人原话的冲突（D204）：种类照旧，换个写法
-    label = OWNER_WORDS_TEXT if owner else KIND_TEXT.get(item.kind, item.kind)
+    again = retold(item)
+    label = (RETOLD_TEXT if again else OWNER_WORDS_TEXT) if owner else KIND_TEXT.get(item.kind, item.kind)
+    if detail.get("private"):  # INV-S-3：种类照旧是“原条撤回了”，说法换成照的话成了 private
+        label = PRIVATE_SHARE_TEXT
     emit(
         f"#{item.review_id}（{item.code}）{label}，{item.age_days} 天前（{item.created_at}），"
         f"可以定成：{'、'.join(item.choices)}"
@@ -65,13 +91,31 @@ def _print_review_item(item: ReviewItem) -> None:
             return
         flags = "冻结，" if fact.get("frozen") else ""
         flags += "藏着，" if fact.get("hidden") else ""
+        live = {
+            "ended": f"（已结束{'，到 ' + str(fact['valid_to']) if fact.get('valid_to') else ''}）",
+            "paused": "（暂停着）",
+        }
+        tail = live.get(str(fact.get("state")), "")  # 关系：两边可能是同一条，差在结束了、停了没有，哪天开始的
+        if fact.get("valid_from") and all(
+            isinstance(one, dict) and one.get("content") == fact["content"]
+            for one in (detail.get("frozen"), detail.get("new"))
+        ):
+            tail = f"（从 {fact['valid_from']} 起）{tail}"
         emit(
-            f"    {label}：{fact['id']}（{flags}{fact['status']}，{fact.get('as_of') or '时间不知道'}）{fact['content']}"
+            f"    {label}：{fact['id']}（{flags}{fact['status']}，{fact.get('as_of') or '时间不知道'}）{fact['content']}{tail}"
         )
 
     if item.kind == "frozen_conflict":
-        fact_line("主人原话" if owner else "冻结的", detail.get("frozen"))
-        fact_line("外部说的" if owner else "新说法", detail.get("new"))
+        original = detail.get("frozen")
+        fact_line(
+            ("主人原话" if isinstance(original, dict) and original.get("owner_said") else "主人点过照它改的")
+            if owner
+            else "冻结的",
+            original,
+        )  # type: ignore[union-attr]
+        fact_line("又说回来的" if again else "外部说的" if owner else "新说法", detail.get("new"))
+        for line in said_lines(item):
+            emit(f"      {line}")
     elif item.kind == "manual_review" and "relation" in detail:  # 判断 C 拿不准的关系（J4.4）
         fact_line("拿不准的", detail.get("relation"))
         emit(f"    判断 C：{detail.get('reason')}；--keep new 留下，--drop 不要，--keep hidden 接着搁着")
@@ -104,25 +148,54 @@ def _print_review_item(item: ReviewItem) -> None:
         fact_line("挡住的", detail.get(str(detail.get("item"))))
         if detail.get("old"):
             fact_line("旧的", detail.get("old"))
+        reasons = detail.get("reasons")
+        reasons = reasons if isinstance(reasons, list) else []
         hint = (
-            f"；模型的建议 {detail['suggestion']}（{'、'.join(cast(Sequence[str], detail.get('reasons') or []))}）"
+            f"；模型的建议 {detail['suggestion']}（{'、'.join(soft_rules.REASON_TEXT.get(str(one), str(one)) for one in reasons)}）"
             if detail.get("suggestion")
             else ""
-        )  # type: ignore[arg-type]
+        )  # type: ignore[union-attr]
         emit(
             f"    候选句 {detail.get('sentence')}{hint}；答 --verdict A 到 E（A 仍然有效、B 暂停、C 结束、D 改成新的、E 只是犹豫），"
             "B、C、D 可以加 --at 哪天"
         )
     elif item.kind == "ambiguous_entity":
-        choices = detail.get("candidates") or []
-        assert isinstance(choices, list)
-        candidates = "、".join(f"{c['id']}（{c['name']}）" for c in choices)
+        choices = detail.get("candidates")
+        candidates = "、".join(f"{c['id']}（{c['name']}）" for c in (choices if isinstance(choices, list) else []))
         emit(
             f"    {detail.get('type')}「{detail.get('name')}」{detail.get('entity_id')}，像这几个：{candidates}；待确认的事实 {detail.get('pending_facts')} 条"
         )
     elif item.kind == "evidence_withdrawn":
         fact_line("冻结的", detail.get("fact") or detail.get("relation"))
-        emit(f"    证据所在的包撤回了：{'、'.join(detail.get('packets') or [])}")  # type: ignore[arg-type]
+        emit(f"    证据所在的包撤回了：{'、'.join(detail.get('withdrawn') or detail.get('packets') or [])}")  # type: ignore[arg-type]
+        if isinstance(evidence := detail.get("said"), list) and evidence:
+            said = "、".join(f"{one['sentence']}（第 {one['revision']} 版）" for one in evidence)
+            emit(
+                f"    你冻结的那一句出自 {said}，那一包没撤回，后来重发的那一版里没有这一句了；"
+                "--keep frozen 放回来，--drop 连这一句一起删掉，--keep hidden 接着藏着"
+            )
+    elif item.kind in SHARE_REASONS and "share" in detail:  # 点名共享（H3.4）
+        zone = "、".join(detail.get("origin_zone") or [])  # type: ignore[arg-type]
+        emit(f"    共享 #{detail.get('share')}（{detail.get('state')}）共享出去的那句话：{detail.get('text')}")
+        if detail.get("origin"):
+            fact_line(f"原条（{zone}）", detail.get("origin"))
+        else:
+            emit(f"    原条 {detail.get('origin_id')}（{zone}）已经不在了")
+        if detail.get("changed"):
+            fact_line("替代它的", detail.get("changed"))
+        if detail.get("partly"):
+            emit(
+                "    原条靠别的包还在；撤回了的是共享出去的那句话照着写的那几句。要照原条现在的说法共享，删掉这一条，再点名一次"
+            )
+        if detail.get("private"):
+            emit(
+                "    共享出去的那句话照的那几句，所在的包后来标成了 private（不上云），又没有别的包这么说：private 的一律不能共享，"
+                "先藏起来了。--drop 删掉，--keep hidden 接着藏着（放不回来）"
+            )
+        elif item.kind == SHARE_ORIGIN_WITHDRAWN:
+            emit("    --keep frozen 放回来（你担保，照旧共享），--drop 删掉，--keep hidden 接着藏着")
+        else:
+            emit("    --keep frozen 照旧留着，--drop 收回（新说法要共享就再点名一次新的那条）")
     else:
         emit(f"    {json.dumps(detail, ensure_ascii=False)}")
 
@@ -131,7 +204,6 @@ def _cmd_audit(args: argparse.Namespace, settings: Settings) -> int:
     """javmem audit（J5.3，01 p4 的留痕表）：只读地查一条从抽出来到进图每一级谁判的、判成什么、P 多少、依据哪几句（--item），
     一个包的（--packet），整本账的数（--summary，什么都不写也是它）。--text 才打依据那几句的原文（在本机看）。不改账本。"""
     from javmem.application.governance import audit
-    from javmem.infrastructure.storage.ledger import latest_version
 
     if sum(bool(one) for one in (args.item, args.packet, args.summary)) > 1:
         raise ConfigError("--item、--packet、--summary 只能写一个")
@@ -203,7 +275,7 @@ def _cmd_review(args: argparse.Namespace, settings: Settings) -> int:
             raise ConfigError("--decide 要配 --keep frozen|new|both|hidden，或者 --drop；软变化的配 --verdict A 到 E")
         try:
             number = decide(settings, args.library, args.decide, choice, at=args.at, condition=args.condition)
-        except (IntakeBusy, WriteBusy) as busy:
+        except (IntakeBusy, WriteBusy, StoreBusy) as busy:  # 点名共享的收回、删掉要撤回小包，结果库被占着也说忙
             print_error(busy)
             return EXIT_BUSY
         except ReviewError as error:
@@ -212,9 +284,10 @@ def _cmd_review(args: argparse.Namespace, settings: Settings) -> int:
         emit(f"#{number} 定了：{choice}")
         say_graph(args, graph_after_admin(settings, args.library))  # 主图（J5.6）
         return EXIT_OK
-    conn = open_ledger(settings.library(args.library))
+    conn = ledger_to_look(settings, args.library)
     try:
         items = open_items(conn, settings)
+        lapsed = lapsed_line(conn)
     finally:
         conn.close()
     if args.json:
@@ -229,6 +302,8 @@ def _cmd_review(args: argparse.Namespace, settings: Settings) -> int:
             "处理一条：javmem review --library 库 --decide 编号 --keep frozen|new|both|hidden，或者 --drop；"
             "软变化的答 --verdict A 到 E（可以加 --at 哪天、--condition 等什么）"
         )
+    if lapsed:
+        emit(lapsed)
     return EXIT_OK
 
 

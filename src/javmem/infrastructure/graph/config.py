@@ -38,7 +38,7 @@ ENV_TEST_PASSWORD = "JAVMEM_GRAPH_TEST_NEO4J_PASSWORD"
 ENV_SYNC = "JAVMEM_GRAPH_SYNC"
 ENV_TIMEOUT = "JAVMEM_GRAPH_TIMEOUT_SECONDS"
 ENV_SEARCH = "JAVMEM_GRAPH_SEARCH"
-ENV_SIDE_URI = "JAVMEM_SIDE_NEO4J_URI"  # 体检库的地址（javmem.application.comparison.config），这里只拿来比，不连
+ENV_SIDE_URI = "JAVMEM_SIDE_NEO4J_URI"  # 体检库的地址（javmem.side.config），这里只拿来比，不连
 
 DEFAULT_URI = "bolt://127.0.0.1:7688"
 DEFAULT_TEST_URI = "bolt://127.0.0.1:7689"
@@ -91,6 +91,7 @@ class GraphTarget:
     password_name: str = ENV_PASSWORD
 
     def require_password(self) -> str:
+        """校验当前库的连接密码已配置。"""
         if not self.password:
             raise ConfigError(f"没有设置 {self.password_name}（这个库的图的密码，只放在用户级环境变量里）")
         return self.password
@@ -102,6 +103,8 @@ class GraphTarget:
 
 @dataclass(frozen=True)
 class GraphSettings:
+    """每个库独立的图数据库连接配置。"""
+
     prod: GraphTarget = field(default_factory=lambda: GraphTarget(PROD, DEFAULT_URI, DEFAULT_USER))
     test: GraphTarget = field(
         default_factory=lambda: GraphTarget(TEST, DEFAULT_TEST_URI, DEFAULT_USER, password_name=ENV_TEST_PASSWORD)
@@ -154,6 +157,7 @@ class GraphSettings:
         )
 
     def target(self, library: str) -> GraphTarget:
+        """返回图连接的目标信息。"""
         if library == PROD:
             return self.prod
         if library == TEST:
@@ -161,6 +165,7 @@ class GraphSettings:
         raise ValueError(f"没有这个库：{library}")
 
     def describe(self) -> dict[str, object]:
+        """返回可用于报告的非敏感配置摘要。"""
         return {
             "prod": self.prod.describe(),
             "test": self.test.describe(),

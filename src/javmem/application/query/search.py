@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import sys
+import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -32,7 +33,7 @@ from javmem.application.query.raw_search import (
 )
 from javmem.application.query.targets import sort_key_fact
 from javmem.application.query.view import NO_NAME, LedgerView, name_key_of, period
-from javmem.domain.language.names import MIN_NAME_CHARS
+from javmem.domain.language.names import MIN_NAME_CHARS, bare
 from javmem.domain.language.search import search_key
 from javmem.domain.language.segment import query_words
 from javmem.shared.runtime.config import Settings
@@ -112,23 +113,13 @@ def _mentioned(view: LedgerView, question: str) -> tuple[list[str], set[str]]:
 
 
 def search_dictionary(view: LedgerView) -> list[str]:
-    """切词的词典，一个身份一份：别名表（JAVMEM_LEXICON_FILE）里规矩题 1 下这个身份看得到的名字（它算数的那些组的标准名、
-    Bot 名单的标准名）、words（Lexicon.words_for），加上这个身份看得到的别名（javmem.domain.language.segment 说的“账本里看得到的别名”；
-    组里别的写法有看得到的出处的，从这里进来）。
+    """切词的词典（_dictionary_now）：每问在这一问自己的读事务里现算，跟账本、别名表这一刻的样子对得上。
 
-    它看不到的名字不放（J5.4 复审顺带看到的；隐私两处的审阅 R5、R6）：一个看不到的名字在不在词典里，切出来不一样、答的
-    跟着变，就能试出别名表里有没有它。只看身份、不按入参 partitions 收窄（入参只筛结果；放进来的都是这个身份看得到的）。
-    只用来切问话，不拿别名去扩展查询。"""
-    lexicon = view.lexicon()
-    words = list(lexicon.words_for(view.identity.partitions)) if lexicon is not None else []
-    alias_sql, params = view.alias_visible_sql("a", requested=False)
-    words.extend(
-        str(row[0])
-        for row in view.conn.execute(
-            f"SELECT DISTINCT a.alias FROM aliases AS a WHERE {alias_sql} ORDER BY a.alias", params
-        )
-    )
-    return words
+    H3.23 第四段一度在常开的程序里照（账本第几代、身份、别名表）留着它。审阅（12-14）查出钥匙读得比这一问的快照晚：中间有人写账，
+    旧词典就记在新钥匙底下，撤回的叫法一直留着；盯账本的那个连接一直开着，还挡住换库、改名。量下来留着只省约 0.04 秒（常驻程序
+    里新的一问，现算这一回约 0.07 秒，一大半跟算问话的向量同时做掉了），不值得为它一直开着账本，就拿掉了。真要省，先把看得到的
+    叫法那一句 SQL 做快；别再照“第几代”留它，除非钥匙跟词典出自同一个快照（tests/test_speed_query_net.py 第 6 节钉着）。"""
+    return _dictionary_now(view)
 
 
 def _contains(text: str, word: str) -> bool:
@@ -150,7 +141,7 @@ def _like(word: str) -> str:
 
 def _gain_facts(view: LedgerView, word: str) -> list[str]:
     """换掉看不到的叫法以后会多出这个词的事实的编号（J5.5 隐私两处的审阅 R1）：牵涉的实体现在写的名字（view.entity_name，
-    换上去的就是它）里有这个词、这个实体又有这个身份看不到的叫法，事实原样的字里（照比对写法，和 mask_names 一样）写着其中
+    换上去的就是它）里有这个词、这个实体又有这个身份看不到的叫法，事实原样的字里（照比对写法、不管点和横线，比 mask_names 宽）写着其中
     一个。原样的字里没有这个词、换上去的名字里有的，不然 SQL 按原样的字数词时就漏了：L3 字里写的是看不到的全名还是看得到的
     名字，看起来一字不差，查不查得到却不一样。
 
@@ -186,8 +177,10 @@ def _gain_facts(view: LedgerView, word: str) -> list[str]:
         " WHERE x.entity_id IN (SELECT value FROM json_each(?)) AND f.withdrawn_at IS NULL",
         [ids, ids],
     ):
-        text = name_key_of(str(row["content"] or ""))
-        if any(one in text for one in hidden_of[str(row["entity_id"])]):
+        text = bare(name_key_of(str(row["content"] or "")))
+        if any(
+            bare(one) in text for one in hidden_of[str(row["entity_id"])]
+        ):  # tran.mai、Tran-Mai 也是 Tran Mai；多放进来的后面照换过的字再数
             found.add(str(row["fact_id"]))
     return sorted(found)
 
@@ -458,7 +451,7 @@ def _hidden_in(view: LedgerView, items: Sequence[tuple[str, str, str]]) -> set[t
             found.add(key)
         elif current.get(key) is not None and text != current[key]:
             found.add(key)
-        elif text and view.shown_text(text, entities) != text:
+        elif text and view.shown_text(text, entities, key) != text:
             found.add(key)
     return found
 
@@ -490,14 +483,18 @@ def raw_hits(view: LedgerView, words: list[str], request: SearchRequest) -> tupl
 
 
 def _answer_search(view: LedgerView, request: SearchRequest, out: dict[str, Any]) -> dict[str, Any]:
+    searcher = graphhook.open_searcher(view.settings, out["library"])
+    worker = _prepare(searcher, view, request, out)
     seeds, names = _mentioned(view, request.query)
     words = query_words(request.query, search_dictionary(view), slot=view.identity.name)  # 分词器一个身份留一个
     ledger_hits = _ledger_hits(view, request, words, seeds, names)
     hits: list[Hit] = ledger_hits
     searched = [LEDGER]
     out["degraded"] = [GRAPH]
-    searcher = graphhook.open_searcher(view.settings, out["library"])
+    if worker is not None:
+        worker.join()
     if searcher is not None:
+        skipped: list[str] = []
         try:
             hits = list(
                 searcher.search(
@@ -515,11 +512,12 @@ def _answer_search(view: LedgerView, request: SearchRequest, out: dict[str, Any]
                         want=request.offset + request.limit + 1 + GRAPH_MARGIN,
                         ledger_hits=tuple(ledger_hits),
                         hidden_in=lambda items: _hidden_in(view, items),
+                        skipped=skipped,
                     )
                 )
             )
             searched = [GRAPH, LEDGER]
-            out["degraded"] = []
+            out["degraded"] = list(dict.fromkeys(skipped))  # 图用上了；少查了的那几路照实说（现在只有 "vector"）
         except graphhook.GraphUnavailable:
             hits = ledger_hits
         except (
@@ -556,3 +554,67 @@ def _answer_search(view: LedgerView, request: SearchRequest, out: dict[str, Any]
 def memory_search(arguments: Mapping[str, object], *, settings: Settings) -> dict[str, Any]:
     """一句话问题或关键词，查事实和关系；主图和账本视图查不到再查原文层（5.1）。"""
     return run_tool(MEMORY_SEARCH, arguments, settings, parse_search, _answer_search)
+
+
+def _dictionary_now(view: LedgerView) -> list[str]:
+    """切词的词典，一个身份一份：别名表（JAVMEM_LEXICON_FILE）里规矩题 1 下这个身份看得到的名字（它算数的那些组的标准名、
+    Bot 名单的标准名）、words（Lexicon.words_for），加上这个身份看得到的别名（javmem.domain.language.segment 说的“账本里看得到的别名”；
+    组里别的写法有看得到的出处的，从这里进来）。
+
+    它看不到的名字不放（J5.4 复审顺带看到的；隐私两处的审阅 R5、R6）：一个看不到的名字在不在词典里，切出来不一样、答的
+    跟着变，就能试出别名表里有没有它。只看身份、不按入参 partitions 收窄（入参只筛结果；放进来的都是这个身份看得到的）。
+    只用来切问话，不拿别名去扩展查询。"""
+    lexicon = view.lexicon()
+    words = list(lexicon.words_for(view.identity.partitions)) if lexicon is not None else []
+    alias_sql, params = view.alias_visible_sql("a", requested=False)
+    words.extend(
+        str(row[0])
+        for row in view.conn.execute(
+            f"SELECT DISTINCT a.alias FROM aliases AS a WHERE {alias_sql} ORDER BY a.alias", params
+        )
+    )
+    return words
+
+
+def _trust_nothing(items: Sequence[tuple[str, str, str]]) -> set[tuple[str, str]]:
+    """先做的那个请求的 hidden_in：交来的一律信不过（跟正式请求里没交过的全当信不过一样）。"""
+    return {(kind, item_id) for kind, item_id, _ in items}
+
+
+def _prepare(
+    searcher: graphhook.GraphSearcher | None, view: LedgerView, request: SearchRequest, out: dict[str, Any]
+) -> threading.Thread | None:
+    """主图检索里慢的那几样（连图、算问话的向量）放到旁边一个线程先做（检索器的 prepare，graphhook 说的），这边同时做账本那一路、
+    载分词词典（H3.23 第四段：刚起的程序问头一句省约 0.3 秒）。检索器没有 prepare 的，照旧。这里出什么错都不管：检索时照原样
+    遇到、照原样办。"""
+    prepare = getattr(searcher, "prepare", None)
+    if prepare is None:
+        return None
+    try:
+        early = graphhook.GraphRequest(
+            library=out["library"],
+            question=request.query,
+            words=(),
+            seeds=(),
+            scopes=_visible_scopes(view),
+            partitions=None if request.partitions is None else tuple(request.partitions),
+            time_from=request.time_from,
+            time_to=request.time_to,
+            include_history=request.include_history,
+            as_of=view.as_of,
+            want=0,
+            ledger_hits=(),
+            hidden_in=_trust_nothing,  # prepare 只连图、算问话的向量；万一拿它去筛，也一条都不放过（审阅 12-14 第 5 条）
+        )
+    except Exception:  # noqa: BLE001 - 检索时照原样再算一遍、照原样办
+        return None
+
+    def run() -> None:
+        try:
+            prepare(early)
+        except Exception:  # noqa: BLE001
+            pass
+
+    worker = threading.Thread(target=run, name="javmem-graph-prepare", daemon=True)
+    worker.start()
+    return worker

@@ -6,6 +6,7 @@ import json
 import re
 import shutil
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -16,13 +17,14 @@ from test_relations_write import resent
 from test_relcheck import BANK, BROKER, NOTE, relation
 from test_write import day_packet, deliver, l3_fact, write
 
-from javmem.application.extraction.soft.judge import PROMPT_VERSION, SoftStore
+from javmem.application.extraction.soft.find import find_cases
+from javmem.application.extraction.soft.verdicts import PROMPT_VERSION, SoftStore
 from javmem.application.governance.decisions import export_decisions, import_decisions
 from javmem.application.governance.review import freeze
 from javmem.application.governance.withdraw import withdraw
 from javmem.domain.extraction.window import Window
-from javmem.infrastructure.models.claude import SoftSettings
-from javmem.infrastructure.storage.ledger import open_ledger
+from javmem.infrastructure.models.soft_settings import SoftSettings
+from javmem.infrastructure.storage.ledger import connect_readonly, open_ledger
 from javmem.interfaces.commands.cli import main
 from javmem.shared.runtime.config import Settings
 from javmem.shared.runtime.timeutil import parse_aware
@@ -128,6 +130,28 @@ def test_importing_a_keep_decision_closes_the_new_open_one(world: World, tmp_pat
     import_decisions(rebuilt.settings, "prod", exported)
     assert open_soft(rebuilt) == []  # 导回来的定过的盖过它，不再问主人
     assert [row["decision"] for row in rebuilt.rows("SELECT decision FROM review_queue WHERE kind = 'soft_change'")] == ["keep"]
+
+
+def test_two_packets_with_the_same_words_both_keep_their_verdict(world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """两个包里一字不差的两句，各判过一回（都只是犹豫，不改）：整本重建导回，两回都在，不再问。以前只比说话人和原句，后导的一回把先导的那
+    一回当成新账本自己认的删掉了，那一句又问一遍。"""
+    packets = [day_packet("2026-11-01", "我：X1 票据在海港银行。"), day_packet("2026-11-03", "我：X1 票据在海港银行那边先停一下。"),
+               day_packet("2026-11-10", "我：X1 票据在海港银行那边先停一下。")]
+    for packet in packets:
+        deliver(world, packet)
+        write(world, lines).close()
+        if open_soft(world):
+            with closing(connect_readonly(world.settings.library("prod").db_path)) as conn:
+                judged(world, max(find_cases(conn).cases, key=lambda one: one.said_at), "E")  # 刚来的这一包里的
+            apply(world)
+    exported = export_decisions(world.settings, "prod")
+    rebuilt = rebuilt_world(tmp_path, monkeypatch)
+    deliver(rebuilt, *packets)
+    write(rebuilt, lines).close()
+    assert len(open_soft(rebuilt)) == 2
+    import_decisions(rebuilt.settings, "prod", exported)
+    assert open_soft(rebuilt) == []
+    assert [row["decision"] for row in rebuilt.rows("SELECT decision FROM review_queue WHERE kind = 'soft_change'")] == ["keep", "keep"]
 
 
 def test_a_rebuild_with_soft_db_still_imports_the_owner_decisions(world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -6,11 +6,15 @@ import argparse
 import json
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Any
 
 from javmem.application.extraction import precheck, reljudge
 from javmem.application.extraction.batch import load_queued
-from javmem.application.extraction.extract import PRE_R_PROMPTS, prompt_for
-from javmem.application.extraction.recheck import VERDICTS, apply_rechecks
+from javmem.application.extraction.extract import (
+    PRE_R_PROMPTS,
+    prompt_for,
+)
+from javmem.application.extraction.recheck import VERDICTS, recheck_half
 from javmem.application.extraction.verify import (
     ERROR,
     NO_RECHECK,
@@ -19,9 +23,9 @@ from javmem.application.extraction.verify import (
     summarize_checks,
     verify_windows,
 )
-from javmem.application.extraction.write import writer_options
-from javmem.domain.extraction.window import build_windows
-from javmem.domain.governance.redaction import load_patterns
+from javmem.application.extraction.write import WriterOptions, writer_options
+from javmem.domain.extraction.window import Window, build_windows
+from javmem.domain.governance.redaction import RedactionPattern, load_patterns
 from javmem.infrastructure.storage.store import ResultStore, require_store
 from javmem.interfaces.commands.console import EXIT_ATTENTION, EXIT_OK, EXIT_RUNTIME, count_text, emit
 from javmem.interfaces.extraction.options import (
@@ -29,7 +33,6 @@ from javmem.interfaces.extraction.options import (
     build_judge_spec,
     build_prechecks,
     build_recheck_name,
-    one_packet,
     results_model,
 )
 from javmem.shared.runtime.config import Settings
@@ -63,6 +66,8 @@ def _cmd_verify(args: argparse.Namespace, settings: Settings) -> int:
     fact_spec = build_fact_spec(prechecks, args, model.cache_name)
     batch = load_queued(settings, args.library, packet_ids=args.packet)
     if prompt in PRE_R_PROMPTS and args.packet is None:  # 一次一个包：和 extract 切出来的窗口一样
+        from javmem.application.extraction.batch import one_packet
+
         batch, notes = one_packet(settings, args.library, batch, verb="核")
         for line in notes:
             emit(line)
@@ -70,23 +75,9 @@ def _cmd_verify(args: argparse.Namespace, settings: Settings) -> int:
     store_dir = Path(args.store) if args.store else settings.require_data_dir() / "l3"
     require_store(store_dir)
     with ResultStore(store_dir) as store:
-        checked = verify_windows(
-            windows,
-            store,
-            model,
-            patterns,
-            prompt=prompt,
-            lexicon=options["lexicon"],
-            owner_names=options["owner_names"],  # type: ignore[arg-type]
+        checked, judged_c = _checked(
+            windows, store, model, patterns, prompt, options, recheck_name, judge_spec, prechecks, fact_spec
         )
-        if recheck_name is not None:
-            checked = apply_rechecks(checked, store, recheck_name, patterns)
-        judged_c: dict[str, object] | None = None
-        if judge_spec is not None:
-            checked = reljudge.apply_judgments(checked, store, judge_spec, patterns)
-            judged_c = reljudge.summarize_judgments(checked)  # 事实的判断以前数：还没判完的窗口只算判断 C 的
-        if prechecks is not None and fact_spec is not None:  # 进图前检查（J5.3）：过了规则的事实照存下的判定
-            checked = precheck.apply(checked, store, fact_spec, patterns, strict=prechecks.strict)
     summary = summarize_checks([item.check for item in checked if item.check is not None])
     summary["windows_without_result"] = sum(1 for item in checked if item.skipped == NO_RESULT)
     summary["windows_not_sent"] = sum(1 for item in checked if item.skipped == NOT_SENT)
@@ -101,7 +92,7 @@ def _cmd_verify(args: argparse.Namespace, settings: Settings) -> int:
         summary["judge"] = {**judge_spec.describe(), **judged_c}
     without_fact_judgment = 0
     if fact_spec is not None:
-        facts = precheck.summarize(checked)
+        facts = precheck.precheck_half().summarize(checked)
         without_fact_judgment = int(facts["windows_waiting"]) - without_judgment  # type: ignore[call-overload]
         summary["precheck"] = {**fact_spec.describe(), **facts, "windows_waiting": without_fact_judgment}
     if recheck_name is not None or judge_spec is not None:
@@ -129,21 +120,21 @@ def _cmd_verify(args: argparse.Namespace, settings: Settings) -> int:
                 f"判定 {count_text(summary['recheck_verdicts'])}"  # type: ignore[arg-type]
             )
         if judge_spec is not None:
-            judged_summary = summary["judge"]
-            assert isinstance(judged_summary, dict)
+            judged = summary["judge"]
+            assert isinstance(judged, dict)
             emit(
                 f"判断 C（{judge_spec.token()}）：还没判完的窗口 {without_judgment}（这些不算在下面的数里），"
-                f"判过的关系 {judged_summary['judged']} 条，留下 {judged_summary['kept']}，挡下 {judged_summary['blocked']}"
-                f"（{count_text(judged_summary['blocked_by_code'])}）"  # type: ignore[arg-type]
+                f"判过的关系 {judged['judged']} 条，留下 {judged['kept']}，挡下 {judged['blocked']}"
+                f"（{count_text(judged['blocked_by_code'])}）"  # type: ignore[arg-type]
             )
         if fact_spec is not None:
-            facts_summary = summary["precheck"]
-            assert isinstance(facts_summary, dict)
+            facts = summary["precheck"]
+            assert isinstance(facts, dict)
             emit(
                 f"事实的判断（{fact_spec.token()}）：还没判完的窗口 {without_fact_judgment}（这些不算在下面的数里），"
-                f"判过的事实 {facts_summary['judged']} 条，留下 {facts_summary['kept']}，挡下 {facts_summary['blocked']}"
-                f"（{count_text(facts_summary['blocked_by_code'])}），转人工 {facts_summary['held']}（{count_text(facts_summary['held_by_code'])}），"  # type: ignore[arg-type]
-                f"财务投资转人工的关系 {facts_summary['relations_held']} 条"
+                f"判过的事实 {facts['judged']} 条，留下 {facts['kept']}，挡下 {facts['blocked']}"
+                f"（{count_text(facts['blocked_by_code'])}），转人工 {facts['held']}（{count_text(facts['held_by_code'])}），"  # type: ignore[arg-type]
+                f"财务投资转人工的关系 {facts['relations_held']} 条"
             )
         emit(f"事实 {summary['facts']} 条：过了 {summary['passed']}，隔离 {summary['quarantined']}")
         emit(f"每条规则拦下：{count_text(summary['by_rule'])}")  # type: ignore[arg-type]
@@ -181,3 +172,38 @@ def register(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> N
         help="用模型复核的判定（extract --recheck 存的）：部分支持、不支持的算 G7 没过",
     )
     verify.set_defaults(func=_cmd_verify)
+
+
+def _checked(
+    windows: Sequence[Window],
+    store: ResultStore,
+    model: Any,
+    patterns: Sequence[RedactionPattern],
+    prompt: str,
+    options: WriterOptions,
+    recheck_name: str | None,
+    judge_spec: Any,
+    prechecks: Any,
+    fact_spec: Any,
+) -> tuple[list[Any], dict[str, object] | None]:
+    """verify、write 一样的那一串，照存下的结果、判定：L4 的规则（verify_windows）→ 模型复核（--recheck）→ 判断 C
+    → 进图前检查（J5.3，过了规则的事实）。回核过的窗口，和判断 C 的小结（在进图前检查以前数：还没判完的窗口只算判断 C 的；
+    没开是 None）。"""
+    checked = verify_windows(
+        windows,
+        store,
+        model,
+        patterns,
+        prompt=prompt,
+        lexicon=options["lexicon"],
+        owner_names=options["owner_names"],
+    )
+    if recheck_name is not None:
+        checked = recheck_half().apply_rechecks(checked, store, recheck_name, patterns)
+    judged_c: dict[str, object] | None = None
+    if judge_spec is not None:
+        checked = reljudge.apply_judgments(checked, store, judge_spec, patterns)
+        judged_c = reljudge.summarize_judgments(checked)
+    if prechecks is not None and fact_spec is not None:
+        checked = precheck.precheck_half().apply(checked, store, fact_spec, patterns, strict=prechecks.strict)
+    return checked, judged_c

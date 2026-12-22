@@ -7,7 +7,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from javmem.application.query.common import invalid, text_argument
+from javmem.application.query.common import (
+    invalid,
+    text_argument,
+)
 from javmem.application.query.view import LedgerView, NameMatch, period, said_epoch
 
 
@@ -97,11 +100,10 @@ def current_relations(view: LedgerView, entity_id: str) -> list[sqlite3.Row]:
 def _hint(view: LedgerView, entity_id: str) -> str:
     """候选的一句提示（5.2）：只用看得到的。先挑一条现在的关系，没有就最近一条事实，再没有写类型。"""
     for row in current_relations(view, entity_id):
-        kind = f"{row['relation_type']}（{row['kinship']}）" if row["kinship"] else str(row["relation_type"])
         if row["subject_entity_id"] == entity_id:
-            return f"{kind} {view.entity_name(row['object_entity_id'])}"
+            return f"{view.relation_kind(row)} {view.entity_name(row['object_entity_id'])}"
         if row["object_entity_id"] == entity_id:
-            return f"{view.entity_name(row['subject_entity_id'])} {kind}"
+            return f"{view.entity_name(row['subject_entity_id'])} {view.relation_kind(row)}"
     facts = facts_of(view, entity_id, current_only=True)
     if facts:
         latest = max(facts, key=lambda row: (row["as_of_epoch"] or 0, row["fact_id"]))

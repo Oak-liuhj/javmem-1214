@@ -1,14 +1,16 @@
 """L5 合并和替代：同一事实合并证据，规则判新旧。这里是不碰账本的那一半，写账本的在 javmem.application.extraction.write。
 
 **同一事实：** 可见范围一样（D30：范围不同的不合并，内容相同也各算一条）、主体一样、属性和值一样
-（比对写法：NFKC、不分大小写、去掉空白和标点），就是同一条事实，证据合在一起。没有属性或值的，按事实文字比。
+（比对写法：NFKC、不分大小写、去掉空白和标点），就是同一条事实，证据合在一起。没有值的，按属性和事实文字比；没有属性的，按
+事实文字比。
 键是 merge_key，事实编号 F 加它的前 16 位：同样的说法不管哪个窗口、什么先后写进来，都是同一条。
 
 **判新旧：** 可见范围、主体、属性一样，值不一样，算同一件事的新旧说法（group_key）。按每一句算：一条事实最后
 一次被说之后，同组别的值第一次被说的那一句替代它，替代的时间就是那一句的说话时间；之后再没有别的值被说的
-现行（几条同一时刻说的都现行）。晚到的旧消息自然排在前面，只补历史。
+现行（几条同一时刻说的都现行）。晚到的旧消息自然排在前面，只补历史。说话时间只到分钟：同一个包里同一分钟的两条消息，照小节、
+行号分先后（said_after，H3.23 A1）。
 
-- **同一时刻说的不互相替代：** 同一句话、同一张表里列出的几档报价是并列的。
+- **同一时刻说的不互相替代：** 同一条消息里的（同一句话、同一张表里列出的几档报价）、两个包里同一分钟说的，是并列的。
 - **多值的属性不判新旧：** 属性结尾的中心词是偏好、要求、安排、活动、字段、报价、清单这类的，一个主体同时可以有
   好几条，新来的不让旧的失效（MULTI_VALUED）。看 36 个测试包，值不一样的 11 组里，替代错了的都是这几种。
 - **比对写法里数的标点留着：** 12.5 和 125、11/2 和 1/12、$100 和 ¥100、-5 和 5 不是同一个值（key_text）。
@@ -20,7 +22,8 @@
   主人说过以后已经被换掉（别的值有过不是外部的一刻）、只是外部内容又说回来的旧值，不再护着。
 - **可见范围不同的不判新旧：** 和不合并一样，一个身份看到的新旧只按它看得到的内容算（query-api 3.2）。
 
-**实体对齐：** 名字（L3 给的最完整的叫法）的比对写法加类型，就是实体编号（E 加前 16 位）；没有同名同类型的，
+**实体对齐：** 名字（L3 给的最完整的叫法）的比对写法加类型，就是实体编号（E 加前 16 位）；没有同名同类型的
+（只在别的可见范围里用着的也算没有：看不到的内容不能把一个人拆成两个，H3.23 A3），
 按别名找，只认出处和这个窗口可见范围一样的别名（D30：看不到的内容不能把两个叫法连起来）：只对上一个就是它，
 对上好几个就新建一个、进待确认（ambiguous_entity），这个实体当主体的事实写成待确认。名字和原文里的写法都记成别名，
 出处是窗口里第一句写着它的话。代词、称呼、泛指（他、我们、对方、客户……）和一个字的名字不建实体、不记别名，
@@ -40,10 +43,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import unicodedata
 from bisect import bisect_right
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Collection, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -53,22 +57,32 @@ import yaml
 from javmem.domain.extraction.evidence import fold
 from javmem.domain.extraction.normalize import Scope
 from javmem.domain.extraction.timeline import DIRECTIVE_PREFIX as DIRECTIVE_PREFIX
+from javmem.domain.extraction.timeline import EARLIER as EARLIER
+from javmem.domain.extraction.timeline import ENDED as ENDED
 from javmem.domain.extraction.timeline import SHELL_PREFIX as SHELL_PREFIX
+from javmem.domain.extraction.timeline import Decided as Decided
+from javmem.domain.extraction.timeline import Place as Place
 from javmem.domain.extraction.timeline import RelationClaimView as RelationClaimView
 from javmem.domain.extraction.timeline import RelationSummary as RelationSummary
+from javmem.domain.extraction.timeline import Statement as Statement
 from javmem.domain.extraction.timeline import TimelineSegment as TimelineSegment
+from javmem.domain.extraction.timeline import as_decided as as_decided
+from javmem.domain.extraction.timeline import asked_letter as asked_letter
+from javmem.domain.extraction.timeline import claim_order as claim_order
 from javmem.domain.extraction.timeline import date_bounds as date_bounds
 from javmem.domain.extraction.timeline import relation_segments as relation_segments
 from javmem.domain.extraction.timeline import relation_timeline as relation_timeline
+from javmem.domain.extraction.timeline import said_after as said_after
+from javmem.domain.extraction.timeline import said_key as said_key
+from javmem.domain.extraction.timeline import state_run as state_run
 from javmem.domain.extraction.timeline import summarize_segment as summarize_segment
 from javmem.domain.language import numbers as zh_numbers
-from javmem.domain.language.names import MIN_NAME_CHARS
 from javmem.shared.runtime.config import ConfigError
 from javmem.shared.runtime.yamlio import load_yaml
 
-_MIN_TICKER_LETTERS = 3
-_BILINGUAL_PAIR_SIZE = 2
-
+BILINGUAL_NAME_PARTS = 2
+MIN_CODE_LETTERS = 3
+MIN_NAME_CHARS = 2
 
 # v5：附件的正文不算主人说的（文件里的“我”是写文件的人，D72 审阅）
 # v6：J2.14 中文规则：名字里写在一起的几个叫法拆开、公司的法律后缀、仓库外的别名表、值的统一写法、Bot 一对一时的“你”
@@ -82,7 +96,26 @@ _BILINGUAL_PAIR_SIZE = 2
 # v11：D204 外部内容（邮件、[外部:…]、[转发 …]、附件说明）后来说的不替代主人原话说的，进待确认，主人定了才换
 # v12：D210 加了隶属于：同一时间一个、按主体（一个部门同一时间只归一家，新的来了旧的结束）；负责的“代表哪一家”顺着隶属于
 #      找到最上面那家（D215，write._top_unit）
-L5_VERSION = "l5-v12"
+# v13（H3.23 第一段，12-12 体检撞出来的）：
+#   - 事实：同一分钟里，同一个包的两条消息照小节、行号分先后，后一条替代前一条（succession；以前一分钟算一刻，两个值都现行）
+#   - 同一分钟里的几句，小节、行、句按数排，不按编号的字排（sentence_order；以前第 10 行排在第 9 行前面，后说的当成先说的）
+#   - 认人：只在别的可见范围里用着的同名实体不算“已经有了”，先照这个范围的别名找（write._used_in；以前看不到的包能把人拆成两个）
+#   - 关系：一句话里说甲结束了、在乙的（“从甲转到乙”）是换了；以前哪一处先走照编号的字排，一半的方向当成“A 或 B”去问
+#   - 关系的软变化：同一分钟里紧接着说的“可能”也先放着，和事实一样（以前直接换掉）
+#   - 负责的代表哪一家：还没定有没有这回事的任职于（判断 C 拿不准的）不算，主人说留了才算；主人说过他在哪家的，只有外部内容说的
+#     别家不算（write._employer；以前能把现行的负责顶掉）
+#   - 分段：后来补说的、整个早于前面某一段的那几天另起一段，不归进那一段（relation_timeline 的 closed_home；以前后一段的日子没了）
+#   - 关系也照 D204：外部内容说的不顶掉、不结束主人亲口说的那一条，写的日子也不拿来压他的话，进待确认；定过的按那句话、说的是哪样
+#     东西认（relation_timeline、write._outer_ruling；以前只有事实这样）
+#   - 先问他（D322）：主人说过、点过、冻结着的，和外部内容对不上一律先问。Bot、同事又说一遍原来的，不算他答过，照旧问；他点的、答的算在那一刻，
+#     那以前谁又说了一遍输的那一边（晚到的也是），压不过他；那以后 Bot、同事又说，也不能自己换回去，先问（否过的不再问）（succession、
+#     relation_timeline、as_decided、write._vouched）
+# v14（隐式不变量找到的，D342）：
+#   - 没有值的事实按属性和事实文字认；同一句话两处抽成不同的属性，以前并成一条，属性跟着说法变，判新旧的组还是头一处的（INV-K-1）。
+#     有属性、没有值的那几条编号会变
+#   - 关系的时间段不倒着：说好哪天开始、没到那天就换了的，哪天结束的空着（以前写说话那天，INV-7-1）；说好到哪天、又说从更晚的一天
+#     开始的，分两段（以前合成一段，INV-7-2）（relation_timeline、summarize_segment）
+L5_VERSION = "l5-v14"
 
 # 多值的属性：一个主体同时可以有好几条，新的不替代旧的。看属性结尾的中心词（比对写法）：
 # “投资偏好”“活动安排”是多值的，“计划出货日期”“任务负责人”“报价单价”不是
@@ -263,7 +296,7 @@ def _ticker_like(text: str) -> bool:
     text = text.strip()
     if not _TICKER.fullmatch(text):
         return False
-    return any(char.isdigit() for char in text) or sum(char.isalpha() for char in text) >= _MIN_TICKER_LETTERS
+    return any(char.isdigit() for char in text) or sum(char.isalpha() for char in text) >= MIN_CODE_LETTERS
 
 
 def _code(text: str) -> bool:
@@ -319,7 +352,7 @@ def name_parts(name: str, entity_type: str) -> NameParts:
             names.append(inner)
     if entity_type == "人":
         pieces = [piece.strip() for piece in _SPACED_SLASH.split(outer)]
-        if len(pieces) == _BILINGUAL_PAIR_SIZE and _has_cjk(pieces[0]) != _has_cjk(pieces[1]):
+        if len(pieces) == BILINGUAL_NAME_PARTS and _has_cjk(pieces[0]) != _has_cjk(pieces[1]):
             outers = pieces
     if entity_type == "公司或机构":
         stripped = LEGAL_SUFFIX.sub("", outer).strip(" ,")
@@ -404,11 +437,12 @@ def merge_key(
     *,
     said: date | None = None,
 ) -> str:
-    """同一事实的键。said 是说法最早的那一句说话的那天：没写年份的日期取它的那一年。"""
-    if key_text(attribute) and key_text(value):
-        value_key = value_text(value, said, attribute)
-        return _sha("javmem-fact", scope_key(scope), subject_id or "", key_text(attribute), value_key)
-    return _sha("javmem-fact-text", scope_key(scope), subject_id or "", key_text(content))
+    """同一事实的键。said 是说法最早的那一句说话的那天：没写年份的日期取它的那一年。属性一定在键里：判新旧的组（group_key）照
+    属性算，同一条事实的几处说法属性得一样。"""
+    kind = key_text(attribute)
+    if kind and key_text(value):
+        return _sha("javmem-fact", scope_key(scope), subject_id or "", kind, value_text(value, said, attribute))
+    return _sha("javmem-fact-text", scope_key(scope), subject_id or "", key_text(content), *([kind] if kind else []))
 
 
 def group_key(scope: Scope, subject_id: str | None, attribute: str | None) -> str | None:
@@ -475,20 +509,47 @@ def base_status(claims: Iterable[ClaimView]) -> str:
 
 @dataclass(frozen=True)
 class GroupFact:
-    """组里的一条事实。statements 是它的每一句证据的说话时间 (epoch, ISO)。
+    """组里的一条事实，和它的每一句证据是什么时候说的。
 
-    owner：哪几刻（说话时间 epoch）参加判新旧的说法里有主人自己说的（origin said、身份 owner，D204）。external：哪几刻
-    这条事实的几句全是外部内容（origin 是 external、relayed、attachment_note；不知道的不算）。"""
+    主人点过“两边都留”的（D322）：kept 是哪一刻点的，到那时它说过的几句，外部内容后来说的别的值不替代（它自己不因此替代别的）；beside
+    是和它一起留的那几条，互相不替代，谁又说了一遍都一样。"""
 
     fact_id: str
-    statements: tuple[tuple[int, str], ...]
+    statements: tuple[Statement, ...]
     frozen: bool
+    kept: int | None = None
+    beside: frozenset[str] = frozenset()
+    # 兼容旧版 pipeline.merge.GroupFact 的构造方式。新代码把这些信息放在 Statement 里，
+    # 旧调用仍可能传入 owner/external 的时间集合，初始化时统一转换成 Statement。
     owner: frozenset[int] = frozenset()
     external: frozenset[int] = frozenset()
 
+    def __post_init__(self) -> None:
+        converted: list[Statement] = []
+        changed = False
+        for statement in self.statements:
+            if isinstance(statement, Statement):
+                converted.append(statement)
+                continue
+            epoch, at = statement[:2]  # type: ignore[index]
+            converted.append(Statement(epoch, at, owner=epoch in self.owner, external=epoch in self.external))
+            changed = True
+        if changed:
+            object.__setattr__(self, "statements", tuple(converted))
+        if not self.owner:
+            object.__setattr__(self, "owner", frozenset(one.epoch for one in converted if one.owner))
+        if not self.external:
+            object.__setattr__(self, "external", frozenset(one.epoch for one in converted if one.external))
+
     @property
     def last(self) -> int:
-        return max(epoch for epoch, _ in self.statements)
+        return max(one.epoch for one in self.statements)
+
+    @property
+    def latest(self) -> tuple[Statement, ...]:
+        """最后那一分钟说的几句。"""
+        last = self.last
+        return tuple(one for one in self.statements if one.epoch == last)
 
 
 @dataclass(frozen=True)
@@ -502,72 +563,120 @@ class Succession:
 def succession(facts: Sequence[GroupFact], switched: Collection[tuple[str, str]] = ()) -> Succession:
     """按每一句算：一条事实最后一次被说之后，同组别的值第一次被说的那一句替代它，替代的时间就是那一句的说话时间。
 
-    之后再没有别的值被说的，现行（几条同一时刻说的都现行）。冻结的不替代，它最后一次被说之后又被说过的别的值，
-    都和它冲突。
+    之后再没有别的值被说的，现行。说话时间只到分钟：同一分钟里，同一个包的两条消息照小节、行号分先后（“11-15 出货”紧接着
+    “说错了，11-20”，后一条替代前一条），别的分不出（said_after），几条都现行：同一条消息里列的几档、两个 Bot 同一分钟说的。
+    冻结的不替代，它最后一次被说之后又被说过的别的值，都和它冲突。
 
-    外部内容不替代主人原话（D204）：没冻结、有主人原话的那条，它最后一次被说之后，按先后看别的值的每一刻：外部的那一刻
-    （没冻结的别的事实说的、这一刻全是外部内容、主人没定过照它换：switched 里没有 (它, 那一条)）不替代它，记下冲突，接着
-    往后看；碰到第一刻不是外部的，照常替代它，前面记下的都不算了（它已经不现行）；一直没碰到的，它现行，记下的每一条都和
-    它冲突（一条只记一次）。主人最后一次说它以后、它最后一次被说以前，别的值有过不是外部的一刻的，不护着：那是主人（或者
-    Bot、同事）已经换掉了，后来只是外部内容又说回来（审阅第 1 条）。外部的那一刻往后一句一句看，不切片（组大时不翻倍）。
+    外部内容不替代主人原话（D204）：没冻结、有主人原话的那条，它最后一次被说之后，按先后看别的值的每一句：外部的那一句
+    （没冻结的别的事实说的、那条消息里说它的全是外部内容）不替代它，记下冲突，接着往后看；碰到第一句不是外部的，照常替代它，
+    前面记下的都不算了（它已经不现行）；一直没碰到的，它现行，记下的每一条都和它冲突（一条只记一次）。主人最后一次说它以后、它
+    最后一次被说以前，别的值有过不是外部的一句的，不护着：那是主人（或者 Bot、同事）已经换掉了，后来只是外部内容又说回来（审阅
+    第 1 条）。护着的，它最后一次要是 Bot、同事说的（照旧账又念了一遍），不算主人答过：他最后一次说、外部自己又说回来以后，外部说的
+    那几句照旧记下，等着问的那几条也不算被念的那一遍替代（D322 的复核）；冻结的、主人说过的也一样。主人定过照外部改的那几句，传进来
+    以前就当成他自己说的了（D322，写账那边的 _vouched）。
 
-    组里每一句只排一次序，键和以前每条事实各排一次时一样（说话时间、ISO 写法、事实编号），每条事实从它最后一次被说的
-    地方往后二分着找。以前每一条都把组里别的句子挑一遍、各排一次，组一大就是平方地涨（收件变慢第二轮：一组几千条时，
-    每写进一条都要比几千万次）。自己的句子都不比自己最后一次被说晚，挑不中；同一个编号传了两份的（写账不会这样传）
-    也和以前一样跳过。算出来的和以前一样，连先后。ISO 写法是空的（只有手改过的决定文件导进来才会有）排在同一时刻的
-    最前面：以前只排比各自晚的句子，碰不上就照常算，碰上了报错；现在全组一起排，不能拿空的去和字符串比。
+    组里每一句只排一次序（said_key，再按事实编号），每条事实从它最后一次被说的地方往后二分着找，一句一句看到头一句算数的就停
+    （收件变慢第二轮：一组几千条时，以前每写进一条都要比几千万次）。同一个编号传了两份的（写账不会这样传）跳过自己的。ISO 写法
+    是空的（只有手改过的决定文件导进来才会有）排在同一时刻的最前面，不拿空的去和字符串比。
     """
     superseded: dict[str, tuple[str, str]] = {}
     conflicts: list[tuple[str, str]] = []
     said = sorted(
-        ((moment, at, fact.fact_id) for fact in facts for moment, at in fact.statements),
-        key=lambda item: (item[0], item[1] is not None, item[1] or "", item[2]),
+        ((one, fact.fact_id) for fact in facts for one in fact.statements),
+        key=lambda item: (*said_key(item[0]), item[1]),
     )
-    moments = [moment for moment, _, _ in said]
+    epochs = [one.epoch for one, _ in said]
+    spots = [said_key(one)[:4] for one, _ in said]
     frozen_ids = {fact.fact_id for fact in facts if fact.frozen}
-    external = {fact.fact_id: fact.external for fact in facts}
 
-    def outside(owner_fact: str, moment: int, other: str) -> bool:
-        """这一刻对主人原话那条不算数：别的事实说的、没冻结、这一刻全是外部内容、主人也没定过照它换。"""
-        return other not in frozen_ids and moment in external[other] and (owner_fact, other) not in switched
+    def after(spoken: Sequence[Statement]) -> tuple[range, range]:
+        """比这几句（在同一分钟里说的）都后说的，在 said 里的下标：这一分钟里同一个包往后的几条消息，和往后的每一分钟。"""
+        epoch = spoken[0].epoch
+        later = range(bisect_right(epochs, epoch), len(said))
+        places = [one.place for one in spoken if one.place is not None]
+        if len(places) < len(spoken) or len({place[0] for place in places}) > 1:
+            return range(0), later
+        packet, section, line = max(places)
+        end = bisect_right(spots, (epoch, packet, math.inf, math.inf))
+        return range(bisect_right(spots, (epoch, packet, section, line)), end), later
+
+    switched_pairs = frozenset(switched)
+
+    def outside(owner_fact: str, index: int) -> bool:
+        """这一句对主人原话那条不算数：没冻结的事实说的，全是外部内容。"""
+        one, other = said[index]
+        return other not in frozen_ids and one.external and (owner_fact, other) not in switched_pairs
+
+    def others_since(fact: GroupFact, spoken: Sequence[Statement]) -> Iterator[int]:
+        """这几句里最后那一分钟说的以后、这条事实最后一次被说以前，别的值的每一句（主人点过一起留的不算），在 said 里的下标。"""
+        minute, later = after(fact.latest)
+        last = max(one.epoch for one in spoken)
+        then, since = after([one for one in spoken if one.epoch == last])
+        return (
+            index
+            for block in (then, range(since.start, later.start))
+            for index in block
+            if index not in minute and said[index][1] != fact.fact_id and said[index][1] not in fact.beside
+        )
 
     for fact in sorted(facts, key=lambda item: item.fact_id):
         if not fact.statements:
-            if any(fact_id != fact.fact_id for _, _, fact_id in said):
+            if any(fact_id != fact.fact_id for _, fact_id in said):
                 raise ValueError(f"{fact.fact_id} 一句说话时间都没有")  # 以前在这里取最后一次被说，报的也是 ValueError
             continue
-        start = bisect_right(moments, fact.last)  # 第一句比它最后一次被说晚的
-        while start < len(said) and said[start][2] == fact.fact_id:
-            start += 1
-        if start == len(said):
-            continue
+        minute, later = after(fact.latest)
+        guarded = False
+        waiting: dict[str, None] = {}
+        own = [one for one in fact.statements if one.owner or fact.kept is not None and one.epoch <= fact.kept]
+        if own:  # 主人原话（D204）：主人最后一次说它以后没被换掉过的，外部的那几句不替代它
+            guarded = all(outside(fact.fact_id, index) for index in others_since(fact, own))
+        if guarded:  # 后来 Bot、同事又念了一遍的，不算他答过：他说过、外部自己又说回来以后，外部说的别的照旧等着问
+            again = [*own, *(one for one in fact.statements if one.external and not one.echo)]
+            waiting = dict.fromkeys(said[index][1] for index in others_since(fact, again))
+        upcoming = (index for block in (minute, later) for index in block if said[index][1] != fact.fact_id)
         if fact.frozen:
             # 比它晚说的别的值都和它冲突；也冻结了的不算：两条主人都冻结了，都现行，不进待确认
-            later = {fact_id for _, _, fact_id in said[start:] if fact_id != fact.fact_id}
-            conflicts.extend((fact.fact_id, other) for other in sorted(later) if other not in frozen_ids)
+            against = {said[index][1] for index in upcoming} | set(waiting)
+            conflicts.extend((fact.fact_id, other) for other in sorted(against) if other not in frozen_ids)
             continue
-        if fact.owner and all(
-            said[index][2] == fact.fact_id or outside(fact.fact_id, said[index][0], said[index][2])
-            for index in range(bisect_right(moments, max(fact.owner)), start)
-        ):
-            # 主人原话（D204），主人最后一次说它以后没被换掉过：外部的那几刻不替代它
-            waiting: dict[str, None] = {}
-            index = start
-            while index < len(said):
-                moment, at, other = said[index]
-                index += 1
-                if other == fact.fact_id:
-                    continue  # 同一个编号传了两份的（写账不会这样传），和上面一样跳过
-                if outside(fact.fact_id, moment, other):
-                    waiting[other] = None
-                    continue
-                superseded[fact.fact_id] = (other, at)
-                break
-            else:
-                conflicts.extend((fact.fact_id, other) for other in sorted(waiting))
+        for index in upcoming:
+            one, other = said[index]
+            if other in fact.beside:  # 主人点过两边都留
+                continue
+            if guarded and outside(fact.fact_id, index):
+                waiting[other] = None
+                continue
+            if one.echo:  # 他定过不用的那一边，Bot 又念了一遍：不算把谁换掉
+                continue
+            superseded[fact.fact_id] = (other, one.at)  # type: ignore[assignment]
+            break
+        else:
+            conflicts.extend((fact.fact_id, other) for other in sorted(waiting))
+    asked: dict[str, set[str]] = {}  # 等着问的那一条 → 和它对不上的原值
+    for old, new in conflicts:
+        asked.setdefault(new, set()).add(old)
+    for fact in facts:
+        if superseded.get(fact.fact_id, ("", ""))[0] not in asked.get(fact.fact_id, ()):
             continue
-        _, at, other = said[start]
-        superseded[fact.fact_id] = (other, at)
+        # 原来那条又念了一遍，不算把它换掉：接着往后看第一句别的
+        minute, later = after(fact.latest)
+        found = next(
+            (
+                (other, one.at)
+                for block in (minute, later)
+                for index in block
+                for one, other in (said[index],)
+                if other != fact.fact_id
+                and other not in fact.beside
+                and other not in asked[fact.fact_id]
+                and not one.echo
+            ),
+            None,
+        )
+        if found is None:
+            del superseded[fact.fact_id]
+        else:
+            superseded[fact.fact_id] = found  # type: ignore[assignment]
     return Succession(superseded, conflicts)
 
 
@@ -584,20 +693,36 @@ def succession(facts: Sequence[GroupFact], switched: Collection[tuple[str, str]]
 #   按主体；卡 7，D210）。别的关系同一时间可以几个，一条关系自己一组。
 # - 走一遍（relation_timeline）：一组里所有的说法按说的先后走：
 #   - 写了结束的（标已结束，或者结束日子在说这句话那天或以前；还没到的到期日不算），这一段就到它为止，后来又说起是另一段
-#     （卡 3 的 D101）；后来说起的开始日子不晚于前面某一段的结束，是又说了一遍那一段，归那一段；说的是现在这一段开始以前
-#     就结束了的旧事，另起一段，不结束现在这一段；没写开始日子、又说它结束了的，结束日子的写法和前面已经结束的哪一段
-#     一样（最近的那一段，冻结的不算），也是又说了一遍那一段，归那一段（J4.6，真调测试题 K25）。“开始以前”要现在这一段写了开始日子才看得出：没写的照说话的先后，
-#     后说的结束就结束这一段（和 D153 第 1 条“有一句没写的照说话的先后”一样；打分的 D115 合法也是这样，先这样定）。
+#     （卡 3 的 D101）；后来说起的开始日子不晚于前面某一段的结束，是又说了一遍那一段，归那一段（自己写的结束比那一段的开始
+#     还早的不是，是后来补说的更早的一段，另起，H3.23 A8；主人在纠正的还归那一段，改它的日子）；说的是现在这一段开始以前
+#     就结束了的旧事，另起一段，不结束现在这一段；没写开始日子、又说它结束了的，结束日子的写法和前面已经结束的哪一段一样
+#     （最近的那一段，冻结的不算），也是又说了一遍那一段，归那一段（J4.6，真调测试题 K25）。“开始以前”要现在这一段写了
+#     开始日子，或者早于同一条关系已经结束了的某一段，才看得出：看不出的照说话的先后，后说的结束就结束这一段（和 D153
+#     第 1 条“有一句没写的照说话的先后”一样；打分的 D115 合法也是这样，先这样定）。
+#   - 写着的日子前后接不上的是两段（D342）：现在这一段说好到哪天（还没到的到期日），后说的从更晚的一天开始，这一段就到说好的那天，
+#     后说的另起一段；后说的说好到哪天、早于现在这一段的开始，是前面的一段，另起。说的时候到没到那天都一样。主人在纠正的不分，改的
+#     是那一段的日子；冻结着的不结束它，后说的等主人定；外部内容写的日子改不了主人说过的、冻结着的那一段。
 #   - 冻结着、没结束的（主人冻结的那一行上原来的说法，没有说法的冻结关系放进来的那一处）一直现行，和不被顶掉一样：
 #     别人后来说它结束了，不结束它，说结束的那一处自己一段、进待确认（frozen_conflict）；它也不归到别人已经结束了的那一段
 #     里去。别人又说起它（没写结束），照常接上。
-#   - 同一时间一个的组，新开的一段碰上别人正管着：同一句话里说的（两处说法有同一句证据，不看 L3 写的先后，后面还没走到的
-#     那一处也算），两个都留着、都进待确认（R12：A 或 B）；两边都写了开始日子、新的开始得更早的，只补历史，现在的不动
-#     （D153 第 1 条）；正管着的冻结着，新的进待确认（D12），没冻结的照常被新的顶掉；别的照常顶掉：正管着的那段结束，结束
-#     日子取新的那段的开始日子，没写的取说这句话那天、记成“约”（R37、5.10）。暂停着的也照样被顶掉（R36）。
+#   - 同一时间一个的组，新开的一段碰上别人正管着：同一句话里说的（两处说法有同一句证据、都说它还在，不看 L3 写的先后，后面还没
+#     走到的那一处也算），两个都留着、都进待确认（R12：A 或 B；“从甲转到乙”说甲结束了的不是，那一处先走）；两边都写了开始
+#     日子、新的开始得更早的，只补历史，现在的不动（D153 第 1 条）；正管着的冻结着，新的进待确认（D12），没冻结的照常被新的
+#     顶掉；别的照常顶掉：正管着的那段结束，结束日子取新的那段的开始日子，没写的取说这句话那天、记成“约”（R37、5.10），比它自己的
+#     开始还早的（说好以后才开始、没到那天就换了，D342）空着。暂停着的也照样被顶掉（R36）。
+#   - 主人亲口说的那一段（没冻结，有一处说法的证据里有主人自己说的话），后来全是外部内容（邮件、转发、附件）的那一处说了别家、
+#     说它结束了：不顶掉、不结束，说的那一处自己一段、进待确认（和冻结的一样是 frozen_conflict），主人定了才换（D204 的事实那一
+#     套，H3.23 A9）；外部又说了第三家的，只等最后说的那一家。主人、Bot、同事自己也这么说了，照常顶掉、结束；主人说的那一段，他自己
+#     又说了一遍、外部自己又说回来了，外部说的那几处算被它替代了，Bot、同事又说一遍的不算，照旧问；那一段不再现行了，就不用问了。
+#     主人、Bot、同事说的，照没有外部内容那样算：等主人定的不算“正管着的”，外部内容写的日子不拿来压主人的话。外部先说、主人后说，
+#     没写日子的主人的顶掉外部的；外部写的开始日子更晚的、外部说它哪天结束了的，主人的算数，外部那一处留着问。
+#     主人定过的：照外部改的，那几处从此当主人说的；留原来的，那几处不算、不占位子，以后也不会自己又现行；两边都留的，并排。
+#     外部对外部、只补历史的照旧。
+#     说的就是主人那一条、差在停没停、把哪天开始的说早了（D322）：也自己一段、先问，两样分开问，停没停只问最后说的；冻结着的也这样。
 # - 一段的各列（summarize_segment）：开始日子取有日子的里面最早的，同一天的取最准的；写了结束的那一处给结束日子，没有的
 #   取最后说的那一处写的结束日子（还没到的到期日）；状态有结束的是已结束，不然取最后说的那一处的（生效、暂停）；暂停那天
-#   取最后一段连着的暂停里最早那一处的（D153 第 3 条）；有一处核对过就是核对过；说话人、说法出自谁取最早说的那一处。
+#   取最后一段连着的暂停里最早那一处的（D153 第 3 条）；有一处核对过就是核对过；说话人、说法出自谁取最早说的那一处。主人说过的
+#   一段，外部内容写的日子不盖过主人、Bot 写的（A9）。开始、到期日对不上的只留一头：外部内容写的让着别人写的，别的听后说的（D342）。
 # - 编号：R 加 merge_key 的前 16 位，键是“同一条关系 + 这一段最早那一句证据”。一条关系的两段也可能从同一句开始（L3 在
 #   一个窗口里把它给了两次，一处写了结束、一处没写）：先到的那段用这个键，后面的键里再加它最早那处说法的编号
 #   （javmem.application.extraction.write，编号不撞）。

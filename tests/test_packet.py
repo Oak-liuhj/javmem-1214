@@ -801,3 +801,18 @@ def test_spec_registry_loads(registry) -> None:
 
 def test_spec_registry_is_plain_yaml() -> None:
     assert isinstance(yaml.safe_load(SOURCES_YAML), dict)
+
+
+def test_time_going_backwards_only_counts_inside_a_section_when_sections_are_sessions() -> None:
+    """包头写了 section_by: session（一个小节一段会话）：两段交错不报；同一小节里倒退照报。不写的照旧整包比（上面那条）。"""
+    interleaved = "## 原话 · 一\n- [10:00] 我：一。\n- [10:30] 我：二。\n\n## 原话 · 二\n- [10:10] 我：三。\n- [10:40] 我：四。\n"
+    assert parse(build_packet(body=interleaved, section_by="session")).warnings == []
+    assert [w.kind for w in parse(build_packet(body=interleaved)).warnings] == [TIME_BACKWARDS]
+    inside = "## 原话 · 一\n- [10:00] 我：一。\n\n## 原话 · 二\n- [10:30] 我：二。\n- [10:20] 我：三。\n"
+    assert [w.kind for w in parse(build_packet(body=inside, section_by="session")).warnings] == [TIME_BACKWARDS]
+
+
+def test_section_by_takes_only_session() -> None:
+    with pytest.raises(Rejected) as caught:
+        parse(build_packet(section_by="time"))
+    assert caught.value.code == "bad_header"

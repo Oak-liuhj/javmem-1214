@@ -10,32 +10,22 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from helpers import World, build_mail_packet, build_packet, file_name, mail_header_block
+from helpers import World, build_packet, file_name
+from quote_world import CRATES, LENA, REPLY, deliver, mail, mail_packet, written
 
-from javmem.application.extraction.batch import _visible, load_queued
+from javmem.application.extraction.batch import load_queued
+from javmem.application.extraction.quotes import visible_to_scope
 from javmem.application.extraction.render import render_window
 from javmem.application.extraction.verify import INFERRED, VERIFIED, verify_window
-from javmem.application.extraction.write import record_quote_holders, record_quote_roles
 from javmem.application.governance.withdraw import purge, withdraw
-from javmem.domain.extraction.normalize import (
-    NEW,
-    QUOTED,
-    QUOTED_ONLY,
-    SIGNATURE,
-    TARGET_KINDS,
-    Scope,
-    classify_mail_body,
-    normalize,
-    quote_sources,
-)
+from javmem.domain.extraction.normalize import NEW, QUOTED, QUOTED_ONLY, SIGNATURE, TARGET_KINDS, Scope, normalize
+from javmem.domain.extraction.normalize_mail import classify_mail_body, quote_sources
 from javmem.domain.extraction.window import build_windows
 from javmem.domain.governance.redaction import default_patterns
 from javmem.domain.intake.packet import parse_packet
-from javmem.domain.intake.quotations import copy_key
-from javmem.infrastructure.storage.ledger import connect, load_migrations, migrate, transaction
-
-LENA = "On Tue, Nov 3, 2026 at 9:12 AM Lena Ortiz <lena.ortiz@example.net> wrote:"
-CRATES = "The crates for order 7 leave the yard on Friday."
+from javmem.infrastructure.storage.ledger import connect, load_migrations, migrate
+from javmem.infrastructure.storage.raw_index import copy_key
+from javmem.interfaces.extraction import write as write_cli
 
 
 def sources(body: list[str], subject: str = "Re: Crates") -> dict[int, tuple[str, str | None]]:
@@ -113,26 +103,6 @@ def test_the_author_comes_from_the_quote_header(header: str, author: str) -> Non
     assert sources(body)[3] == (NEW, author)
 
 
-def mail(message: str, date: str, lines: list[str], *, subject: str = "Re: Crates", reply_to: str | None = "<orig@example.net>",
-         sender: str = '{name: "Tom Reed", addr: "tom.reed@example.org"}') -> str:
-    header = mail_header_block(
-        message_id=f'"{message}"', thread_id='"<orig@example.net>"', in_reply_to=f'"{reply_to}"' if reply_to else "null",
-        date=date, subject=f'"{subject}"', **{"from": sender},
-    )
-    body = "".join(f"  {line}\n" if line else "\n" for line in lines)
-    return f"## 原话 · 邮件 · {date[:10]} {date[11:16]}\n\n{header}\n{body}\n"
-
-
-REPLY = ["Thanks, noted.", "", LENA, f"> {CRATES}", ">", "> Best regards,", "> Lena Ortiz"]
-
-
-def mail_packet(day: int, sections: str, **fields: object) -> str:
-    return build_mail_packet(
-        sections=sections, packet_id=f"2026-11-{day:02d}_1800_mail-sales-a", covers_from="2026-11-01T00:00:00+08:00",
-        covers_to=f"2026-11-{day:02d}T18:00:00+08:00", **fields,
-    )
-
-
 def kinds_of(packet) -> dict[str, str]:  # noqa: ANN001
     return {line.text: line.kind for unit in packet.units for line in unit.lines}
 
@@ -202,27 +172,6 @@ def test_facts_only_seen_in_quotes_are_inferred() -> None:
 
 
 # ---------- 取包：按账本定谁当证据 ----------
-
-
-def deliver(world: World, *packets: str) -> list[str]:
-    for packet in packets:
-        world.drop("inbox/mail-sales-a", packet)
-    world.intake()
-    return [file_name(packet)[:-3] for packet in packets]
-
-
-def written(world: World, batch) -> list[str]:  # noqa: ANN001
-    """当这一批写完了：和 javmem write 一样，记下每一句是原话还是引用、谁当证据，包改成 done。返回改回排队的包。"""
-    conn = world.ledger()
-    try:
-        with transaction(conn):
-            record_quote_roles(conn, [*batch.packets, *batch.context])
-            requeued = record_quote_holders(conn, batch.quote_holders, batch.requeue)
-            for packet in batch.packets:
-                conn.execute("UPDATE packets SET extraction = 'done' WHERE packet_id = ?", (packet.packet_id,))
-        return requeued
-    finally:
-        conn.close()
 
 
 def quote_kind(batch, packet_id: str, text: str = f"> {CRATES}") -> str:  # noqa: ANN001
@@ -297,10 +246,10 @@ def test_an_original_in_another_partition_does_not_count(world: World) -> None:
 
 def test_visible_means_same_partitions_and_fewer_tags() -> None:
     copy = Scope(("business",), ("deal",))
-    assert _visible(Scope(("business",), ()), copy)
-    assert _visible(Scope(("business",), ("deal",)), copy)
-    assert not _visible(Scope(("business",), ("deal", "hr")), copy)
-    assert not _visible(Scope(("finance",), ()), copy)
+    assert visible_to_scope(Scope(("business",), ()), copy)
+    assert visible_to_scope(Scope(("business",), ("deal",)), copy)
+    assert not visible_to_scope(Scope(("business",), ("deal", "hr")), copy)
+    assert not visible_to_scope(Scope(("finance",), ()), copy)
 
 
 def test_withdrawn_and_truncated_quotes_are_not_evidence(world: World) -> None:
@@ -489,15 +438,14 @@ class Crash(Exception):
 def test_holders_are_recorded_before_the_windows_are_written(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     """第 51 条：以前写完窗口以后另开一个事务记，中间断了，原信那一包已经写完，那一份引用还记作证据、它的包也不回排队，
     推断的说法和原信的说法一直都在。挪到写窗口以前：断在写完窗口以后，那个包也已经改回排队；再跑也不会再记一遍。"""
-    from javmem.interfaces.commands.cli import main
-    from javmem.interfaces.extraction import write as write_cli
+    from javmem.interfaces.commands import cli
 
     [first] = deliver(world, mail_packet(4, mail("<r1@example.org>", "2026-11-04T09:00:00+08:00", REPLY)))
-    assert main(["extract", "--library", "prod", "--fake"]) == 0
-    assert main(["write", "--library", "prod", "--fake", "--fake-embeddings"]) == 0
+    assert cli.main(["extract", "--library", "prod", "--fake"]) == 0
+    assert cli.main(["write", "--library", "prod", "--fake", "--fake-embeddings"]) == 0
     assert world.packet_row(first)["extraction"] == "done"
     deliver(world, mail_packet(6, lena_original()))
-    assert main(["extract", "--library", "prod", "--fake"]) == 0
+    assert cli.main(["extract", "--library", "prod", "--fake"]) == 0
     real = write_cli.run_write
 
     def crash(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
@@ -506,7 +454,7 @@ def test_holders_are_recorded_before_the_windows_are_written(world: World, monke
 
     monkeypatch.setattr(write_cli, "run_write", crash)
     with pytest.raises(Crash):
-        main(["write", "--library", "prod", "--fake", "--fake-embeddings"])
+        cli.main(["write", "--library", "prod", "--fake", "--fake-embeddings"])
     assert world.packet_row(first)["extraction"] == "queued"
     assert world.rows("SELECT count(*) AS n FROM quote_holders")[0]["n"] == 0
 
@@ -585,16 +533,16 @@ def test_an_earlier_comment_by_the_replier_stays_quoted_with_the_replier_as_auth
 
 
 def count_reads(monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    from javmem.application.extraction import batch as batch_module
+    from javmem.application.extraction import quotes as quotes_module
 
     read: list[str] = []
-    real = batch_module._load_other
+    real = quotes_module.load_other_packet
 
     def counted(conn, data_dir, packet_id):  # noqa: ANN001, ANN202
         read.append(packet_id)
         return real(conn, data_dir, packet_id)
 
-    monkeypatch.setattr(batch_module, "_load_other", counted)
+    monkeypatch.setattr(quotes_module, "load_other_packet", counted)
     return read
 
 

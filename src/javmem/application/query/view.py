@@ -7,7 +7,8 @@
   实体看不看得到在这一次调用里缓存。
 - **名字**（规矩题 1，主会话 11-18 照建议定，明早问主人）：标准名有看得到的出处，或者是主人配置里写的名字（别名表
   第二版的组、Bot 名单，组算数的分区和这个身份看得到的有交集）、主人，就写标准名；不然写这个身份看得到的、最早说到的
-  那个别名；一个都没有写 NO_NAME（“[没有看得到的叫法]”），不退回去写标准名。出处被撤回了的标准名不算“没出处”：
+  那个别名；一个都没有的，标准名正好是它自己那几条证据的说话人才写（那一栏本来就原样返回，H3.23 A4），再没有写 NO_NAME
+  （“[没有看得到的叫法]”），不退回去写标准名。出处被撤回了的标准名不算“没出处”：
   不然撤回“老周就是周建华”那一包（或者只撤那一句）以后，别的包里“老周”的事实会把全名带出来（审阅第 1 条）。
 """
 
@@ -16,28 +17,23 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, tzinfo
 from functools import lru_cache
 from typing import Any
 
 from javmem.application.query.raw_search import SENTENCE_COLUMNS, evidence_of, masked_fields
-from javmem.domain.extraction.evidence import fold_map
 from javmem.domain.extraction.merge import OWNER_NAME, entity_id_of, name_key
-from javmem.domain.governance.access import (
-    Identity,
-    has_any_in,
-    precheck_condition,
-    sees,
-    visible_packet,
-    visible_scope,
-)
-from javmem.domain.language.lexicon import LEDGER_TYPES, Lexicon, load_lexicon
-from javmem.domain.language.names import MIN_NAME_CHARS
+from javmem.domain.governance.access import Identity, has_any_in, sees, visible_packet, visible_scope
+from javmem.domain.language.lexicon import LEDGER_TYPES, Lexicon, load_lexicon_kept
+from javmem.domain.language.names import bare, swap_names
 from javmem.shared.runtime.config import ConfigError, Settings
 from javmem.shared.runtime.precheck import enabled as precheck_enabled
+from javmem.shared.runtime.precheck import view_condition as precheck_condition
 from javmem.shared.runtime.timeutil import epoch, parse_aware
+
+MIN_NAME_CHARS = 2
 
 MAX_EVIDENCE = 5  # 4.2：evidence 最多回 5 条，新的在前
 NO_NAME = "[没有看得到的叫法]"  # 标准名不能写、一个看得到的别名都没有时写它（审阅第 1 条）
@@ -93,56 +89,24 @@ def name_key_of(name: str) -> str:
 _key = name_key_of
 
 
-_LATIN = re.compile(r"[A-Za-z0-9]")  # 拉丁字母、数字：这种写法的叫法要在词的边界上才算
+def mask_names(
+    text: str, hidden: Mapping[str, str], protected: Collection[str], said: Callable[[], Iterable[str]] | None = None
+) -> str:
+    """text 里 hidden 的那几个叫法（比对写法 → 换成什么）换掉，返回换过的原文（复审 A、B、C）。照比对写法找，怎样算写着它、怎样换，照
+    javmem.domain.language.names：接在一串英文、数字里的（“KVLT2026年”“ZobTalk”），整串换成 NO_NAME，不留半截让人倒推（H3.23 A4）；said 是跟着它
+    一起返回的原句，那一整串原样写在里面的不换，换了反而指出来。
 
-
-def mask_names(text: str, hidden: Mapping[str, str], protected: Collection[str]) -> str:
-    """text 里 hidden 的那几个叫法（比对写法 → 换成什么）换掉，返回换过的原文（复审 A、B、C）。
-
-    - 照比对写法找（verify.fold_map：NFKC、不分大小写、去掉空白，和 L4、L5 认名字一样），所以原文里写成“Tran Mai”、
-      “周 建华”、“Strauß”的都认得出；换掉的是原文里对上的那一段，别处原样不动。
-    - protected 是看得到的名字：藏起来的叫法整个落在一个看得到的名字里面的不换（“周建”在“周建华”里），不然看得到的
-      名字被拦腰换掉，一对原句就看得出藏的是什么。看得到的名字落在藏起来的里面的照换（“Mai”在“Tran Mai”里）。
-    - 一遍换完，换上去的名字不会再被换。"""
-    keys = sorted(
-        (key for key in hidden if len(key) >= MIN_NAME_CHARS and key not in protected), key=lambda key: (-len(key), key)
-    )
-    if not text or not keys:
+    protected 是看得到的名字：藏起来的叫法整个落在一个看得到的名字里面的不换（“周建”在“周建华”里），不然看得到的名字被拦腰
+    换掉，一对原句就看得出藏的是什么。看得到的名字落在藏起来的里面的照换（“Mai”在“Tran Mai”里）。只差点、横线的就是看得到的
+    那一个（看得到 Tran Mai，Tran-Mai 也不用藏）。"""
+    seen = {bare(name) for name in protected}
+    names = {key: shown for key, shown in hidden.items() if len(key) >= MIN_NAME_CHARS and bare(key) not in seen}
+    if not text or not names:
         return text
-    # 先拿比对写法（有缓存）粗查：它就是 fold_map 那一份去掉两头的标点，藏起来的叫法两头没有这些标点，对不对得上一样；
-    # 对不上的不用一个字一个字地 fold_map（按词找时一页上万条，它占了一半的时间，J5.5 隐私两处的审阅 R3）
-    plain = name_key_of(text)
-    if not any(key in plain for key in keys):
-        return text
-    folded, where = fold_map(text)
-    guards: list[tuple[int, int]] = []
-    for name in protected:
-        start = folded.find(name) if name else -1
-        while start >= 0:
-            guards.append((start, start + len(name)))
-            start = folded.find(name, start + 1)
-    pieces: list[str] = []
-    last = 0
-    for match in re.finditer("|".join(re.escape(key) for key in keys), folded):
-        low, high = match.span()
-        # 和看得到的名字叠住了的不换：整个在它里面的、只叠住一半的都不换；看得到的名字整个在这一段里面的照换（“Mai”在
-        # “Tran Mai”里）
-        if any(start < high and low < end and not (low <= start and end <= high) for start, end in guards):
-            continue
-        begin, finish = where[low], where[high - 1] + 1
-        if begin < last:
-            continue
-        if _LATIN.search(match.group(0)) and (
-            _LATIN.match(text[begin - 1 : begin]) or _LATIN.match(text[finish : finish + 1])
-        ):
-            continue  # 英文的叫法要在词的边界上：“email”里的“mai”、“Linda”里的“li”、跨词凑出来的“maia”都不是它
-        pieces.append(text[last:begin])
-        pieces.append(hidden[match.group(0)])
-        last = finish
-    if not pieces:
-        return text
-    pieces.append(text[last:])
-    return "".join(pieces)
+    # 先拿比对写法（有缓存）粗查，对不上的不用一格一格地读（按词找时一页上万条，读它占了一半的时间，J5.5 隐私两处的审阅 R3）
+    plain = bare(name_key_of(text))
+    names = {key: shown for key, shown in names.items() if bare(key) in plain}
+    return swap_names(text, names, NO_NAME, protected, said) if names else text
 
 
 @dataclass(frozen=True)
@@ -179,13 +143,13 @@ class LedgerView:
         self._config: set[tuple[str, str]] | None = None
         self._lexicon: Lexicon | None | bool = False  # False 是还没读
         self._names_of: dict[str, tuple[frozenset[str], frozenset[str]]] = {}
+        self._quoted: dict[tuple[str, str], list[str]] = {}
         self._prechecked: bool | None = None  # 开没开进图前检查（J5.3）：一次调用读一次配置
 
     # ---------- 看得到的条件 ----------
 
     def scope_conditions(self, partitions: str, sensitive: str) -> tuple[list[str], list[object]]:
         """一条东西自己的可见范围看得到，再加入参 partitions：结果的分区和它有交集就留下（第 5 节）。"""
-        # 请求分区只能缩小授权范围。先按部署身份过滤，再取请求交集，分页前就必须排除不可见行。
         conditions, params = visible_scope(self.identity, partitions, sensitive)
         if self.partitions is not None:
             sql, names = has_any_in(partitions, self.partitions)
@@ -222,19 +186,23 @@ class LedgerView:
         ]
 
     def _visible_evidence_condition(self, table: str, item_column: str, item_alias: str) -> tuple[str, list[object]]:
-        """要求记忆项至少有一条当前身份可见、原文未撤回的证据。
+        """普通记忆须有可见的有效证据；主人冻结的记录按 D340 保留。
 
-        事实和关系由写账事务产生，正常情况下都会有证据。这个条件是读侧的最后一道保护，
-        用来隔离历史损坏数据、主图残留节点和人工导入的无证据记录，避免它们进入回答。
+        原包改版可能移除全部证据。只有主人担保且已无当前原句的冻结记录可走例外；
+        记录的撤回状态、逐版收窄的权限范围和预检查仍由外层统一过滤。
         """
 
         packet_conditions, packet_params = self.packet_conditions("p")
         return (
-            f"EXISTS (SELECT 1 FROM {table} AS v"
+            f"(({item_alias}.frozen = 1 AND {item_alias}.judged_by = 'owner'"
+            f" AND NOT EXISTS (SELECT 1 FROM {table} AS prior"
+            " JOIN raw_sentences AS original ON original.sentence_id = prior.sentence_id AND original.revision = prior.revision"
+            f" WHERE prior.{item_column} = {item_alias}.{item_column}))"
+            f" OR EXISTS (SELECT 1 FROM {table} AS v"
             " JOIN raw_sentences AS s ON s.sentence_id = v.sentence_id AND s.revision = v.revision"
             " JOIN packets AS p ON p.packet_id = s.packet_id AND p.revision = s.revision"
             f" WHERE v.{item_column} = {item_alias}.{item_column}"
-            f" AND s.withdrawn_at IS NULL AND {' AND '.join(packet_conditions)})",
+            f" AND s.withdrawn_at IS NULL AND {' AND '.join(packet_conditions)}))",
             packet_params,
         )
 
@@ -254,10 +222,11 @@ class LedgerView:
         )
 
     def lexicon(self) -> Lexicon | None:
-        """仓库外的别名表和词典（JAVMEM_LEXICON_FILE）。读不了当没有：名字照出处算，只会更严；切词少几个词。"""
+        """仓库外的别名表和词典（JAVMEM_LEXICON_FILE）。读不了当没有：名字照出处算，配置里写的标准名也要有出处才写；切词少几个词。只有一样
+        会松：合并掉的旧全名认不出来了（_merged_names），字里照原样写。"""
         if self._lexicon is False:
             try:
-                self._lexicon = load_lexicon(self.settings.lexicon_file)
+                self._lexicon = load_lexicon_kept(self.settings.lexicon_file)  # 内容没变就用读好的那份（H3.23 第四段）
             except ConfigError:
                 self._lexicon = None
         return self._lexicon  # type: ignore[return-value]
@@ -364,28 +333,66 @@ class LedgerView:
         row = self.conn.execute(
             "SELECT canonical_name, type FROM entities WHERE entity_id = ?", (entity_id,)
         ).fetchone()
+        name: str | None
         if row is None:
             name = entity_id
         else:
             canonical = str(row["canonical_name"])
             shown = self._canonical_shown(entity_id, row["type"], _key(canonical))
-            # 一个看得到的别名都没有时也不退回去写标准名：它的出处看不到（或者撤回了），写出来就把它带出去了（审阅第 1 条）
-            name = canonical if shown else (self.first_alias(entity_id) or NO_NAME)
+            name = canonical if shown else self.first_alias(entity_id)
+            if name is None:
+                # 一个看得到的别名都没有时也不退回去写标准名：它的出处看不到（或者撤回了），写出来就把它带出去了（审阅第 1 条）
+                name = canonical if self._is_the_speaker(entity_id, _key(canonical)) else NO_NAME
         self._names[entity_id] = name
         return name
+
+    def _is_the_speaker(self, entity_id: str, key: str) -> bool:
+        """标准名（比对写法 key）是不是它看得到的哪条事实、关系的证据那一句的说话人。群里的人说自己的事，名字只写在“说话人”一栏，
+        没有哪句话写着它，记不下叫法的出处；可那一句的说话人本来就原样返回，藏了也没用。只在一个看得到的别名都没有时问：有的写那个
+        别名，不然“老周”和说话人“周建华”就连起来了。别处同名的人说过话不算。"""
+        seen, seen_params = self.packet_conditions("p")
+        for table, column, evidence, (conditions, params), ends in (
+            (
+                "facts",
+                "fact_id",
+                "evidence",
+                self.fact_conditions("i"),
+                ("facts WHERE subject_entity_id", "fact_entities WHERE entity_id"),
+            ),
+            (
+                "relations",
+                "relation_id",
+                "relation_evidence",
+                self.relation_conditions("i"),
+                tuple(f"relations WHERE {end}" for end in ("subject_entity_id", "object_entity_id", "org_entity_id")),
+            ),
+        ):
+            mine = " UNION ".join(f"SELECT {column} FROM {end} = ?" for end in ends)
+            rows = self.conn.execute(
+                f"SELECT DISTINCT s.speaker, s.packet_id, s.revision, s.message_id FROM {table} AS i"
+                f" JOIN {evidence} AS v ON v.{column} = i.{column}"
+                " JOIN raw_sentences AS s ON s.sentence_id = v.sentence_id AND s.revision = v.revision"
+                " JOIN packets AS p ON p.packet_id = s.packet_id AND p.revision = s.revision"
+                f" WHERE i.{column} IN ({mine}) AND s.withdrawn_at IS NULL AND {' AND '.join([*conditions, *seen])}",
+                [*[entity_id] * len(ends), *params, *seen_params],
+            )
+            if any(_key(str(row["speaker"])) == key and "from" not in masked_fields(self.conn, row) for row in rows):
+                return True
+        return False
 
     def name_keys(self, entity_id: str) -> tuple[frozenset[str], frozenset[str]]:
         """这个实体的叫法，(这个身份看得到的, 看不到的)，都是比对写法（L5 的 name_key）。
 
-        看不到的：不能写的标准名（规矩题 1）、出处都看不到的别名，还有编号来历的那个名字（entities.name_key：撤回以后
-        标准名会换成剩下的叫法，旧的只留在这一列）。L3 写的事实文字里可能就写着它们（审阅第 2 条）。"""
+        看不到的：不能写的标准名（规矩题 1）、出处都看不到的别名，编号来历的那个名字（entities.name_key：撤回以后
+        标准名会换成剩下的叫法，旧的只留在这一列），还有合并到它名下的实体原来的标准名（_merged_names）。L3 写的事实文字里可能就写着
+        它们（审阅第 2 条）。"""
         if entity_id in self._names_of:
             return self._names_of[entity_id]
         shown = self.entity_name(entity_id)
         visible = {_key(shown)} if shown != NO_NAME else set()
         hidden: set[str] = set()
         row = self.conn.execute(
-            "SELECT canonical_name, name_key FROM entities WHERE entity_id = ?", (entity_id,)
+            "SELECT canonical_name, name_key, type FROM entities WHERE entity_id = ?", (entity_id,)
         ).fetchone()
         if row is not None:
             (visible if shown == row["canonical_name"] else hidden).add(_key(str(row["canonical_name"])))
@@ -399,6 +406,8 @@ class LedgerView:
             (visible if one["seen"] else hidden).add(
                 _key(str(one["alias"]))
             )  # 照现在的写法算，以前的规矩存下的也对得上
+        if row is not None:
+            hidden |= self._merged_names(entity_id, str(row["type"]), visible | hidden)
         keys = (
             frozenset(key for key in visible if key),
             frozenset(key for key in hidden - visible if len(key) >= MIN_NAME_CHARS),
@@ -406,9 +415,29 @@ class LedgerView:
         self._names_of[entity_id] = keys
         return keys
 
-    def shown_text(self, text: object, entity_ids: Iterable[str]) -> object:
-        """L3 写的一段字（事实的文字、属性、值，关系另带的字段、暂停条件）里，这几个实体看不到的叫法换成它现在写的那个
-        名字（mask_names：照比对写法找；藏起来的整个落在这几个实体看得到的名字里面的不换）。不是文字的原样回。"""
+    def _merged_names(self, entity_id: str, entity_type: str, keys: Iterable[str]) -> set[str]:
+        """合并到它名下的实体原来的标准名（比对写法）。合并以前这个名字没有出处就藏着；合并以后旧实体删了，它不是别名，账本里只剩编号的
+        跳转，可 L3 写的字里还写着（H3.23 A4 的复核）。名字在别名表（连同合并记录）它那一组里，编号是名字算出来的，对得上跳转表的就是。组里
+        别的写法不算：从来没有自己的实体，原话里多半就那么写着，换掉会把公司全称、Bot 的名字改坏。"""
+        olds = {
+            str(row[0])
+            for row in self.conn.execute("SELECT old_id FROM entity_redirects WHERE new_id = ?", (entity_id,))
+        }
+        lexicon = self.lexicon() if olds else None
+        if lexicon is None:
+            return set()
+        groups = [group for key in keys if (group := lexicon.group_by_key(key, entity_type)) is not None]
+        return {
+            key
+            for group in groups
+            for key in map(_key, group.names)
+            if any(entity_id_of(kind, key) in olds for kind in LEDGER_TYPES)
+        }
+
+    def shown_text(self, text: object, entity_ids: Iterable[str], item: tuple[str, str]) -> object:
+        """L3 写的一段字（事实的文字、属性、值，关系的亲属说法、另带的字段、暂停条件）里，这几个实体看不到的叫法换成它现在写的那个
+        名字（mask_names：照比对写法找；藏起来的整个落在这几个实体看得到的名字里面的不换）。item 是哪一条（fact 或 relation, 编号）：它看
+        得到的原句跟着一起返回，接在一串英文里的照它看换不换。不是文字的原样回。"""
         if not isinstance(text, str) or not text:
             return text
         hidden: dict[str, str] = {}
@@ -419,7 +448,23 @@ class LedgerView:
             shown = self.entity_name(entity_id)
             for key in sorted(unseen):
                 hidden.setdefault(key, shown)
-        return mask_names(text, hidden, protected)
+        return mask_names(text, hidden, protected, lambda: self._quotes(*item))
+
+    def _quotes(self, kind: str, item_id: str) -> list[str]:
+        """一条事实、关系看得到的原句（返回里的证据就是从它们里挑的）。"""
+        if (kind, item_id) not in self._quoted:
+            table, column = ("evidence", "fact_id") if kind == "fact" else ("relation_evidence", "relation_id")
+            conditions, params = self.packet_conditions("p")
+            self._quoted[(kind, item_id)] = [
+                str(row[0])
+                for row in self.conn.execute(
+                    f"SELECT DISTINCT s.text FROM {table} AS v JOIN raw_sentences AS s ON s.sentence_id = v.sentence_id"
+                    " AND s.revision = v.revision JOIN packets AS p ON p.packet_id = s.packet_id AND p.revision = s.revision"
+                    f" WHERE v.{column} = ? AND s.withdrawn_at IS NULL AND {' AND '.join(conditions)}",
+                    [item_id, *params],
+                )
+            ]
+        return self._quoted[(kind, item_id)]
 
     def fact_entities(self, row: sqlite3.Row) -> list[str]:
         """一条事实提到的实体：主体加事实和实体表里的（对象、提及）。"""
@@ -449,7 +494,11 @@ class LedgerView:
     def fact_content(self, row: sqlite3.Row, entities: Iterable[str] | None = None) -> str:
         """事实的文字，看不到的叫法换掉了（返回、按词比、候选的提示都用这一份）。entities 是这条事实提到的实体（成批查好的），
         不给就现查。"""
-        return str(self.shown_text(row["content"], self.fact_entities(row) if entities is None else entities))
+        return str(
+            self.shown_text(
+                row["content"], self.fact_entities(row) if entities is None else entities, ("fact", str(row["fact_id"]))
+            )
+        )
 
     def entity_type(self, entity_id: str) -> str | None:
         row = self.conn.execute("SELECT type FROM entities WHERE entity_id = ?", (entity_id,)).fetchone()
@@ -554,11 +603,11 @@ class LedgerView:
     def fact_item(self, row: sqlite3.Row) -> dict[str, Any]:
         """一条事实写成结果（4.2）。row 是 facts 的一行。被替代的另带 superseded_by、superseded_at（D66）。"""
         evidence, total, secondhand = self._evidence("evidence", "fact_id", row["fact_id"])
-        entities = self.fact_entities(row)
+        entities, this = self.fact_entities(row), ("fact", str(row["fact_id"]))
         item: dict[str, Any] = {
             "id": row["fact_id"],
             "kind": "fact",
-            "content": self.shown_text(row["content"], entities),
+            "content": self.shown_text(row["content"], entities, this),
         }
         self._status(item, row["status"], row["pending_reason"])
         item["valid_time"] = {
@@ -572,8 +621,8 @@ class LedgerView:
         item["secondhand"] = bool(row["secondhand"]) if secondhand is None else secondhand
         fact: dict[str, Any] = {
             "subject": self.entity_ref(row["subject_entity_id"]),
-            "attribute": self.shown_text(row["attribute"], entities),
-            "value": self.shown_text(row["value"], entities),
+            "attribute": self.shown_text(row["attribute"], entities, this),
+            "value": self.shown_text(row["value"], entities, this),
             "frozen": bool(row["frozen"]),
         }
         superseded = self.superseding_fact(row)
@@ -626,19 +675,55 @@ class LedgerView:
             return "ended"
         return state
 
+    def end_said(self, row: sqlite3.Row) -> tuple[int, str] | None:
+        """结束了又不知道哪天的，按哪一刻算：被替代、被纠正的时间，再没有用最早说它结束的那一处的时间。"""
+        for column in ("superseded_at", "corrected_at"):
+            moment = said_epoch(row[column])
+            if moment is not None:
+                return moment, str(row[column])
+        found = self.conn.execute(
+            "SELECT said_from_epoch, said_from FROM relation_claims WHERE relation_id = ? AND state = 'ended'"
+            " ORDER BY said_from_epoch LIMIT 1",
+            (row["relation_id"],),
+        ).fetchone()
+        return None if found is None else (int(found[0]), str(found[1]))
+
+    def never_began(self, row: sqlite3.Row) -> bool:
+        """说好哪天开始、没到那天就换了、不算了（D342）：账本记着已结束，没了的那天（不知道哪天的按 end_said）早于写的开始那天。"""
+        start = period(row["valid_from"], self.settings.timezone)
+        if row["state"] != "ended" or start is None:
+            return False
+        end = period(row["valid_to"], self.settings.timezone)
+        if end is not None:
+            return end[1] <= start[0]
+        said = self.end_said(row)
+        return said is not None and said[0] < start[0]
+
+    def _relation_text(self, row: sqlite3.Row, column: str) -> object:
+        """关系的一栏字（亲属说法、另带的字段、暂停条件），两头和代表的那一家看不到的叫法换掉了的。"""
+        ends = [str(one) for one in (row["subject_entity_id"], row["object_entity_id"], row["org_entity_id"]) if one]
+        return self.shown_text(row[column], ends, ("relation", str(row["relation_id"])))
+
+    def relation_kind(self, row: sqlite3.Row) -> str:
+        """是什么关系，亲属带具体说法（正文、候选的提示都用这一份）。"""
+        return (
+            f"{row['relation_type']}（{self._relation_text(row, 'kinship')}）"
+            if row["kinship"]
+            else str(row["relation_type"])
+        )
+
     def relation_content(self, row: sqlite3.Row) -> str:
         """“主体 关系 客体”，亲属带具体说法；另带的字段、日子怎么来的写在后面的括号里（规矩题 5）。"""
-        ends = [str(one) for one in (row["subject_entity_id"], row["object_entity_id"], row["org_entity_id"]) if one]
-        kinship = self.shown_text(row["kinship"], ends) if row["kinship"] else None
-        kind = f"{row['relation_type']}（{kinship}）" if kinship else str(row["relation_type"])
-        text = f"{self.entity_name(row['subject_entity_id'])} {kind} {self.entity_name(row['object_entity_id'])}"
+        text = f"{self.entity_name(row['subject_entity_id'])} {self.relation_kind(row)} {self.entity_name(row['object_entity_id'])}"
         details = []
         if row["org_entity_id"]:
             details.append(f"代表 {self.entity_name(row['org_entity_id'])}")
-        details.extend(f"{label} {self.shown_text(row[column], ends)}" for column, label in _DETAILS if row[column])
+        details.extend(f"{label} {self._relation_text(row, column)}" for column, label in _DETAILS if row[column])
         for column, label in (("valid_from_basis", "开始日子"), ("valid_to_basis", "结束日子")):
             if row[column] in _BASIS_TEXT and row[column.replace("_basis", "")]:
                 details.append(f"{label}是{_BASIS_TEXT[row[column]]}的")
+        if self.never_began(row):
+            details.append(f"本来定 {row['valid_from']} 开始，没到那天就{'换了' if row['superseded_by'] else '不算了'}")
         return text + (f"（{'，'.join(details)}）" if details else "")
 
     def relation_item(self, row: sqlite3.Row) -> dict[str, Any]:
@@ -658,14 +743,13 @@ class LedgerView:
         item["scope"] = _scope_json(row["scope_partitions"], row["scope_sensitive"])
         item["secondhand"] = bool(row["secondhand"]) if secondhand is None else secondhand
         state = self.relation_state(row)
-        ends = [str(one) for one in (row["subject_entity_id"], row["object_entity_id"], row["org_entity_id"]) if one]
         item["relation"] = {
             "subject": self.entity_ref(row["subject_entity_id"]),
             "type": row["relation_type"],
             "object": self.entity_ref(row["object_entity_id"]),
             "state": state,
             # 暂停条件是软变化判定写的字，和 L3 写的一样可能带着看不到的叫法（复审 D）
-            "pause_condition": self.shown_text(row["pause_condition"], ends) if state == "paused" else None,
+            "pause_condition": self._relation_text(row, "pause_condition") if state == "paused" else None,
             "replaces": self.replaced_relation(row["relation_id"]),
             "superseded_by": self.superseding_relation(row),
         }

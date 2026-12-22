@@ -61,6 +61,7 @@ class SideSettings:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> SideSettings:
+        """从环境变量构造本地配置并校验必要字段。"""
         env = os.environ if env is None else env
         uri = env.get(ENV_NEO4J_URI, "").strip() or DEFAULT_NEO4J_URI
         _endpoint(uri, ENV_NEO4J_URI, ("bolt", "neo4j"))
@@ -96,6 +97,7 @@ class SideSettings:
         return _endpoint(self.qwen_url, ENV_QWEN_URL, ("http",))
 
     def require_password(self) -> str:
+        """校验当前库的连接密码已配置。"""
         if not self.neo4j_password:
             raise ConfigError(f"没有设置 {ENV_NEO4J_PASSWORD}（体检库的密码，只放在用户级环境变量里）")
         return self.neo4j_password

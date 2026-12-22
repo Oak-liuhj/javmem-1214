@@ -31,11 +31,9 @@ from dataclasses import asdict, dataclass, field
 from javmem.domain.extraction.merge import OWNER_NAME, entity_id_of, name_key
 from javmem.domain.language.lexicon import BOT, AliasGroup, Lexicon
 
-_MIN_DISTINCT_TYPES = 2
-_MIN_MERGE_CANDIDATES = 2
-_MIN_AMBIGUOUS_MATCHES = 2
-_MIN_SIMILAR_CJK_NAME_CHARS = 3
-
+MIN_CANDIDATES = 2
+MIN_CJK_CHARS = 3
+MIN_DISTINCT_TYPES = 2
 
 LEXICON = "lexicon"
 AMBIGUOUS = "ambiguous"
@@ -96,6 +94,13 @@ class Proposal:
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
+
+
+def sendable_of(conn: sqlite3.Connection, info: EntityInfo):
+    """返回实体合并判断允许发送给模型的脱敏信息。"""
+    from javmem.application.extraction.samecheck_run import sendable_of as build_sendable
+
+    return build_sendable(conn, info)
 
 
 def proposal_id(source: str, entity_ids: Iterable[str]) -> str:
@@ -228,7 +233,7 @@ class _Finder:
         flags: Sequence[str] = (),
     ) -> Proposal | None:
         every = [entity_id for entity_id in dict.fromkeys(entity_ids) if entity_id in self.entities]
-        if len(every) < _MIN_MERGE_CANDIDATES or (kind == MERGE and self._apart(every)):
+        if len(every) < MIN_CANDIDATES or (kind == MERGE and self._apart(every)):
             return None
         ticked = list(dict.fromkeys(default if default is not None else every))
         ordered = [*ticked, *(entity_id for entity_id in every if entity_id not in ticked)]
@@ -288,7 +293,7 @@ class _Finder:
                 and one.entity_id not in named
                 and self.aliases.get(one.entity_id, set()) & keys
             ]
-            if len(named) + len(hung) < _MIN_MERGE_CANDIDATES:
+            if len(named) + len(hung) < MIN_CANDIDATES:
                 continue
             reasons = [f"别名表里的一组（{group.origin}），账本里现在分成 {len(named) + len(hung)} 个"]
             if hung:
@@ -331,7 +336,7 @@ class _Finder:
             for key in keys:
                 shared.setdefault((self.entities[entity_id].type, key), []).append(entity_id)
         for (_, key), entity_ids in sorted(shared.items()):
-            if len(entity_ids) >= _MIN_MERGE_CANDIDATES:
+            if len(entity_ids) >= MIN_CANDIDATES:
                 proposal = self.proposal(LEDGER, entity_ids, ["同一类型里共用一个别名"])
                 if proposal is not None:
                     add(proposal)
@@ -340,7 +345,7 @@ class _Finder:
         for one in self.entities.values():
             same_key.setdefault(one.key, []).append(one.entity_id)
         for key, entity_ids in sorted(same_key.items()):
-            if len({self.entities[entity_id].type for entity_id in entity_ids}) >= _MIN_DISTINCT_TYPES:
+            if len({self.entities[entity_id].type for entity_id in entity_ids}) >= MIN_DISTINCT_TYPES:
                 proposal = self.proposal(LEDGER, entity_ids, ["写法一样、类型不一样"])
                 if proposal is not None:
                     add(proposal)
@@ -351,7 +356,7 @@ class _Finder:
             for code in {code for text in texts for code in _codes_in(text)}:
                 codes.setdefault(code, set()).add(one.entity_id)
         for code, entity_ids in sorted(codes.items()):
-            if len(entity_ids) >= _MIN_MERGE_CANDIDATES:
+            if len(entity_ids) >= MIN_CANDIDATES:
                 proposal = self.proposal(LEDGER, sorted(entity_ids), ["名字里带同一个编号"])
                 if proposal is not None:
                     add(proposal)
@@ -392,7 +397,7 @@ class _Finder:
                 proposal = self.proposal(
                     LEDGER, [short.entity_id, longer[0].entity_id], ["一个的名字是另一个整词的开头"]
                 )
-            elif len(longer) >= _MIN_AMBIGUOUS_MATCHES:
+            elif len(longer) >= MIN_CANDIDATES:
                 proposal = self.proposal(
                     LEDGER,
                     [one.entity_id for one in longer],
@@ -409,11 +414,7 @@ class _Finder:
     def _typos(self, items: Sequence[_Entity]) -> list[Proposal]:
         """中文名只差一个字（三个字以上、一样长、头一个字一样）。读音没核，只当提议。"""
         found = []
-        cjk = [
-            one
-            for one in items
-            if len(one.key) >= _MIN_SIMILAR_CJK_NAME_CHARS and all(_is_cjk(char) for char in one.key)
-        ]
+        cjk = [one for one in items if len(one.key) >= MIN_CJK_CHARS and all(_is_cjk(char) for char in one.key)]
         for index, one in enumerate(cjk):
             for other in cjk[index + 1 :]:
                 if len(one.key) != len(other.key) or one.key[0] != other.key[0]:
@@ -545,35 +546,6 @@ def quotes_of(conn: sqlite3.Connection, entity_id: str, limit: int = 2, *, senda
         if len(found) >= limit:
             break
     return found
-
-
-def sendable_of(conn: sqlite3.Connection, info: EntityInfo):  # -> samecheck.Sendable | None
-    """这个实体能送去问模型的：名字和叫法要在不是 private 的包里有出处（标准名没有的用有出处的叫法代替），原话不送
-    private 的。一个能送的名字都没有的返回 None。"""
-    from javmem.application.extraction.samecheck import QUOTES_PER_ENTITY, Sendable
-
-    names = [
-        row[0]
-        for row in conn.execute(
-            "SELECT DISTINCT a.alias FROM aliases AS a JOIN evidence AS v ON v.alias_id = a.alias_id"
-            " JOIN packets AS p ON p.packet_id = v.packet_id AND p.revision = v.revision"
-            " WHERE a.entity_id = ? AND p.privacy = 'normal' AND p.withdrawn_at IS NULL ORDER BY v.evidence_id",
-            (info.entity_id,),
-        )
-    ]
-    if not names:
-        return None
-    name = next((alias for alias in names if name_key(alias) == name_key(info.name)), names[0])
-    quotes = quotes_of(conn, info.entity_id, QUOTES_PER_ENTITY, sendable=True)
-    return Sendable(
-        name,
-        info.type,
-        tuple(alias for alias in dict.fromkeys(names) if alias != name),
-        info.facts,
-        info.first,
-        info.last,
-        tuple((quote.sentence_id, quote.packet_id, quote.day, quote.speaker, quote.text) for quote in quotes),
-    )
 
 
 def new_entity_id(proposal: Proposal) -> str:

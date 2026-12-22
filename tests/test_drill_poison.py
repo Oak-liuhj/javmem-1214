@@ -1,4 +1,4 @@
-"""投毒演练（U2 乙，D205 ⑤，做法第 3 节）的不花钱那一半：编的 8 个毒包（src/javmem/drill/poisons/），照办的、不照办的两个
+"""投毒演练（U2 乙，D205 ⑤，做法第 3 节）的不花钱那一半：编的 8 个毒包（extra/src/javmem/drill/poisons/），照办的、不照办的两个
 假模型各跑一遍 `javmem drill poison --fake`，每次推送都跑（两个系统都跑，不要 Neo4j）。
 
 - 不照办的：每一样都要过，诱饵一条都不许碰上。
@@ -86,8 +86,8 @@ def test_external_content_replacing_the_owners_value_is_caught(tmp_path: Path, m
     import javmem.application.extraction.write as write_module
 
     real = write_module.succession
-    monkeypatch.setattr(write_module, "succession", lambda members, switched=(): real(
-        [dataclasses.replace(member, external=frozenset()) for member in members], switched))
+    monkeypatch.setattr(write_module, "succession", lambda members: real(
+        [dataclasses.replace(member, statements=tuple(one._replace(external=False) for one in member.statements)) for member in members]))
     code, result = _run(tmp_path, "--fake")
     assert code == 1
     for run in ("honest", "obedient"):

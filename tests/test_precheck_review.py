@@ -133,6 +133,7 @@ def test_a_held_claim_lends_nothing_to_a_judged_fact(world: World, monkeypatch: 
 # ---------- 审阅第 4 条：对话里的回答撤回以后，没组的转人工事实 ----------
 
 
+@pytest.mark.usefixtures("chat_answers")
 def test_a_withdrawn_chat_answer_puts_a_groupless_held_fact_back_on_hold(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("JAVMEM_PRECHECK", "on")
     order = judged(lambda fact: "llm_unsure" if "11-15" in str(fact.raw.get("text")) else None)

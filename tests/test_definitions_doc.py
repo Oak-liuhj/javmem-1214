@@ -8,7 +8,8 @@
 from __future__ import annotations
 
 import re
-from pathlib import Path
+
+from helpers import REPO_ROOT
 
 from javmem.application.extraction.extract import RELATION_STATES
 from javmem.application.extraction.relcheck import ALLOWED
@@ -16,7 +17,7 @@ from javmem.domain.comparison.common import ENTITY_TYPES, RELATION_TYPES
 from javmem.evaluation.scoring.gold import FACT_CLASSES, NOT_ALIAS_KINDS
 from javmem.evaluation.scoring.report import ALIAS_KINDS, CHANGE_KINDS
 
-DOC = Path(__file__).resolve().parents[1] / "docs" / "definitions.md"
+DOC = REPO_ROOT / "docs" / "definitions.md"
 INTERNAL_ID = re.compile(r"(?<![A-Za-z0-9])(?:D\d{2,3}|J\d+(?:\.\d+)?|U\d)(?![0-9])")
 SEPARATOR = re.compile(r"^\|(?:\s*:?-{3,}:?\s*\|)+\s*$")
 

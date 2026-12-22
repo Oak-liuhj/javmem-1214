@@ -8,18 +8,27 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 from helpers import SHANGHAI, World, as_json
-from query_world import AS_OF, build_world
+from query_world import AS_OF, LOGISTICS, build_world, relation
+from share_world import ACCESS, SOURCES
+from spotter import SpotModel, extract_into_store
+from test_merging import proposal_of
+from test_merging_undo import merge_into
+from test_owner_words import mail_packet
 from test_write import day_packet, deliver, l3_fact, write
 
 from javmem.application.governance.withdraw import withdraw
-from javmem.application.query.tools import memory_search
+from javmem.application.query import targets as tools
+from javmem.application.query.tools import entity_card, memory_search
 from javmem.application.query.view import NO_NAME, LedgerView, mask_names, period
 from javmem.domain.extraction.merge import entity_id_of, name_key
 from javmem.domain.governance.access import load_identity
 from javmem.infrastructure.storage.ledger import connect_readonly
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.config import Settings
 
 
 @pytest.fixture(scope="module")
@@ -183,6 +192,288 @@ def test_without_any_visible_name_the_standard_name_is_not_used_as_a_fallback(wo
         assert view.entity_name(zhou) == NO_NAME
         assert view.find_by_name("周建华") == [] and view.find_by_name("老周") == []
         assert view.find_by_id(zhou) == zhou
+
+
+BAI = {"key": "e1", "mention": "柏庭舟", "name": "柏庭舟", "type": "人"}
+
+
+def bai_facts(window):
+    """柏庭舟在群里说自己的事：名字只在“说话人”一栏，L3 拿它当主体写进事实。"""
+    found = [l3_fact(window, line.text.rstrip("。"), f"柏庭舟{line.text.rstrip('。')[1:]}", subject="e1", attribute="安排", value=line.text.rstrip("。")[1:])
+             for line in window.targets if line.text.startswith("我")]
+    return {"entities": [BAI] if found else [], "facts": found}
+
+
+def test_a_name_written_only_as_the_speaker_is_shown(world: World) -> None:
+    """名字只写在“说话人”一栏、没有哪句话写着它，记不下叫法的出处（H3.23 A4：群里 58 条有 17 条把说话人自己的名字藏成了“[没有看得到的
+    叫法]”）。那一句的说话人本来就原样返回，名字照写；按名字也查得到。"""
+    deliver(world, day_packet("2026-11-01", "柏庭舟：我下周换空调。"))
+    write(world, bai_facts).close()
+    world = world.as_caller("desk-bot")
+    with view_of(world) as view:
+        (bai,) = [row[0] for row in view.conn.execute("SELECT entity_id FROM entities")]
+        assert view.conn.execute("SELECT count(*) FROM aliases").fetchone()[0] == 0
+        assert view.entity_name(bai) == "柏庭舟" and [match.entity_id for match in view.find_by_name("柏庭舟")] == [bai]
+        item = view.fact_item(one(view, "SELECT * FROM facts"))
+        assert item["content"] == "柏庭舟下周换空调" and item["fact"]["subject"] == {"id": bai, "name": "柏庭舟"}
+        assert [row["speaker"] for row in item["evidence"]] == ["柏庭舟"]
+    assert memory_search({"query": "柏庭舟"}, settings=world.settings)["result"] == "hit"
+    with view_of(world, partitions=("general",)) as view:  # 只看别的分区的，照旧什么都没有
+        assert view.find_by_name("柏庭舟") == [] and view.entity_name(bai) == NO_NAME
+
+
+def test_a_speaker_seen_only_in_a_relation_is_shown(world: World) -> None:
+    deliver(world, day_packet("2026-11-01", "柏庭舟：我十一月起在示例物流上班。"))
+
+    def extract(window) -> dict:
+        (line,) = window.targets
+        quote = (line.ref, line.text.rstrip("。"))
+        return {"entities": [BAI, LOGISTICS], "facts": [], "relations": [relation(BAI, "任职于", LOGISTICS, quote)]}
+
+    write(world, extract).close()
+    with view_of(world.as_caller("desk-bot")) as view:
+        assert view.relation_item(one(view, "SELECT * FROM relations"))["relation"]["subject"]["name"] == "柏庭舟"
+
+
+def test_a_withdrawn_line_no_longer_shows_its_speaker(world: World) -> None:
+    """那一句撤回了的，说话人那一栏也不给了。这里直接标成撤回，不经撤回命令：事实还在。"""
+    deliver(world, day_packet("2026-11-01", "柏庭舟：我下周换空调。"))
+    write(world, bai_facts).close()
+    world.execute("UPDATE raw_sentences SET withdrawn_at = '2026-11-10T00:00:00+08:00'")
+    with view_of(world.as_caller("desk-bot")) as view:
+        assert view.fact_item(one(view, "SELECT * FROM facts"))["content"] == f"{NO_NAME}下周换空调"
+
+
+def test_a_withdrawn_sender_is_not_shown_as_the_speaker(world: World) -> None:
+    """邮件：发件人那一栏撤回了，信里别的句子的说话人写成“[已撤回]”，名字跟着藏。"""
+    deliver(world, mail_packet("2026-11-02", "舱位订好了。"), folder="inbox/mail-sales-a")
+    sender = world.rows("SELECT speaker FROM raw_sentences WHERE field IS NULL")[0][0]
+    person = {"key": "e1", "mention": sender, "name": sender, "type": "人"}
+    write(world, lambda window: {"entities": [person], "facts": [
+        l3_fact(window, "舱位订好了", f"{sender}说舱位订好了", subject="e1", attribute="舱位", value="订好了")]}).close()
+    caller = world.as_caller("owner-console")
+    with view_of(caller, "owner-console") as view:
+        assert view.fact_item(one(view, "SELECT * FROM facts"))["content"] == f"{sender}说舱位订好了"
+    world.execute("UPDATE raw_sentences SET withdrawn_at = '2026-11-10T00:00:00+08:00' WHERE field = 'from'")
+    with view_of(caller, "owner-console") as view:
+        item = view.fact_item(one(view, "SELECT * FROM facts"))
+    assert item["content"].startswith(NO_NAME) and [row["speaker"] for row in item["evidence"]] == ["[已撤回]"]
+
+
+def test_the_speaker_of_another_line_does_not_give_the_name_away(world: World) -> None:
+    """只认它自己那几条的证据：别处有个同名的人说过别的话，不算写着它（原话里是“他”，名字是 L3 补的）。"""
+    deliver(world, day_packet("2026-11-01", "我：他说报关单据交了。"), day_packet("2026-11-02", "柏庭舟：周五开会。"))
+
+    def extract(window) -> dict:
+        found = [l3_fact(window, "他说报关单据交了", "柏庭舟说报关单据交了", subject="e1") for line in window.targets if line.text.startswith("他")]
+        meeting = [l3_fact(window, "周五开会", "周五开会") for line in window.targets if line.text.startswith("周五")]
+        return {"entities": [BAI] if found else [], "facts": found + meeting}
+
+    write(world, extract).close()
+    with view_of(world.as_caller("desk-bot")) as view:
+        (bai,) = [row[0] for row in view.conn.execute("SELECT entity_id FROM entities")]
+        assert view.entity_name(bai) == NO_NAME and view.find_by_name("柏庭舟") == []
+
+
+def test_a_speaker_named_like_the_hidden_full_name_does_not_bring_it_back(world: World) -> None:
+    """撤回了“老周就是周建华”，另一包里正好是周建华说的“老周说舱位订好了”：老周这个叫法还看得到，照旧写老周，不把两个名字连起来。"""
+    deliver(world, day_packet("2026-11-01", "我：老周就是周建华。"), day_packet("2026-11-02", "周建华：老周说舱位订好了。"))
+    write(world, zhou_facts).close()
+    world = world.as_caller("desk-bot")
+    withdraw(world.settings, "prod", packets=["2026-11-01_2330_desk-bot"])
+    with view_of(world) as view:
+        item = view.fact_item(one(view, "SELECT * FROM facts"))
+        assert item["content"] == "老周说舱位订好了" and item["fact"]["subject"]["name"] == "老周"
+        assert view.find_by_name("周建华") == []
+
+
+def test_the_seen_alias_comes_before_the_speaker(world: World, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """全名的出处只在财务区；业务区里正好是他本人（说话人一栏写着全名）说起“老周”。看得到别名的写别名：写成全名，“老周”和说话人“周建华”就
+    连起来了。"""
+    for name, text in (("JAVMEM_SOURCES_FILE", SOURCES), ("JAVMEM_ACCESS_FILE", ACCESS)):
+        path = tmp_path / f"{name}.yaml"
+        path.write_text(text, encoding="utf-8")
+        monkeypatch.setenv(name, str(path))
+    world = World(world.data, Settings.from_env())
+    deliver(world, day_packet("2026-11-01", "我：老周就是周建华。", source="books-bot", domain="[finance]"), folder="inbox/books-bot")
+    deliver(world, day_packet("2026-11-02", "周建华：老周说舱位订好了。"))
+    write(world, zhou_facts).close()
+    with view_of(world) as view:
+        item = view.fact_item(one(view, "SELECT * FROM facts WHERE attribute = '舱位'"))
+    assert item["content"] == "老周说舱位订好了" and item["fact"]["subject"]["name"] == "老周"
+    assert [row["speaker"] for row in item["evidence"]] == ["周建华"]
+
+
+ACHU = {"key": "e2", "mention": "阿初", "name": "阿初", "type": "人"}
+
+
+def speaker_world(world: World) -> World:
+    """柏庭舟在群里说阿初的事、说自己和阿初的关系：柏庭舟只是涉及的人、关系的客体，名字只在说话人一栏。"""
+    def extract(window) -> dict:
+        (line,) = window.targets
+        quote = line.text.rstrip("。")
+        if "表弟" in quote:
+            return {"entities": [BAI, ACHU], "facts": [], "relations": [relation(ACHU, "亲属", BAI, (line.ref, quote), kinship="表弟")]}
+        fact = l3_fact(window, quote, "阿初下周跟柏庭舟去仓库", subject="e2", attribute="安排", value="去仓库",
+                       entities=[{"key": "e2", "role": "subject"}, {"key": "e1", "role": "mention"}])
+        return {"entities": [BAI, ACHU], "facts": [fact], "relations": []}
+
+    deliver(world, day_packet("2026-11-01", "柏庭舟：阿初下周跟我去仓库。"), day_packet("2026-11-02", "柏庭舟：阿初是我表弟。"))
+    write(world, extract).close()
+    return world.as_caller("desk-bot")
+
+
+def test_a_speaker_who_is_only_mentioned_or_on_the_other_end_is_shown(world: World) -> None:
+    world = speaker_world(world)
+    world.execute("UPDATE relations SET withdrawn_at = '2026-11-10T00:00:00+08:00'")  # 只在事实里被提到
+    with view_of(world) as view:
+        assert view.fact_item(one(view, "SELECT * FROM facts"))["content"] == "阿初下周跟柏庭舟去仓库"
+    world.execute("UPDATE relations SET withdrawn_at = NULL")
+    world.execute("DELETE FROM facts")  # 只是关系的客体
+    with view_of(world) as view:
+        assert view.relation_content(one(view, "SELECT * FROM relations")) == "阿初 亲属（表弟） 柏庭舟"
+    world.execute("UPDATE relations SET org_entity_id = object_entity_id, object_entity_id = subject_entity_id")  # 只剩代表的那一家
+    with view_of(world) as view:
+        assert view.entity_name(one(view, "SELECT org_entity_id FROM relations")[0]) == "柏庭舟"
+
+
+@pytest.mark.parametrize("sql", ["UPDATE packets SET partitions = '[\"finance\"]'", "UPDATE facts SET scope_partitions = '[\"finance\"]'"],
+                         ids=["packet", "fact"])
+def test_a_speaker_of_something_unseen_stays_hidden(world: World, sql: str) -> None:
+    """说话人照的那一句要两样都看得到：它在的包，和照它记的那条事实。别处已经挡着一道，这里直接改账本看这一道自己挡不挡得住。"""
+    deliver(world, day_packet("2026-11-01", "柏庭舟：我下周换空调。"))
+    write(world, bai_facts).close()
+    with view_of(world) as view:
+        (bai,) = [row[0] for row in view.conn.execute("SELECT entity_id FROM entities")]
+        assert view.entity_name(bai) == "柏庭舟"
+    world.execute(sql)
+    with view_of(world) as view:
+        assert view.entity_name(bai) == NO_NAME
+
+
+# ---------- 看不到的叫法从别处冒出来（A4 的复核） ----------
+
+
+def test_the_hint_for_a_candidate_hides_names_in_the_kinship_too(world: World) -> None:
+    """撤回了“老周就是周建华”，账上的亲属说法还写着“周建华的表弟”：候选的提示和关系的正文一样，换成老周。"""
+    lin = {"key": "e2", "mention": "小林", "name": "小林", "type": "人"}
+
+    def extract(window) -> dict:
+        found, relations = [], []
+        for line in window.targets:
+            text = line.text.rstrip("。")
+            if text == "老周就是周建华":
+                found.append(l3_fact(window, text, "周建华也叫老周", subject="e1", attribute="称呼", value="老周"))
+            if text == "小林是老周的表弟":
+                relations.append(relation(lin, "亲属", ZHOU, (line.ref, text), kinship="周建华的表弟"))
+        return {"entities": [ZHOU, lin], "facts": found, "relations": relations}
+
+    deliver(world, day_packet("2026-11-01", "我：老周就是周建华。"), day_packet("2026-11-02", "我：小林是老周的表弟。"))
+    write(world, extract).close()
+    world = world.as_caller("desk-bot")
+    withdraw(world.settings, "prod", packets=["2026-11-01_2330_desk-bot"])
+    with view_of(world) as view:
+        row = one(view, "SELECT * FROM relations")
+        assert view.relation_content(row) == "小林 亲属（老周的表弟） 老周"
+        assert tools._hint(view, row["subject_entity_id"]) == "亲属（老周的表弟） 老周"
+        assert tools._hint(view, row["object_entity_id"]) == "小林 亲属（老周的表弟）"
+
+
+class Completes(SpotModel):
+    """和真的 L3 一样，把小名补成全名写进事实的字里。"""
+
+    def extract(self, user: str) -> dict[str, object]:
+        out = super().extract(user)
+        names = {entity["key"]: entity for entity in out["entities"]}  # type: ignore[union-attr,index]
+        for fact in out["facts"]:  # type: ignore[union-attr]
+            fact["text"] = fact["text"].replace(names[fact["subject"]]["mention"], names[fact["subject"]]["name"])
+        return out
+
+
+def test_merging_two_people_brings_no_hidden_name_back(world: World, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """L3 把“老周”补成全名“周建华”写进字里，原话里没有全名，合并以前藏着。主人把周建华并到周建国名下，旧实体删了、“周建华”不是别名：藏的单子
+    里没了它，字里的全名冒出来了（复核）。合并前后各看一遍，没有出处的叫法一个都不能露；那一组里别的写法（建国哥）照原样。"""
+    world.drop("inbox/desk-bot", day_packet("2026-11-01", "我：老周说舱位订好了。"))
+    world.drop("inbox/desk-bot", day_packet("2026-11-02", "我：周工（建国哥）说报关单据交了。"))
+    world.intake()
+    extract_into_store(world, Completes([("老周", [("周建华", "人", "老周")]), ("周工", [("周建国", "人", "周工")])],
+                                        [("舱位", "舱位", "订好了"), ("报关", "报关", "交了")]))
+    assert main(["write", "--library", "prod", "--fake", "--fake-embeddings"]) == 0
+    path = tmp_path / "config" / "lexicon.yaml"
+    path.parent.mkdir()
+    path.write_text("format: javmem-lexicon/2\ndefault_where: [business]\naliases:\n  - type: 人\n    names: [周建国, 周建华, 建国哥]\n", encoding="utf-8")
+
+    def look() -> list[str]:
+        world.settings = Settings.from_env()
+        said = [memory_search({"query": word}, settings=world.as_caller("desk-bot").settings) for word in ("舱位", "报关", "周建华")]
+        said += [entity_card({"entity": word}, settings=world.as_caller("desk-bot").settings) for word in ("老周", "周工", "周建华")]
+        assert "周建华" not in json.dumps(said, ensure_ascii=False)
+        return sorted(item["content"] for answer in said[:2] for item in answer["items"])
+
+    assert look() == ["周工（建国哥）说报关单据交了", "老周说舱位订好了"]
+    monkeypatch.setenv("JAVMEM_LEXICON_FILE", str(path))
+    look()  # 配上别名表、还没合并
+    assert main(["entities", "--library", "prod", "--merge", proposal_of(world, path, "周建国"), "--note", "测试"]) == 0
+    assert look() == ["周建国说舱位订好了", "周建国（建国哥）说报关单据交了"]  # 周建国是主人配置里写的标准名，照写
+
+
+def test_merging_a_company_into_an_asset_hides_its_name_too(world: World, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """并掉的是另一类的（公司并到资产）：编号跟着类型走，也认得出，公司的全名照旧藏着。"""
+    group = "aliases:\n  - type: 资产\n    names: [Kvlt, Zorblat]\n    from_types: [公司或机构]\n"
+    path = told_by_nicknames(world, tmp_path, monkeypatch, group, [
+        ("2026-11-01", "我：那家公司的财报订好了。", ("那家公司", [("Zorblat", "公司或机构", "那家公司")])),
+        ("2026-11-02", "我：那只票的报关单据交了。", ("那只票", [("Kvlt", "资产", "那只票")]))])
+    assert hidden_names_in(world, "Zorblat") == []
+    assert main(["entities", "--library", "prod", "--merge", proposal_of(world, path, "Kvlt"), "--note", "测试"]) == 0
+    assert world.rows("SELECT count(*) AS n FROM entities WHERE type = '公司或机构'")[0]["n"] == 0
+    assert hidden_names_in(world, "Zorblat") == []
+
+
+@pytest.mark.parametrize("undo", ["M0001", "M0002"])
+def test_undoing_one_of_two_merges_brings_no_hidden_name_back(world: World, tmp_path, monkeypatch: pytest.MonkeyPatch, undo: str) -> None:
+    """周建华并到周建国、周建国又并到周建中，再撤销其中一次：原话里都没有全名，撤哪一次都不露（复核：以前跳转没指回来，“周建华”又露出来）。"""
+    path = told_by_nicknames(world, tmp_path, monkeypatch, "", [
+        ("2026-11-01", "我：老周说舱位订好了。", ("老周", [("周建华", "人", "老周")])),
+        ("2026-11-02", "我：周工说报关单据交了。", ("周工", [("周建国", "人", "周工")])),
+        ("2026-11-03", "我：周总说尾款付了。", ("周总", [("周建中", "人", "周总")]))])
+    merge_into(world, path, "周建国", "周建华", "周建国")
+    merge_into(world, path, "周建中", "周建国", "周建中")
+    assert main(["entities", "--library", "prod", "--undo", undo, "--note", "测试"]) == 0
+    assert hidden_names_in(world, "周建华") == []
+
+
+def told_by_nicknames(world: World, tmp_path, monkeypatch: pytest.MonkeyPatch, groups: str, days) -> Path:
+    """几包话，原话里只有小名，全名是 L3 补的；写完账再配上别名表（groups 是那几组）。返回别名表的路径。"""
+    for day, line, _ in days:
+        world.drop("inbox/desk-bot", day_packet(day, line))
+    world.intake()
+    extract_into_store(world, Completes([spot for *_, spot in days], [("订好了", "舱位", "订好了"), ("交了", "报关", "交了"), ("付了", "尾款", "付了")]))
+    assert main(["write", "--library", "prod", "--fake", "--fake-embeddings"]) == 0
+    path = tmp_path / "config" / "lexicon.yaml"
+    path.parent.mkdir()
+    path.write_text(f"format: javmem-lexicon/2\ndefault_where: [business]\n{groups}", encoding="utf-8")
+    monkeypatch.setenv("JAVMEM_LEXICON_FILE", str(path))
+    return path
+
+
+def hidden_names_in(world: World, name: str) -> list[str]:
+    """这个 Bot 看得到的每条事实里，还写着 name 的。"""
+    with view_of(World(world.data, Settings.from_env()).as_caller("desk-bot")) as view:
+        return [text for row in view.conn.execute("SELECT * FROM facts") if name in (text := str(view.fact_item(row)["content"]))]
+
+
+def test_other_spellings_in_the_lexicon_are_left_as_they_are(world: World, tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """别名表里写了几种写法是一个东西、没走过合并的：字里写着哪种就是哪种，不换成标准名。在正式库备份的拷贝上试过一律藏：一千多处变了，
+    公司全称换成简称，一个 Bot 的名字换成另一个，照着用就错了。"""
+    desk = {"key": "e1", "mention": "小台", "name": "小台", "type": "项目"}
+    deliver(world, day_packet("2026-11-01", "我：小台每天八点发日报。"))
+    write(world, lambda window: {"entities": [desk], "facts": [
+        l3_fact(window, "小台每天八点发日报", "小台（Desk-B）每天八点发日报", subject="e1", attribute="日报", value="八点")]}).close()
+    path = tmp_path / "lexicon.yaml"
+    path.write_text("format: javmem-lexicon/2\naliases:\n  - type: 项目\n    names: [Desk-A, 小台, Desk-B]\n", encoding="utf-8")
+    monkeypatch.setenv("JAVMEM_LEXICON_FILE", str(path))
+    with view_of(World(world.data, Settings.from_env())) as view:
+        assert view.fact_item(one(view, "SELECT * FROM facts"))["content"] == "小台（Desk-B）每天八点发日报"
 
 
 def test_mask_names_works_in_the_l5_spelling_and_keeps_visible_names_whole() -> None:

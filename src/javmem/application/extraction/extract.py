@@ -7,7 +7,7 @@
 - 每条事实、关系的证据：T 编号换成原文句子编号、包号和版本，同时留着模型给的引文，L4 拿它核对。
   句子编号按这一次窗口的清单换：分句的规矩改了以后，文字没变的窗口用存下的结果，编号自然换成新的。
 - 关系（定义卡 D13 的六种，D210 加了第七种隶属于；老提示词的输出格式照旧六种，见 PART_OF_PROMPTS）先只存在结果库里（每个窗口的 `extraction`）：账本 J4.1 起有关系表，可关系的核对、合并
-  （J4.3、J4.4）还没写；L4、L5 现在只读事实和实体。打分（javmem.evaluation.scoring.results）从结果库读关系。说话人（`speaker`，
+  （J4.3、J4.4）还没写；L4、L5 现在只读事实和实体。打分（javmem.scoring.results）从结果库读关系。说话人（`speaker`，
   事实、关系都有）是“这条说法出自谁”，事实的 L6 写进账本的 attributed_to（J4.1），账本的 speaker 是证据那一句是谁说的。
 - 结果按“窗口文字、提示词版本、模型”做键存下来（javmem.infrastructure.storage.store），存过的不再调。
 - 同时最多 2 个请求；限流就按回复说的时间退避，几个请求一起等；每次调用的 token 记进账。
@@ -22,6 +22,7 @@
 - 放进账本里的现有关系（J4.2 后一半，javmem.application.extraction.prer）：提示词选了带这一句的（PRE_R_PROMPTS）才放，也不另加开关。
   抽之前照账本挑出两头都在这个窗口里的现行关系，写成开头说明下面的一段，存进结果库；写窗口时照存下的放（在 A、B 之后）。
   要一个包一个包抽、抽一个写一个（命令行的 extract 一次只抽导出最早的那个包），后面的包才看得到前面的包写的关系。
+  l3-v22、l3-v23 同时启用预处理 A 和现有关系（PRE_R_PROMPTS），每次只处理一个包。
 - 包外面的提示词（D243 ②，loop 要的：试一版候选的提示词不用改代码）：JAVMEM_L3_PROMPT_FILE 指一个文件，开头几行声明
   带不带预处理 A、关系六种还是七种（read_prompt_file），名字照文件连同输出结构的指纹取（l3-file- 加指纹前 12 位）：改一个字
   就是另一版，结果库的键、账本的 extracted_by、javmem versions 都照这个名字记。登记过的那几版（PROMPTS）照旧，一个字不变。
@@ -44,29 +45,32 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from importlib import resources
+from importlib.resources.abc import Traversable
 from pathlib import Path
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
-from javmem.application.extraction import prea, prer
+from javmem.application.extraction import prea
 from javmem.application.extraction.preb import PRE_B_VERSION, PreB, apply_notes, window_context
+from javmem.application.extraction.prer import PROMPTS as RELATION_PROMPTS
 from javmem.application.extraction.render import RenderedWindow, render_window
-from javmem.domain.extraction.schema import CERTAINTIES as CERTAINTIES
-from javmem.domain.extraction.schema import D13_RELATION_TYPES as D13_RELATION_TYPES
-from javmem.domain.extraction.schema import ENTITY_TYPES as ENTITY_TYPES
-from javmem.domain.extraction.schema import PRECISIONS as PRECISIONS
-from javmem.domain.extraction.schema import RELATION_CERTAINTIES as RELATION_CERTAINTIES
-from javmem.domain.extraction.schema import RELATION_STATES as RELATION_STATES
-from javmem.domain.extraction.schema import RELATION_TYPES as RELATION_TYPES
-from javmem.domain.extraction.schema import ROLES as ROLES
+from javmem.domain.extraction.schema import (  # 挪到那里了，一个字没改（H3.23 第四段）
+    D13_RELATION_TYPES,
+    RELATION_TYPES,
+)
 from javmem.domain.extraction.states import ExtractionState
 from javmem.domain.extraction.window import Window, WindowLine
 from javmem.domain.governance.redaction import RedactionPattern
 from javmem.infrastructure.models.llm import RATE_LIMIT, SERVER, TRANSPORT, UNAVAILABLE, ModelError, ModelReply, Usage
 from javmem.infrastructure.storage.ledger import connect_readonly
-from javmem.infrastructure.storage.store import ResultStore
+from javmem.infrastructure.storage.store import FORMAT_ATTEMPTS, ResultStore
 from javmem.shared.runtime.config import PROD, ConfigError
 from javmem.shared.runtime.timeutil import iso
 from javmem.shared.runtime.usage import TokenLedger
+
+EXTENDED_RELATION_COUNT = 7
+
+if TYPE_CHECKING:
+    from javmem.application.extraction.prer import PreR
 
 # 能选的 L3 提示词：版本 → 提示词连同输出结构的指纹（prompt_fingerprint）
 PROMPTS = {
@@ -75,17 +79,17 @@ PROMPTS = {
     "l3-v17": "73a808e03ca6c68f54e07074384d7bd5d976d41d289aeac34d8e986a4e64b3dd",  # luna 线：l3-v9（放宽门槛、开始日子）+〔指〕
     "l3-v20": "c0703e37516d608827a4c0ce81bbe290ec8e765e6c4889ca0ca707a1da5e9764",  # sol 线：l3-v16 +〔日子〕（预处理 A）
     "l3-v21": "541f27d959bb16e370881d691b6283f8aabbdac33a0c3e42f63e6436c96ee811",  # luna 线：l3-v17 +〔日子〕（预处理 A）
-    "l3-v22": "a53b3d6ab0af7846403f5fbc49690aabc1d88886678764bc906caa250e187e75",  # sol 线：l3-v20 + 现有关系（J4.2 后一半）
-    "l3-v23": "51c6608323a954ee2561bd3de80e420ccc0e557989ded9711478ea1e09c948c6",  # luna 线：l3-v21 + 现有关系（J4.2 后一半）
     "l3-v24": "9694cb4cf2d80e3107064294c50b9aaa63002623810687ef1898157b889c1a83",  # sol 线：l3-v20 + 隶属于（D210、D213）
     "l3-v25": "709faeff59047c76e306be33551a726c9b6bb397c8184e3f2898ee45fa74f486",  # luna 线：l3-v21 + 隶属于（D210、D213）
 }
 # 带预处理 A 那一句的提示词：选了它们就做 A、写窗口时加 A（D150）；选别的不做，库里存着的 A 标注也不加
-PRE_A_PROMPTS = frozenset({"l3-v20", "l3-v21", "l3-v22", "l3-v23", "l3-v24", "l3-v25"})
+PRE_A_PROMPTS = frozenset({"l3-v20", "l3-v21", "l3-v24", "l3-v25"})
 # 带“放进账本里的现有关系”那一句的提示词：选了它们才放、写窗口时照存下的放（D154 第 4 条）；一次抽一个包
-PRE_R_PROMPTS = frozenset({"l3-v22", "l3-v23"})
-# 讲了第七种关系隶属于的提示词（D210、D213）：用七种的输出格式（SCHEMA_V5）。别的照旧用六种的 SCHEMA：老提示词的指纹不变、
-# 存下的结果照用，模型也填不了提示词没讲过的隶属于
+
+
+PROMPTS = dict(sorted({**PROMPTS, **RELATION_PROMPTS}.items(), key=lambda item: int(item[0].rsplit("v", 1)[1])))
+PRE_R_PROMPTS = frozenset(RELATION_PROMPTS)
+PRE_A_PROMPTS |= PRE_R_PROMPTS
 PART_OF_PROMPTS: frozenset[str] = frozenset({"l3-v24", "l3-v25"})
 DEFAULT_PROMPT = "l3-v17"  # J4.2（11-16 主会话定）：默认换成 luna 线的；用哪个模型（D126）还没定，跑 sol 时配 l3-v16
 PROMPT_VERSION = DEFAULT_PROMPT  # 没点名时用的版本
@@ -96,6 +100,13 @@ PROMPT_FILE_FORMAT = "javmem-l3-prompt/1"
 PROMPT_FILE_PREFIX = "l3-file-"  # 文件的提示词的名字：这个开头加指纹的前 12 位
 SCHEMA_NAME = "javmem_l3_v4"
 SCHEMA_NAME_V5 = "javmem_l3_v5"  # 七种关系的那一份（PART_OF_PROMPTS）
+
+ENTITY_TYPES = ("人", "公司或机构", "项目", "订单或合同", "地点", "资产")
+PRECISIONS = ("minute", "day", "month", "quarter", "year", "unknown")
+CERTAINTIES = ("stated", "inferred", "vague")
+ROLES = ("subject", "object", "mention")
+RELATION_STATES = ("生效", "已结束", "暂停")  # 暂停：D101，“先不管”不算结束
+RELATION_CERTAINTIES = ("stated", "inferred")  # 含糊的、没定下来的不抽成关系（04 p3：含糊的不进图）
 
 
 def _object(properties: dict[str, object]) -> dict[str, object]:
@@ -136,7 +147,7 @@ def _schema(relation_types: Sequence[str]) -> dict[str, object]:
                     }
                 ),
             },
-            # 关系的样子和 javmem.evaluation.scoring.results 开头写的一样：两头写顶层 entities 的 key，亲属写 kinship（主体是客体的什么人）
+            # 关系的样子和 javmem.scoring.results 开头写的一样：两头写顶层 entities 的 key，亲属写 kinship（主体是客体的什么人）
             "relations": {
                 "type": "array",
                 "items": _object(
@@ -224,12 +235,12 @@ def read_prompt_file(path: Path) -> FilePrompt:
     pre_a, relations = head.get("pre_a"), head.get("relations")
     if not isinstance(pre_a, bool):
         raise _file_error("的声明要写 pre_a: true（带预处理 A 的〔日子〕标注）或 pre_a: false")
-    if type(relations) is not int or relations not in (len(D13_RELATION_TYPES), len(RELATION_TYPES)):
+    if type(relations) is not int or relations not in (6, 7):
         raise _file_error("的声明要写 relations: 6（六种关系）或 relations: 7（七种，加隶属于）")
     body = "\n".join(lines[closing + 1 :])
     if not body.strip():
         raise _file_error("的正文是空的")
-    schema = SCHEMA_V5 if relations == len(RELATION_TYPES) else SCHEMA
+    schema = SCHEMA_V5 if relations == EXTENDED_RELATION_COUNT else SCHEMA
     digest = hashlib.sha256(
         (text + "\n" + json.dumps(schema, ensure_ascii=False, sort_keys=True)).encode("utf-8")
     ).hexdigest()
@@ -237,7 +248,7 @@ def read_prompt_file(path: Path) -> FilePrompt:
         name=PROMPT_FILE_PREFIX + digest[:12],
         text=body,
         pre_a=pre_a,
-        part_of=relations == len(RELATION_TYPES),
+        part_of=relations == EXTENDED_RELATION_COUNT,
         fingerprint=digest,
     )
 
@@ -270,6 +281,7 @@ def schema_for(version: str) -> dict[str, object]:
 
 
 def schema_name_for(version: str) -> str:
+    """根据提示词版本选择对应的结构化输出协议。"""
     return SCHEMA_NAME_V5 if uses_part_of(version) else SCHEMA_NAME
 
 
@@ -309,11 +321,17 @@ def prompt_for(library: str, env: Mapping[str, str] | None = None) -> str:
     return prompt_from_env(env)
 
 
+def _prompt_file(version: str) -> Traversable:
+    """随本地版一起安装的版本化提示词。"""
+    return resources.files("javmem.application.extraction") / "prompts" / f"{version}.md"
+
+
 def load_prompt(version: str = PROMPT_VERSION) -> str:
+    """加载当前版本的提示词文本。"""
     found = _FILE_PROMPTS.get(version)
     if found is not None:
         return found.text
-    text = (resources.files("javmem.application.extraction") / "prompts" / f"{version}.md").read_text(encoding="utf-8")
+    text = _prompt_file(version).read_text(encoding="utf-8")
     return text.replace("\r\n", "\n")
 
 
@@ -535,6 +553,8 @@ def map_output(parsed: Mapping[str, object], window: Window, redacted_refs: Sequ
 
 
 class Model(Protocol):
+    """抽取模型协议，供真实客户端和离线回放共同实现。"""
+
     @property
     def name(self) -> str: ...
 
@@ -553,6 +573,8 @@ NOT_STARTED = "not_started"
 
 @dataclass(frozen=True)
 class ExtractOptions:
+    """单批抽取的并发、预算与重试约束。"""
+
     tag: str = "javmem"  # 记账的标签，预算按它算
     budget: int | None = None  # 这个标签一共最多用多少 token（记账里已经有的也算）
     deadline: float | None = None  # time.monotonic() 的时刻，过了就不再开始新的调用
@@ -560,7 +582,7 @@ class ExtractOptions:
     concurrency: int = 2
     rate_limit_retries: int = 6
     transport_retries: int = 5  # 网络出错（连不上、服务器出错、发出去没回音，几种一起数）以后最多再试几次（D284）
-    format_retries: int = 1
+    format_retries: int = FORMAT_ATTEMPTS - 1  # 格式错重试几次；重试过还是错才算重调也没用（store.final_failure）
     backoff_base: float = 2.0  # 限流时自己往上翻的等法
     backoff_cap: float = 60.0
     stop_after_transport_failures: int = 3  # 连着几个窗口都网络出错，就停下
@@ -586,6 +608,7 @@ class ExtractOptions:
     sleep: Callable[[float], None] = time.sleep
 
     def describe(self) -> dict[str, object]:
+        """返回可用于报告的非敏感配置摘要。"""
         return {
             "tag": self.tag,
             "budget": self.budget,
@@ -598,6 +621,8 @@ class ExtractOptions:
 
 @dataclass
 class WindowOutcome:
+    """单个窗口的执行状态、缓存键和调用计数。"""
+
     window_id: str
     cache_key: str
     status: str
@@ -609,11 +634,14 @@ class WindowOutcome:
 
 @dataclass
 class RunResult:
+    """一轮处理的窗口结果与停止原因。"""
+
     run_id: str
     outcomes: list[WindowOutcome]
     stopped: str | None  # 整个停下的原因：模型调不通、预算、网络
 
     def count(self, status: str) -> int:
+        """按状态统计窗口数。"""
         return sum(1 for outcome in self.outcomes if outcome.status == status)
 
 
@@ -724,13 +752,18 @@ class _Budget:
             self.cond.notify_all()
 
 
-class _ExtractionStoppedError(Exception):
+class _StopRunError(Exception):
     """账或者结果库写不进去，整批停下。"""
 
 
-def call_timestamp() -> str:
-    """生成模型调用记录的时间戳。"""
+def current_timestamp() -> str:
+    """生成本轮模型调用的本地时间戳。"""
     return iso(datetime.now(timezone.utc).astimezone())
+
+
+def call_timestamp() -> str:
+    """返回一次模型调用记录使用的当前时间。"""
+    return current_timestamp()
 
 
 def window_row(
@@ -767,12 +800,12 @@ def window_row(
         "manifest": json.dumps(manifest, ensure_ascii=False),
         "input_text": rendered.text if keep_text else "",
         "redactions": json.dumps(rendered.redactions, ensure_ascii=False),
-        "built_at": call_timestamp(),
+        "built_at": current_timestamp(),
     }
 
 
 class _Request(Protocol):
-    """一次要发的：给模型的文字。L3 是 RenderedWindow，L4 的模型复核是 recheck.RecheckRequest。"""
+    """一次要发的：给模型的文字。L3 是 RenderedWindow，L4 的模型复核是 recheck_run.RecheckRequest。"""
 
     @property
     def text(self) -> str: ...
@@ -800,6 +833,7 @@ class ModelRun:
         system: str | None = None,
         prompt: str = PROMPT_VERSION,
     ) -> None:
+        """为当前批次配置预算、调度和结果存储。"""
         self.model = model
         self.store = store
         self.ledger = ledger
@@ -829,6 +863,7 @@ class ModelRun:
         self.max_output = int(max_output) if max_output else options.output_reserve
 
     def halt(self, reason: str) -> None:
+        """标记批次停止原因，阻止后续窗口继续发起调用。"""
         with self.lock:
             if self.stopped is None:
                 self.stopped = reason
@@ -879,11 +914,12 @@ class ModelRun:
             response_model=reply.model,
             usage=usage,
             seconds=reply.seconds,
-            created_at=call_timestamp(),
+            created_at=current_timestamp(),
         )
         self.store.save_extraction(window.window_id, key, extraction)
 
     def record_call(self, row: Mapping[str, object]) -> None:
+        """记录本次模型调用的结果与用量。"""
         self.store.record_call(row)
 
     def record(
@@ -915,7 +951,7 @@ class ModelRun:
             "detail": detail[:200],
             **usage.as_dict(),
             "seconds": round(seconds, 3),
-            "at": call_timestamp(),
+            "at": current_timestamp(),
         }
         if self.ledger is not None:
             try:
@@ -930,14 +966,15 @@ class ModelRun:
                 )
             except OSError as error:
                 self.halt(f"ledger: token 账写不进去（{type(error).__name__}）")
-                raise _ExtractionStoppedError from None
+                raise _StopRunError from None
         try:
             self.record_call(row)
         except (OSError, sqlite3.Error) as error:
             self.halt(f"store: 结果库写不进去（{type(error).__name__}）")
-            raise _ExtractionStoppedError from None
+            raise _StopRunError from None
 
     def input_estimate(self, rendered: _Request) -> int:
+        """估算下一次调用的输入开销。"""
         return int((len(self.system) + len(rendered.text)) * self.options.tokens_per_char)
 
     def blocked(self, outcome: WindowOutcome) -> bool:
@@ -953,10 +990,11 @@ class ModelRun:
         return False
 
     def work(self, window: Window, rendered: _Request, key: str) -> WindowOutcome:
+        """执行一个窗口并记录成功、失败或中断状态。"""
         outcome = WindowOutcome(window.window_id, key, NOT_STARTED)
         try:
             return self._work(window, rendered, key, outcome)
-        except _ExtractionStoppedError:  # 账或者库写不进去，整批已经停了
+        except _StopRunError:  # 账或者库写不进去，整批已经停了
             outcome.status = FAILED if outcome.attempts else NOT_STARTED
             outcome.detail = self.stopped or ""
             return outcome
@@ -1115,6 +1153,7 @@ class ModelRun:
             return outcome
 
     def progress(self, outcome: WindowOutcome, total: int) -> None:
+        """向进度回调报告已处理的窗口。"""
         with self.lock:
             self.finished += 1
             finished = self.finished
@@ -1158,10 +1197,7 @@ def forget_private_revisions(
         keep = set(noted)
         store.delete_windows([pair for pair in doomed if pair not in keep])
         return len(doomed) - len(keep)
-    store.delete_windows(doomed)
-    store.forget_preb(revisions=revisions)  # 预处理 B 从旧版本里学来的名字、没有窗口的标注也删
-    store.forget_prea(revisions=revisions)  # 预处理 A 没有窗口的标注也删
-    store.forget_prer(revisions=revisions)  # 放进去的现有关系：没有窗口的、出自旧版本的也删
+    store.forget(doomed, revisions=revisions)  # 预处理 B、A、放进去的现有关系：出自旧版本的、没有窗口的也删
     return len(doomed)
 
 
@@ -1173,7 +1209,7 @@ def prepare(
     store: ResultStore | None = None,
     prompt: str = PROMPT_VERSION,
     fresh_a: bool = False,
-    fresh_r: prer.PreR | None = None,
+    fresh_r: PreR | None = None,
 ) -> list[tuple[Window, RenderedWindow, str]]:
     """每个窗口写成文字、打码、算出键。给了结果库的：库里存着这个窗口的标注就照原样加上，和抽的时候一字不差，
     键也一样（核对、写账、合并工具、接着跑都靠这个）。没标过的照原样。
@@ -1184,6 +1220,8 @@ def prepare(
     fresh_a、fresh_r（空跑用）：A、现有关系没存过的窗口当场算，不存，算出来的文字、键和真跑一样。"""
     with_a = uses_pre_a(prompt)
     with_r = prompt in PRE_R_PROMPTS
+    if with_r:  # 仅带现有关系的提示词需要回查账本
+        from javmem.application.extraction import prer
     prepared = []
     for window in windows:
         rendered = render_window(window, patterns)
@@ -1214,6 +1252,28 @@ def prepare(
     return prepared
 
 
+def _finish_same_text(
+    store: ResultStore,
+    key: str,
+    waiting: Sequence[tuple[Window, RenderedWindow]],
+    leader: WindowOutcome | None,
+    outcomes: dict[str, WindowOutcome],
+) -> None:
+    """复用首个窗口的模型回复，但按各自原句编号重新映射；失败时同步原因。"""
+    stored = store.result(key)
+    for window, rendered in waiting:
+        if stored is not None:
+            store.save_extraction(window.window_id, key, map_output(stored.parsed, window, rendered.redacted_refs))
+            outcomes[window.window_id] = WindowOutcome(window.window_id, key, CACHED)
+        elif leader is not None:
+            outcomes[window.window_id] = WindowOutcome(
+                window.window_id,
+                key,
+                leader.status,
+                detail=f"same_text:{leader.detail or leader.status}",
+            )
+
+
 def run_extraction(
     windows: Sequence[Window],
     model: Model,
@@ -1225,7 +1285,7 @@ def run_extraction(
     log: Callable[[str], None] | None = None,
     prompt: str = PROMPT_VERSION,
     pre_b: PreB | None = None,
-    pre_r: prer.PreR | None = None,
+    pre_r: PreR | None = None,
 ) -> RunResult:
     """L3。存过的直接用，private 的不发，打码没打干净的不发，其余的调模型。断了重跑接着来。
 
@@ -1260,14 +1320,16 @@ def run_extraction(
     if uses_pre_a(prompt):
         described["pre_a"] = prea.PRE_A_VERSION
     if pre_r is not None:
-        described["pre_r"] = prer.PRE_R_VERSION
+        from javmem.application.extraction.prer import PRE_R_VERSION
+
+        described["pre_r"] = PRE_R_VERSION
     if pre_b is not None:
         described["pre_b"] = PRE_B_VERSION
         pre_b.deadline = options.deadline  # 过了时间本机模型也不再问（一个包当中也停）
-    store.start_run(run.run_id, call_timestamp(), described)
+    store.start_run(run.run_id, current_timestamp(), described)
     outcomes: dict[str, WindowOutcome] = {}
-    followers: dict[str, list[tuple[Window, RenderedWindow]]] = {}  # 键 → 文字和它一样、跟着用结果的窗口
     leader_outcomes: dict[str, WindowOutcome] = {}
+    followers: dict[str, list[tuple[Window, RenderedWindow]]] = {}  # 键 → 文字和它一样、跟着用结果的窗口
     leaders: set[str] = set()
     futures: list[Future[WindowOutcome]] = []
     live = pre_b is not None  # 主线程忙着标后面的包：L3 抽完一个就报一行，不等收尾
@@ -1343,26 +1405,13 @@ def run_extraction(
             pool.shutdown(wait=True)
 
         for key, waiting in followers.items():
-            stored = store.result(key)
-            for window, rendered in waiting:
-                if stored is not None:
-                    store.save_extraction(
-                        window.window_id, key, map_output(stored.parsed, window, rendered.redacted_refs)
-                    )
-                    outcomes[window.window_id] = WindowOutcome(window.window_id, key, CACHED)
-                elif (leader := leader_outcomes.get(key)) is not None:
-                    outcomes[window.window_id] = WindowOutcome(
-                        window.window_id,
-                        key,
-                        leader.status,
-                        detail=f"same_text:{leader.detail or leader.status}",
-                    )
+            _finish_same_text(store, key, waiting, leader_outcomes.get(key), outcomes)
     finally:
         counts = {
             status: sum(1 for outcome in outcomes.values() if outcome.status == status)
             for status in (CACHED, DONE, FAILED, PRIVATE, NOT_STARTED)
         }
-        store.finish_run(run.run_id, call_timestamp(), {"stopped": run.stopped, **counts})
+        store.finish_run(run.run_id, current_timestamp(), {"stopped": run.stopped, **counts})
     result = RunResult(run.run_id, [outcomes[window.window_id] for window in windows], run.stopped)
     return result
 

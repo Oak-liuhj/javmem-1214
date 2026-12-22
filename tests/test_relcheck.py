@@ -431,6 +431,15 @@ def test_dates_with_support_stay_and_get_their_own_precision() -> None:
     assert relative.valid_from == "2026-10-28" and not relative.notes
 
 
+def test_days_before_count_from_the_day_it_was_said() -> None:
+    lines, quote = ["我：三天前在东岸证券买了 X2。"], "三天前在东岸证券买了 X2"  # D340：和事实的 G6 认的一样
+    right = one(lines, relation(OWNER, "持有", STOCK, ("T1", quote), valid_from="2026-11-05"), [OWNER, STOCK])
+    assert (right.valid_from, right.valid_from_precision, right.notes) == ("2026-11-05", "day", [])
+    for day in ("2026-11-04", "2026-11-08"):  # 算错一天的、写成说话那天的：降到月
+        wrong = one(lines, relation(OWNER, "持有", STOCK, ("T1", quote), valid_from=day), [OWNER, STOCK])
+        assert (wrong.valid_from, wrong.valid_from_precision, wrong.notes) == ("2026-11", "month", ["R5:start_lowered"]), day
+
+
 def test_a_date_without_support_is_dropped_but_the_relation_stays() -> None:
     result = one(["我：X2 还在东岸证券。"], relation(STOCK, "托管于", BROKER, ("T1", "X2 还在东岸证券"), valid_from="2026-09-01"),
                  [STOCK, BROKER])

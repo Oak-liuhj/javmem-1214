@@ -12,14 +12,18 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Iterator
 
 from javmem.domain.language.numbers import cn_number
-from javmem.shared.runtime.timeutil import MAX_HOUR, MAX_MINUTE
 
-_NOON = 12
+LAST_MORNING_HOUR = 11
+MAX_HOUR = 23
+MAX_MINUTE = 59
+NOON_HOUR = 12
 
-
-HHMM = re.compile(r"(?<![\d:.+\-])([01]?\d|2[0-3])\s?:\s?([0-5]\d)(?![\d.]|:\d)")
+HHMM = re.compile(
+    r"(?<![\d.+\-])(?<!\d:)([01]?\d|2[0-3])\s?:\s?([0-5]\d)(?![\d.]|:\d)"
+)  # “开会时间：14:20”的前一个冒号不算（D347）
 RANGE_TAIL = re.compile(r"\s?[-–~～至到]\s?([01]?\d|2[0-3])\s?:\s?([0-5]\d)(?![\d.]|:\d)")
 _PM_AFTER = re.compile(r"\s?(?:pm|p\.m\.)(?![a-z])", re.IGNORECASE)
 _AM_AFTER = re.compile(r"\s?(?:am|a\.m\.)(?![a-z])", re.IGNORECASE)
@@ -41,10 +45,19 @@ def _hour(text: str) -> int | None:
     return hour if hour is not None and 0 <= hour <= MAX_HOUR else None
 
 
+def written(text: str) -> Iterator[re.Match[str]]:
+    """事实里写成 HH:MM 的那几处。前后都紧挨着英文字母的不是时刻（“B2:15kW”是方案 B2、15kW）；ISO 写法的“T10:30Z”、
+    “10:30am”照旧是。"""
+    for match in HHMM.finditer(text):
+        before, after = text[max(0, match.start() - 1) : match.start()], text[match.end() : match.end() + 1]
+        if not (before.isascii() and before.isalpha() and before not in "Tt" and after.isascii() and after.isalpha()):
+            yield match
+
+
 def hhmm(text: str) -> set[tuple[int, int]]:
     """写成 HH:MM 的时刻，只按写的那样认（事实那一边用）。"""
     found = set()
-    for match in HHMM.finditer(text):
+    for match in written(text):
         found.add((int(match.group(1)), int(match.group(2))))
         tail = RANGE_TAIL.match(text, match.end())
         if tail is not None:
@@ -68,9 +81,9 @@ def clocks(text: str) -> set[tuple[int, int]]:
         morning = bool(_AM_AFTER.match(text, end))
         for hour, minute in pairs:
             found.add((hour, minute))
-            if afternoon and 1 <= hour < _NOON:
-                found.add((hour + _NOON, minute))
-            if morning and hour == _NOON:
+            if afternoon and 1 <= hour <= LAST_MORNING_HOUR:
+                found.add((hour + 12, minute))
+            if morning and hour == NOON_HOUR:
                 found.add((0, minute))
     for match in _CN_CLOCK.finditer(text):
         hour = _hour(match.group(1))
@@ -100,8 +113,8 @@ def clocks(text: str) -> set[tuple[int, int]]:
         if minute is None or not 0 <= minute <= MAX_MINUTE:
             continue
         afternoon, morning = bool(_PM_BEFORE.search(before)), bool(_AM_BEFORE.search(before))
-        if not afternoon or hour >= _NOON:
+        if not afternoon or hour >= NOON_HOUR:
             found.add((hour, minute))  # “早上 8 点”只是 8 点
-        if hour < _NOON and not morning:
-            found.add((hour + _NOON, minute))  # “下午 3 点”“晚上 8 点”；没写上午下午的，两个都算
+        if hour < NOON_HOUR and not morning:
+            found.add((hour + 12, minute))  # “下午 3 点”“晚上 8 点”；没写上午下午的，两个都算
     return found

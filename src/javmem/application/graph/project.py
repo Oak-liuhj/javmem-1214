@@ -49,6 +49,8 @@ CHUNK = 500  # 一次按编号查多少条（SQLite 一句的参数有上限）
 
 @dataclass(frozen=True)
 class ScopeInfo:
+    """可投影到图中的分区和敏感标记。"""
+
     scope_id: str
     partitions: tuple[str, ...]
     sensitive: tuple[str, ...]
@@ -61,11 +63,13 @@ def scope_info(partitions: str, sensitive: str) -> ScopeInfo:
 
 
 def scope_of(scope: Scope) -> ScopeInfo:
+    """读取账本对象的可见范围。"""
     digest = hashlib.sha256(("javmem-scope\n" + scope_key(scope)).encode("utf-8")).hexdigest()
     return ScopeInfo("S" + digest[:12], scope.partitions, scope.sensitive)
 
 
 def scope_text(scope_ids: Iterable[str]) -> str:
+    """将可见范围编码为稳定的图属性。"""
     return " ".join(sorted({scope_id.lower() for scope_id in scope_ids}))
 
 
@@ -104,10 +108,12 @@ class Item:
 
 
 def vector_sha(blob: bytes | None) -> str | None:
+    """计算向量摘要以识别投影变化。"""
     return hashlib.sha256(blob).hexdigest() if blob is not None else None
 
 
 def chunks(items: Sequence[str], size: int = CHUNK) -> Iterable[list[str]]:
+    """将待处理对象按批次大小切分。"""
     for start in range(0, len(items), size):
         yield list(items[start : start + size])
 
@@ -322,6 +328,7 @@ class Projector:
             replaces: dict[str, list[str]] = {}
             for row in self.conn.execute(
                 f"SELECT superseded_by, fact_id FROM facts WHERE superseded_by IN ({keep_marks}) AND withdrawn_at IS NULL"
+                " AND superseded_by <> fact_id"  # 记着自己的：主人否掉的，原来那条换到别的范围去了（LedgerWriter._refused）
                 " AND status IN ('verified', 'inferred')",
                 kept,
             ):
@@ -383,6 +390,7 @@ class Projector:
     # ---------- 关系 ----------
 
     def relations(self, ids: Sequence[str]) -> dict[str, Item]:
+        """从账本生成关系投影。"""
         found: dict[str, Item] = {}
         for part in chunks(sorted(set(ids))):
             rows = self.conn.execute(
@@ -515,6 +523,7 @@ class Projector:
     # ---------- 别名 ----------
 
     def aliases(self, ids: Sequence[str]) -> dict[str, Item]:
+        """从账本生成别名投影。"""
         found: dict[str, Item] = {}
         for part in chunks(sorted(set(ids))):
             marks = _marks(len(part))
@@ -595,6 +604,7 @@ class Projector:
     # ---------- 扩：一条变了，还有哪些要跟着重算 ----------
 
     def aliases_of_packets(self, packet_ids: Sequence[str]) -> set[str]:
+        """读取指定来源包影响的别名。"""
         found: set[str] = set()
         for part in chunks(sorted(set(packet_ids))):
             found.update(
@@ -648,6 +658,7 @@ class Projector:
         return relations, aliases
 
     def all_ids(self, kind: str) -> list[str]:
+        """枚举待同步对象在账本中的编号。"""
         table, column = {
             "fact": ("facts", "fact_id"),
             "relation": ("relations", "relation_id"),

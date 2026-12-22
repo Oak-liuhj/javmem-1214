@@ -187,6 +187,7 @@ class LineRow:
 
 class SideStore:
     def __init__(self, path: Path, library: str) -> None:
+        """初始化模型适配器的连接和调用参数。"""
         path.parent.mkdir(parents=True, exist_ok=True)
         self.path = path
         self.library = library
@@ -212,6 +213,7 @@ class SideStore:
         return cls(side_dir(data_dir, library) / "side.db", library)
 
     def close(self) -> None:
+        """关闭结果数据库和写入锁。"""
         self.conn.close()
 
     def __enter__(self) -> SideStore:
@@ -343,6 +345,7 @@ class SideStore:
     # ---------- 窗口 ----------
 
     def windows(self, group_id: str) -> list[WindowRow]:
+        """迭代结果库中的窗口记录。"""
         rows = self.conn.execute("SELECT * FROM windows WHERE group_id = ? ORDER BY number", (group_id,)).fetchall()
         return [_window(row) for row in rows]
 
@@ -442,6 +445,7 @@ class SideStore:
         cached_tokens: int,
         seconds: float,
     ) -> None:
+        """记录本次模型调用的结果与用量。"""
         self.conn.execute(
             "INSERT INTO calls (at, group_id, window_id, prompt, attempt, status, input_tokens, output_tokens, cached_tokens,"
             " seconds) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",

@@ -9,6 +9,7 @@ import json
 import re
 import sys
 from collections.abc import Collection, Mapping
+from contextvars import ContextVar
 from datetime import datetime, time, timedelta
 from typing import Any
 
@@ -147,13 +148,21 @@ def time_range(
     return (epoch(begin) if begin else None, epoch(finish) if finish else None)
 
 
+DENIED_LOG = "query-denied.log"  # 数据目录 logs/ 下；巡检数最近被拒了几次（query_refused）
+# 设成真的这几问不记被拒日志：常驻查询程序起来先热一遍的那几问（javmem.application.query.service.QueryService.warm）不是 Bot 问的，名单上占着、身份配置
+# 里还没有的名字热一遍，不该让巡检的 query_refused 数进去
+QUIET_DENIED: ContextVar[bool] = ContextVar("javmem_quiet_denied", default=False)
+
+
 def log_denied(settings: Settings, caller: str | None, tool: str, code: str, moment: str) -> None:
-    """每次 unknown_identity 和 forbidden 都记一条：身份、工具、错误码、时间。查询词和结果不进日志（第 7 节）。"""
+    """每次 unknown_identity 和 forbidden 都记一条：身份、工具、错误码、时间。查询词和结果不进日志（第 7 节）。热身问的（QUIET_DENIED）不记。"""
+    if QUIET_DENIED.get():
+        return
     # 不用 ensure_ascii=False：身份来自环境变量，里面可能有写不进文件的字符
     line = json.dumps({"time": moment, "caller": (caller or "")[:100], "tool": tool, "code": code})
     try:
         settings.logs_dir.mkdir(parents=True, exist_ok=True)
-        with open(settings.logs_dir / "query-denied.log", "a", encoding="utf-8", newline="\n") as log:
+        with open(settings.logs_dir / DENIED_LOG, "a", encoding="utf-8", newline="\n") as log:
             log.write(line + "\n")
     except (OSError, ConfigError):
         print(line, file=sys.stderr, flush=True)

@@ -76,9 +76,8 @@ from javmem.domain.intake.packet.render import clean_text
 from javmem.infrastructure.intake.textconv import decode_bytes, html_to_text
 from javmem.shared.runtime.config import ConfigError
 
-_ENCRYPTION_ENTRY_BYTES = 67
-_EXCEL_INTEGER_LIMIT = 1e15
-
+DIRECTORY_HEADER_BYTES = 67
+INTEGER_DISPLAY_LIMIT = 1e15
 
 MAX_FILE_BYTES = 20 * 1024 * 1024  # 文件超过 20 MB 不打开
 MAX_TEXT_CHARS = 20_000  # 转出来的文字最多收这么多字，和规范第 2 节原话的 2 万字一样
@@ -352,7 +351,7 @@ def _encrypted_ooxml(data: bytes) -> bool:
     start = 0
     while (found := data.find(_ENCRYPTED_ENTRY, start)) >= 0:
         entry = data[found : found + 67]
-        if found % 128 == 0 and len(entry) == _ENCRYPTION_ENTRY_BYTES and entry[64:67] == b"\x22\x00\x02":
+        if found % 128 == 0 and len(entry) == DIRECTORY_HEADER_BYTES and entry[64:67] == b"\x22\x00\x02":
             return True
         start = found + 1
     return False
@@ -431,7 +430,7 @@ def _cell(value: object) -> str:
     if isinstance(value, bool):
         return "TRUE" if value else "FALSE"
     if isinstance(value, float):
-        if math.isfinite(value) and value == int(value) and abs(value) < _EXCEL_INTEGER_LIMIT:
+        if math.isfinite(value) and value == int(value) and abs(value) < INTEGER_DISPLAY_LIMIT:
             return str(int(value))
         return format(value, ".15g")
     if isinstance(value, _datetime.datetime):
@@ -894,7 +893,7 @@ def reader_child(kind: str, limit: int, seconds: float) -> None:
 def child_command(limit: int, seconds: float, kind: str = KIND_PDF) -> list[str]:
     """起读 PDF（Excel、Word）的子进程的命令。-I：不看 PYTHONPATH 这些环境变量、不从当前目录找模块；sys.path 用父进程的
     （D79 第 11 条），javmem 从和这里一样的地方取、放在最前面。表示当前目录的空串不要。seconds 是子进程自己的时限。"""
-    root = str(Path(__file__).resolve().parents[3])
+    root = str(Path(__file__).resolve().parent.parent)
     paths = list(dict.fromkeys([root, *(entry for entry in sys.path if entry)]))
     return [sys.executable, "-I", "-c", _CHILD, json.dumps(paths), str(limit), repr(float(seconds)), kind]
 

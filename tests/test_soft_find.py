@@ -196,7 +196,7 @@ def test_withdrawn_mail_senders_are_masked(world: World) -> None:
     """按事实撤回了发件人那一句（D73 第 16 条），信里别的句子还在：说话人照 L1 写成“[已撤回]”，不发给模型。"""
     from helpers import build_mail_packet, mail_header_block
 
-    from javmem.application.extraction.soft.judge import render_case
+    from javmem.application.extraction.soft.verdicts import render_case
     from javmem.infrastructure.storage.ledger import connect_readonly
 
     first = mail_header_block(message_id='"<m1@example.org>"', thread_id='"<m1@example.org>"',

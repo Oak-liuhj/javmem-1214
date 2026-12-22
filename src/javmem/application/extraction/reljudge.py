@@ -60,7 +60,6 @@ from collections import Counter, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from http import HTTPStatus
 from importlib import resources
 from typing import Protocol
 
@@ -75,7 +74,7 @@ from javmem.application.extraction.extract import (
     ModelRun,
     RunResult,
     WindowOutcome,
-    call_timestamp,
+    current_timestamp,
     uses_part_of,
 )
 from javmem.application.extraction.recheck import checked_by as rules_checked_by
@@ -89,9 +88,11 @@ from javmem.infrastructure.storage.store import ResultStore
 from javmem.shared.runtime.config import ConfigError
 from javmem.shared.runtime.usage import TokenLedger
 
-_LOCAL_TOKEN_FIELDS = 4
-_CASCADE_TOKEN_FIELDS = 6
-
+CASCADE_KEY_PARTS = 6
+HTTP_BAD_REQUEST = 400
+HTTP_SERVER_ERROR = 500
+HTTP_TOO_LARGE = 413
+LOCAL_KEY_PARTS = 4
 
 JUDGE_PROMPT_VERSION = "c1"
 JUDGE_PROMPT_SHA256 = "8081db409af8bfd63b72396ff30eef56ff38aabca1464bb48338652937bc1bc5"
@@ -162,7 +163,7 @@ def _http_kind(error: urllib.error.HTTPError) -> str:
     code = int(error.code or 0)
     body = ""
     try:
-        if code == HTTPStatus.BAD_REQUEST:
+        if code == HTTP_BAD_REQUEST:
             body = error.read(2048).decode("utf-8", "replace").lower()
     except Exception:  # noqa: BLE001 - 读不到回的那一段就当没说
         body = ""
@@ -171,11 +172,9 @@ def _http_kind(error: urllib.error.HTTPError) -> str:
             error.close()  # 回的那一段不要了，连接放掉
         except Exception:  # noqa: BLE001 - 关不上不碍事
             pass
-    if code == HTTPStatus.REQUEST_ENTITY_TOO_LARGE or (
-        code == HTTPStatus.BAD_REQUEST and any(word in body for word in _TOO_LONG_WORDS)
-    ):
+    if code == HTTP_TOO_LARGE or (code == HTTP_BAD_REQUEST and any(word in body for word in _TOO_LONG_WORDS)):
         return TOO_LONG
-    if code in (HTTPStatus.REQUEST_TIMEOUT, HTTPStatus.TOO_MANY_REQUESTS) or code >= HTTPStatus.INTERNAL_SERVER_ERROR:
+    if code in (408, 429) or code >= HTTP_SERVER_ERROR:
         return TRANSIENT
     return CONFIG
 
@@ -262,7 +261,6 @@ def judge_version_for(prompt: str) -> str:
 
 
 def read_threshold(env: Mapping[str, str], name: str, default: float) -> float:
-    """从配置读取判断阈值，未提供时使用默认值。"""
     text = env.get(name, "").strip()
     if not text:
         return default
@@ -300,12 +298,12 @@ class JudgeSpec:
     def parse(cls, token: str, version: str = JUDGE_PROMPT_VERSION) -> JudgeSpec:
         """token 的反过来。写法不对、版本认不得的报 ValueError。"""
         parts = token.split(",")
-        if len(parts) < _LOCAL_TOKEN_FIELDS or parts[0] != version:
+        if len(parts) < LOCAL_KEY_PARTS or parts[0] != version:
             raise ValueError("认不得的判断 C 的设置")
         mode, local, low = parts[1], parts[2], float(parts[3])
-        if mode == LOCAL and len(parts) == _LOCAL_TOKEN_FIELDS:
+        if mode == LOCAL and len(parts) == LOCAL_KEY_PARTS:
             return cls(LOCAL, local, low, version=version)
-        if mode == CASCADE and len(parts) == _CASCADE_TOKEN_FIELDS:
+        if mode == CASCADE and len(parts) == CASCADE_KEY_PARTS:
             return cls(CASCADE, local, low, float(parts[4]), parts[5], version=version)
         raise ValueError("认不得的判断 C 的设置")
 
@@ -439,6 +437,10 @@ def parse_rendered_window(text: str) -> tuple[str, list[tuple[str, str, str, str
         if match:
             entries.append((match.group("ref"), header, line.strip(), dated))
     return preamble, entries
+
+
+# 旧调用方和测试使用的公开名称；解析实现仍集中在 parse_rendered_window。
+parse_rendered_window = parse_rendered_window
 
 
 def judgment_context(
@@ -781,7 +783,7 @@ class _LocalRun:
             "detail": detail[:200],
             **tokens,
             "seconds": round(seconds, 3),
-            "at": call_timestamp(),
+            "at": current_timestamp(),
         }
         if self.ledger is not None:  # 账先记：记不了账就不再问
             self.ledger.append({**row, "tag": self.tag, "purpose": self.profile.local_purpose, "model": self.name})
@@ -889,7 +891,7 @@ class _LocalRun:
                 "reasoning_tokens": 0,
                 "cached_tokens": 0,
                 "seconds": round(seconds, 3),
-                "created_at": call_timestamp(),
+                "created_at": current_timestamp(),
             },
             ask.links,
             kind=self.profile.kind,
@@ -898,7 +900,7 @@ class _LocalRun:
     def run(self, asks: Sequence[_Ask]) -> LocalRunResult:
         self.store.start_run(
             self.run_id,
-            call_timestamp(),
+            current_timestamp(),
             {
                 **self.options.describe(),
                 "tag": self.tag,
@@ -919,7 +921,7 @@ class _LocalRun:
             raise
         finally:
             pool.shutdown(wait=True)
-            self.store.finish_run(self.run_id, call_timestamp(), self.result.describe())
+            self.store.finish_run(self.run_id, current_timestamp(), self.result.describe())
         return self.result
 
 
@@ -995,7 +997,7 @@ class _JudgeRun(ModelRun):
                 "response_model": reply.model,
                 **usage.as_dict(),
                 "seconds": reply.seconds,
-                "created_at": call_timestamp(),
+                "created_at": current_timestamp(),
             },
             request.links,
             kind=self.profile.kind,
@@ -1086,7 +1088,7 @@ def run_requests(
     profile: JudgeProfile = RELATIONS,
 ) -> JudgeRunResult:
     """判一批要判的（关系、事实一样）：见 run_judge。profile 定用哪一份提示词、问话、记账的用途、判定连哪张表。"""
-    now = call_timestamp()
+    now = current_timestamp()
     asks: dict[str, _Ask] = {}
     cached = too_long_before = 0
     for _, _, request in requests:
@@ -1168,7 +1170,7 @@ def run_requests(
         counts = {
             status: sum(1 for outcome in outcomes if outcome.status == status) for status in (DONE, FAILED, NOT_STARTED)
         }
-        store.finish_run(run.run_id, call_timestamp(), {"stopped": run.stopped, **counts})
+        store.finish_run(run.run_id, current_timestamp(), {"stopped": run.stopped, **counts})
     result.llm = RunResult(run.run_id, outcomes, run.stopped)
     return result
 
@@ -1287,9 +1289,7 @@ def apply_judgments(
                 )
             failures = list(relation.failures)
             if code is not None:
-                finding = Finding(RULE, code)
-                if finding not in failures:
-                    failures.append(finding)
+                failures.append(Finding(RULE, code))
                 failures.sort(key=lambda finding: RULE_ORDER.index(finding.rule))
             relations.append(replace(relation, failures=failures, judge=info))
         if waiting:
@@ -1447,40 +1447,6 @@ def plan_requests(
     return plan
 
 
-def _record_judgment_summary(
-    relation: RelationCheck,
-    by_code: Counter[str],
-    local: Counter[str],
-    llm: Counter[str],
-    llm_missing: Counter[str],
-) -> tuple[int, int]:
-    """记录一条关系的判定统计，返回判定数和保留数。"""
-    info = relation.judge
-    if not isinstance(info, Mapping):
-        return 0, 0
-    codes = [finding.code for finding in relation.failures if finding.rule == RULE]
-    if codes:
-        by_code[codes[0]] += 1
-    _record_judgment_steps(info, local, llm)
-    if info.get("llm"):
-        llm_missing[str(info["llm"])] += 1
-    return 1, int(not codes and relation.passed)
-
-
-def _record_judgment_steps(info: Mapping[str, object], local: Counter[str], llm: Counter[str]) -> None:
-    """记录本机判定和第二档模型判定的结果。"""
-    steps = info.get("steps")
-    if not isinstance(steps, list):
-        return
-    for step in steps:
-        if not isinstance(step, Mapping):
-            continue
-        if step.get("tier") == TIER_LOCAL:
-            local[str(step.get("verdict"))] += 1
-        else:
-            llm[str(step.get("answer") or "")] += 1
-
-
 def summarize_judgments(items: Sequence[Checked]) -> dict[str, object]:
     """apply_judgments 以后的数：判了几条关系、留下几条、挡下几条（按原因）、本机那一档判成什么、第二档答了什么、
     第二档没判成的（没发、回不了）、还在等判的窗口。不抄原文。"""
@@ -1493,9 +1459,25 @@ def summarize_judgments(items: Sequence[Checked]) -> dict[str, object]:
         if item.check is None:
             continue
         for relation in item.check.relations:
-            relation_judged, relation_kept = _record_judgment_summary(relation, by_code, local, llm, llm_missing)
-            judged += relation_judged
-            kept += relation_kept
+            info = relation.judge
+            if not isinstance(info, Mapping):
+                continue
+            judged += 1
+            codes = [finding.code for finding in relation.failures if finding.rule == RULE]
+            if codes:
+                by_code[codes[0]] += 1
+            elif relation.passed:
+                kept += 1
+            steps = info.get("steps")
+            for step in steps if isinstance(steps, list) else ():
+                if not isinstance(step, Mapping):
+                    continue
+                if step.get("tier") == TIER_LOCAL:
+                    local[str(step.get("verdict"))] += 1
+                else:
+                    llm[str(step.get("answer") or "")] += 1
+            if info.get("llm"):
+                llm_missing[str(info["llm"])] += 1
     return {
         "judged": judged,
         "kept": kept,

@@ -8,8 +8,8 @@ type、code 这两个短标识，不抄 message（它可能抄着发过去的文
 - 向量存成 float32 小端，2560 个数一共 10240 字节（pack_vector、unpack_vector）。维度不对、数不是有限的，
   都算服务回得不对，整批停下：存进去的向量维度不会错。
 - 文档（事实）不加指令前缀。Qwen3-Embedding 查询时要加 “Instruct: …\\nQuery: …”，那是检索（J5.4）的事。
-- FakeEmbeddings 按文字的 sha256 给出固定的单位向量，测试和 CI 用，不连网。FakeEmbeddingServer 是起在本机
-  随机端口上的假服务，测 HTTP 这一层用，测完就关。
+- FakeEmbeddings 按文字的 sha256 给出固定的单位向量，测试和 CI 用，不连网。测 HTTP 这一层用的假服务（起在本机
+  随机端口上，测完就关）只有测试用，在 tests/fake_embedding_server.py（减肥块 6 从这里原样搬过去）。
 """
 
 from __future__ import annotations
@@ -36,8 +36,12 @@ from urllib.parse import urlsplit
 from javmem.infrastructure.models.llm import is_loopback
 from javmem.shared.runtime.config import ConfigError
 
-_MAX_TIMEOUT_SECONDS = 600
-
+HTTP_BAD_REQUEST = 400
+HTTP_NOT_FOUND = 404
+HTTP_RATE_LIMIT = 429
+HTTP_REDIRECT = 300
+HTTP_SERVER_ERROR = 500
+MAX_TIMEOUT_SECONDS = 600
 
 EMBEDDING_DIM = 2560
 MAX_BATCH = 16
@@ -64,6 +68,7 @@ class EmbeddingError(Exception):
     """调不通。detail 里没有密钥和发过去的文字。"""
 
     def __init__(self, kind: str, detail: str = "", *, retry_after: float | None = None) -> None:
+        """初始化模型适配器的连接和调用参数。"""
         super().__init__(f"{kind}: {detail}" if detail else kind)
         self.kind = kind
         self.detail = detail
@@ -71,11 +76,14 @@ class EmbeddingError(Exception):
 
     @property
     def fatal(self) -> bool:
+        """判断当前错误是否需要停止后续模型请求。"""
         return self.kind in FATAL
 
 
 @dataclass(frozen=True)
 class EmbeddingSettings:
+    """向量服务地址、模型名与请求限制。"""
+
     base_url: str
     model: str = DEFAULT_MODEL
     api_key: str = field(default="", repr=False)
@@ -83,6 +91,7 @@ class EmbeddingSettings:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> EmbeddingSettings:
+        """从进程环境读取并验证连接设置。"""
         env = os.environ if env is None else env
         base_url = env.get(ENV_BASE_URL, "").strip()
         if not base_url:
@@ -109,8 +118,8 @@ class EmbeddingSettings:
             timeout = float(timeout_text) if timeout_text else DEFAULT_TIMEOUT
         except ValueError:
             raise ConfigError(f"{ENV_TIMEOUT} 要写成秒数") from None
-        if not math.isfinite(timeout) or not 1 <= timeout <= _MAX_TIMEOUT_SECONDS:
-            raise ConfigError(f"{ENV_TIMEOUT} 要在 1 到 {_MAX_TIMEOUT_SECONDS} 秒之间")
+        if not math.isfinite(timeout) or not 1 <= timeout <= MAX_TIMEOUT_SECONDS:
+            raise ConfigError(f"{ENV_TIMEOUT} 要在 1 到 600 秒之间")
         return cls(base_url=base_url.rstrip("/"), model=model, api_key=api_key, timeout=timeout)
 
     def describe(self) -> dict[str, object]:
@@ -138,6 +147,7 @@ def pack_vector(values: Sequence[float]) -> bytes:
 
 
 def unpack_vector(blob: bytes) -> tuple[float, ...]:
+    """按存储格式解码向量。"""
     if len(blob) != 4 * EMBEDDING_DIM:
         raise ValueError("向量的长度不对")
     return struct.unpack(f"<{EMBEDDING_DIM}f", blob)
@@ -145,6 +155,8 @@ def unpack_vector(blob: bytes) -> tuple[float, ...]:
 
 @dataclass(frozen=True)
 class EmbeddingReply:
+    """单批文本对应的向量与服务用量。"""
+
     vectors: list[bytes]  # 和输入一样的顺序，每个都是 pack_vector 的
     tokens: int  # 服务说用了多少 token；没说按字数估
     seconds: float
@@ -157,6 +169,7 @@ class Embedder:
     name: str
 
     def embed(self, texts: Sequence[str]) -> EmbeddingReply:  # pragma: no cover - 接口
+        """批量计算向量，结果顺序与输入文本一致。"""
         raise NotImplementedError
 
 
@@ -171,15 +184,35 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def _opener_for(base_url: str) -> urllib.request.OpenerDirector:
+    """不走代理、不跟重定向的打开器。本机的 http 服务不建 https 那一套：建它要载系统的证书，每回约 0.08 秒，查询每问一句都要
+    建一回（H3.23 第四段量的）。https 的照旧（build_opener 带的那一套）。"""
+    if base_url.lower().startswith("https://"):
+        return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+    opener = urllib.request.OpenerDirector()
+    for handler in (
+        urllib.request.ProxyHandler({}),
+        urllib.request.UnknownHandler(),
+        urllib.request.HTTPHandler(),
+        urllib.request.HTTPDefaultErrorHandler(),
+        _NoRedirect(),
+        urllib.request.HTTPErrorProcessor(),
+    ):
+        opener.add_handler(handler)
+    return opener
+
+
 class OpenAIEmbeddings(Embedder):
     """真实的服务。不走代理：本机的服务，环境变量里的代理设置管不着它。也不跟重定向。"""
 
     def __init__(self, settings: EmbeddingSettings) -> None:
+        """初始化模型适配器的连接和调用参数。"""
         self.settings = settings
         self.name = settings.model
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        self._opener = _opener_for(settings.base_url)
 
     def embed(self, texts: Sequence[str]) -> EmbeddingReply:
+        """批量计算向量，结果顺序与输入文本一致。"""
         if not 1 <= len(texts) <= MAX_BATCH:
             raise ValueError(f"一批要 1 到 {MAX_BATCH} 条")
         body = json.dumps({"model": self.settings.model, "input": list(texts)}, ensure_ascii=False).encode("utf-8")
@@ -232,15 +265,15 @@ def _http_error(error: urllib.error.HTTPError) -> EmbeddingError:
             retry_after = float(header)
         except ValueError:
             retry_after = None
-    if HTTPStatus.MULTIPLE_CHOICES <= error.code < HTTPStatus.BAD_REQUEST:
+    if HTTP_REDIRECT <= error.code < HTTP_BAD_REQUEST:
         return EmbeddingError(CONFIG, text)  # 重定向：不跟过去
-    if error.code in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN):
+    if error.code in (401, 403):
         return EmbeddingError(AUTH, text)
-    if error.code == HTTPStatus.NOT_FOUND:
+    if error.code == HTTP_NOT_FOUND:
         return EmbeddingError(CONFIG, text)
-    if error.code == HTTPStatus.TOO_MANY_REQUESTS:
+    if error.code == HTTP_RATE_LIMIT:
         return EmbeddingError(RATE_LIMIT, text, retry_after=retry_after)
-    if error.code >= HTTPStatus.INTERNAL_SERVER_ERROR:
+    if error.code >= HTTP_SERVER_ERROR:
         return EmbeddingError(SERVER, text, retry_after=retry_after)
     return EmbeddingError(BAD_REQUEST, text)
 
@@ -278,12 +311,14 @@ class FakeEmbeddings(Embedder):
     def __init__(
         self, script: Iterable[str] = (), *, name: str = "fake-embedding", bad_texts: Iterable[str] = ()
     ) -> None:
+        """初始化模型适配器的连接和调用参数。"""
         self.name = name
         self.script = list(script)
         self.bad_texts = set(bad_texts)
         self.calls: list[list[str]] = []
 
     def embed(self, texts: Sequence[str]) -> EmbeddingReply:
+        """批量计算向量，结果顺序与输入文本一致。"""
         if not 1 <= len(texts) <= MAX_BATCH:
             raise ValueError(f"一批要 1 到 {MAX_BATCH} 条")
         self.calls.append(list(texts))
@@ -297,15 +332,10 @@ class FakeEmbeddings(Embedder):
 
 
 class FakeEmbeddingServer:
-    """起在 127.0.0.1 随机端口上的假向量服务，OpenAI 兼容的 /embeddings 和 /models。
-
-    with FakeEmbeddingServer(api_key="k") as server: server.base_url ……。replies 按顺序给出每个请求的回法：
-    一个状态码（429、500、401……）、"bad_json"、"short"（少回一条）、"wrong_dim"、"bad_status"（坏的状态行）、
-    "short_body"（说好的长度没发完就断）、"huge"（超出 float32 的数）、"bool"、"zero"、"redirect"（302 到别处，
-    别处收到的请求头记在 redirected），用完了正常回。同一时间有几个请求在跑记在 peak。
-    """
+    """起在 127.0.0.1 随机端口上的假向量服务，供 HTTP 层测试使用。"""
 
     def __init__(self, *, api_key: str = "", replies: Iterable[int | str] = (), model: str = DEFAULT_MODEL) -> None:
+        """初始化模型适配器的连接和调用参数。"""
         self.api_key = api_key
         self.replies: list[int | str] = list(replies)
         self.model = model
@@ -319,6 +349,7 @@ class FakeEmbeddingServer:
 
     @property
     def base_url(self) -> str:
+        """返回当前向量服务的基础地址。"""
         assert self._server is not None
         host, port = self._server.server_address[:2]
         return f"http://{host}:{port}/v1"
@@ -327,7 +358,7 @@ class FakeEmbeddingServer:
         owner = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, *args: object) -> None:  # 不往 stderr 打
+            def log_message(self, *args: object) -> None:
                 pass
 
             def _send(self, status: int, payload: object, headers: Mapping[str, str] | None = None) -> None:
@@ -344,8 +375,7 @@ class FakeEmbeddingServer:
                 if self.path.rstrip("/").endswith("/elsewhere"):
                     owner.redirected.append({"authorization": self.headers.get("Authorization", "")})
                     self._send(200, {"object": "list", "data": []})
-                    return
-                if self.path.rstrip("/").endswith("/models"):
+                elif self.path.rstrip("/").endswith("/models"):
                     self._send(200, {"object": "list", "data": [{"id": owner.model, "object": "model"}]})
                 else:
                     self._send(404, {"error": {"type": "not_found"}})
@@ -450,6 +480,8 @@ class FakeEmbeddingServer:
 
 @dataclass
 class EmbedStats:
+    """本轮向量请求、文本数量和用量统计。"""
+
     calls: int = 0
     texts: int = 0
     tokens: int = 0

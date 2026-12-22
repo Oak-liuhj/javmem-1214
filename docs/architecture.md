@@ -38,7 +38,7 @@
 | 记忆采集 | [intake/commands.py](../src/javmem/interfaces/intake/commands.py) | `application/intake` 处理标准包、旧格式及邮件。格式约束在 `domain/intake/packet`，附件解析在 `infrastructure/intake` |
 | 记忆加工 | [extraction](../src/javmem/interfaces/extraction) 按 windows、extract、verify、write 分文件 | `application/extraction` 编排处理批次。实体与关系词表在 `domain/extraction/schema.py`，模型适配在 `infrastructure/models` |
 | 记忆存储 | [写账命令](../src/javmem/interfaces/extraction/write.py) | [LedgerWriter](../src/javmem/application/extraction/write.py) 负责事务，协作者在 [writing](../src/javmem/application/extraction/writing)。数据库连接、迁移、索引、结果库和写锁在 `infrastructure/storage` |
-| 记忆检索 | [query/commands.py](../src/javmem/interfaces/query/commands.py) 和 [query/mcp.py](../src/javmem/interfaces/query/mcp.py) | [query/tools.py](../src/javmem/application/query/tools.py) 注册并分发五个工具。可见范围由 `domain/governance/access.py` 定义，事实和关系还必须存在当前身份可见的未撤回原文证据 |
+| 记忆检索 | [query/commands.py](../src/javmem/interfaces/query/commands.py) 和 [query/mcp.py](../src/javmem/interfaces/query/mcp.py) | [query/tools.py](../src/javmem/application/query/tools.py) 注册并分发五个工具。可见范围由 `domain/governance/access.py` 定义，普通事实和关系还必须有当前身份可见的未撤回原文证据，冻结例外见下文 |
 | 记忆治理 | [governance](../src/javmem/interfaces/governance) 按审核、实体、撤回、导出和图同步分文件 | `application/governance` 执行审核与修订，`domain/governance` 提供判断规则。全库导出仅在管理命令中注册 |
 | 本地运维 | [operations/commands.py](../src/javmem/interfaces/operations/commands.py) 和 `schedule_cli.py` | `application/operations` 负责巡检、周期任务、备份与恢复。预算共用 `shared/runtime/usage.py` 中的用量账路径 |
 | 可选扩展与评测 | `interfaces/graph`、`interfaces/comparison` 和 `interfaces/evaluation` | `application/graph` 处理图投影和检索，`application/comparison` 处理对照。样例、回放、评分和演练在 `evaluation` |
@@ -69,7 +69,7 @@
 ### 关键约束
 
 - **查询权限**由部署身份决定。请求中的分区只会缩小结果范围。先过滤，再排序和分页。stdio 协议与只读查询包都受不开端口的测试约束。
-- **查询可信度**由 `application/query/view.py` 的统一条件守住。事实和关系没有当前身份可见的未撤回原文证据时，不进入账本、主图回查、实体卡片或时间线结果。
+- **查询可信度**由 `application/query/view.py` 的统一条件守住。普通事实和关系没有当前身份可见的未撤回原文证据时，不进入账本、主图回查、实体卡片或时间线结果。仅当主人已担保并冻结记录、且原包改版后已无对应原句时，才能按 D340 保留；仍须检查记录是否撤回、逐版收紧的权限和进图前检查结果。
 - **写账并发**由 `infrastructure/storage/write_lock.py` 管理。每个窗口由 `LedgerWriter` 控制事务。实体解析、证据、关系重算和隔离共用调用方的连接，子操作不能自行提交。
 - **证据来源**从原文与包版本确定。对齐别名时只查可见范围内的候选，外部邮件的显示名不能证明发件人身份。
 - **转人工**按当前窗口传递。事实和关系经过不同的核验流程，已转人工的说法不得重复隔离。分类和到期策略由查询、写账和人工处理共同使用。
@@ -139,6 +139,33 @@ python -m pytest
 ```
 
 格式、导入排序、模块说明、分层和项目内私有导入执行全量检查。mypy 按 Linux 平台统一分析，实际行为由 Windows 与 Ubuntu 的测试覆盖。历史类型错误、缺少公开文档字符串、圈复杂度超过 10 的函数，按文件和规则记录在 [质量基线](../tools/quality-baseline.json)。没有记录的文件或规则允许数为零。修复后执行 `python tools/check_quality.py --shrink` 收紧基线。工具会拒绝增加限额。同文件同规则下的新旧问题数量可能相互抵消，评审时应核对具体诊断。每次提交保持改动与测试对应。
+
+## 上游 0.13.1 的本地适配
+
+从本地分层版 `b6dc62e` 接入[上游提交 ad6d16a](https://github.com/xuxiaoxiang0721-tech/javmem/commit/ad6d16a6cf04b7a13cdf44a46ad83470bfaeeb45)。保留六层目录和单个 `javmem` 发行包。上游分成两包的命令和评测能力按职责归入现有模块，子进程使用当前安装路径，避免从另一份检出加载代码。可选模型和 Graphiti 的依赖仍按需安装。
+
+| 场景 | 本地实现与业务边界 |
+| --- | --- |
+| 抽取、写账 | 日期证据和关系分段在 `domain/extraction`。窗口写账失败会回滚该窗口，其他包继续；命令报告失败、返回 1 并输出 `this_run.windows_write_failed`。再次执行 `write` 可重试，无需重抽。账本或磁盘异常则停止整批。 |
+| 共享与撤回 | `application/governance/share.py` 处理点名共享，原条撤回时共享副本隐藏；`outward.py` 处理明确确认后向外放出的独立副本，需单独撤回。`retract.py` 处理指向往轮包的撤回单。 |
+| 查询与运维 | `query-service` 进入 `application/query/service.py`，只在本机提供常驻查询。重建和切换由 `application/operations/rebuild.py`、`release.py` 负责，计划任务启动 `javmem.interfaces.operations.quiet`，旧入口继续兼容。 |
+
+**数据升级。** 从版本 29 的账本升级时，依次应用 [0030 共享记录](../src/javmem/infrastructure/storage/ledger/migrations/0030_shares.sql) 和 [0031 放出与确认记录](../src/javmem/infrastructure/storage/ledger/migrations/0031_outward.sql)。两个迁移均为新增表及相关索引。合并代码本身不升级已有数据目录。切换真实库前先备份，在副本验证升级和恢复；回退代码时使用与旧版本匹配的备份。
+
+### 验收范围与待改进项
+
+Windows、Python 3.12 下按 pytest 用例编号汇总分批运行与修复后的复测，以最后一次结果为准。收集到 8,643 项：8,539 项通过，77 项跳过，27 项为已有预期失败，无意外失败。另有 Graphiti 模块因未安装可选依赖在收集阶段跳过，不计入上述总数。未覆盖的环境包括真实 Neo4j、私有 ops 脚本等。本次未使用真实业务数据或付费模型。
+
+从新构建的 wheel 在仓库外验证了命令帮助和 `regress-mini` 的 8 步演示：撤回后原句不可查，彻底删除后对应文件数为 0。演示用录制结果，不能据此判断模型准确率变化。六层检查、四条导入契约、Ruff、检查工具的严格类型检查和源码质量基线检查均通过。
+
+| 源码诊断（按同一规则统计） | 原本地版 | 适配后 |
+| --- | ---: | ---: |
+| mypy 类型诊断 | 460 | 376 |
+| 公开文档字符串缺失 | 785 | 602 |
+| 圈复杂度超过 10 的函数（C901） | 166 | 239 |
+| 合计 | 1,411 | 1,217 |
+
+[质量基线](../tools/quality-baseline.json)随上游函数迁移到分层路径，复杂度阈值仍为 10。上游两包有 247 个超限函数；适配后比上游少 8 个，但比原本地版多 73 个。后续优先拆解 `relation_timeline`（复杂度 203）和 `_refresh_family`（74），用已有时间线、冻结和撤回测试约束行为。质量检查通过表示未超过迁移后的逐文件基线，仍需持续消减这些诊断。
 
 ## 原模块迁移表
 

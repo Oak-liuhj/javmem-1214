@@ -16,6 +16,7 @@
    跑成（`before`：跑成了、没成、跳过了，跑成的那一刻，是哪个程序）。
 3. **收件：** `javmem intake`。收件自己只在“出错”时退出码 1，拒收不算：一轮另数这一回新写的拒收说明（`failed/` 底下的
    `*.error.txt`），有就算有要看的。
+   收件以后、抽取以前：数据目录的 retract 目录里有撤回单（D482，隔轮撤回，feed12 写的）才跑 `javmem retract`，这一轮收进来的目标包抽取以前就撤了；它出什么事（被占着、有没撤成的）都不停这一轮，算有要看的。
 4. **这一回能花多少：** 标签是 `cycle-库-日子-时分秒`（JAVMEM_TIMEZONE 的钟），只这一回用（账里已经有了的、没收尾记着的，
    后面加 -2、-3）。能花的是 `--budget` 和“今天还剩的”（`--day-budget` 减去今天已经用的）里小的那个。“今天用的”数所有一轮的
    标签（正式库、测试库，按时跑的、手动跑的都算），照每一行记账的时刻算日子（半夜跨过去的那一回，过了零点花的算第二天）；本机
@@ -106,8 +107,7 @@ from javmem.shared.runtime.config import TEST, ConfigError, Library, Settings
 from javmem.shared.runtime.timeutil import iso, parse_aware
 from javmem.shared.runtime.usage import TokenLedger
 
-_FIRST_RETRY = 2
-
+FIRST_RETRY_ATTEMPT = 2
 
 EXIT_OK, EXIT_ATTENTION, EXIT_CONFIG, EXIT_BUSY, EXIT_STOPPED, EXIT_RUNTIME = 0, 1, 2, 3, 4, 5
 STOP_NOW = frozenset({EXIT_CONFIG, EXIT_BUSY, EXIT_RUNTIME})
@@ -137,7 +137,7 @@ BEFORE_OK, BEFORE_FAILED, BEFORE_SKIPPED = (
 UNRECORDED = frozenset(
     {"ledger", "store", "interrupted"}
 )  # 抽取摘要里写着这几种停下的：账可能没记全（本该报 5），不算收尾
-RECENT = 20  # cycle-status.json 留最近几回
+RECENT = 40  # cycle-status.json 留最近几回：盯换版本要拿换上以前 7 天和以后 7 天比（release.watch_items），一天两轮是 28 回，余下的给让开的那几笔
 BACKLOG_ROUNDS = 4  # 同一个库连着这么多回（一天两回，两天）都封顶、到点停下还欠着，算有要看的
 TRANSIENT_ROUNDS = 2  # 同一个库连着这么多回都有窗口网络出错、限流这类没抽成（没连着出错停下），算有要看的
 DEFAULT_MAX_MINUTES = 240.0
@@ -375,8 +375,8 @@ def new_tag(library: str, now: datetime, used: set[str]) -> str:
 
 
 def ledger_path(settings: Settings) -> Path:
-    """按抽取和图同步共用的路径计算周期预算。"""
-    from javmem.shared.runtime.usage import token_ledger_path
+    """和抽取记账的是同一份（javmem.cli、javmem.application.graph.hook）。"""
+    from javmem.application.graph.hook import token_ledger_path
 
     return token_ledger_path(settings)
 
@@ -411,7 +411,7 @@ def schedule_retry() -> int | None:
     if not _RETRY_NUMBER.fullmatch(text):
         return None
     number = int(text)
-    return number if number >= _FIRST_RETRY else None
+    return number if number >= FIRST_RETRY_ATTEMPT else None
 
 
 def _before_just_ran(status: dict[str, object], library: str, program: Path, now: datetime) -> datetime | None:
@@ -623,6 +623,14 @@ def _check(args: argparse.Namespace) -> Path | None:
         )
     if not 0 < args.before_minutes <= MAX_BEFORE_MINUTES:
         raise ConfigError(f"--before-minutes 要大于 0、最多 {MAX_BEFORE_MINUTES:g} 分钟（单子也最多这么久）")
+    if args.recheck:  # 模型复核在额外那一份里：没装就在收件以前停下，库一点没动（不然收完件、抽取才报没装）
+        from javmem.application.extraction.recheck import recheck_half
+
+        recheck_half()
+    from javmem.application.extraction import precheck
+
+    if precheck.enabled():  # 开着进图前检查（f1）：判事实的那一半也是，收件以前问（写错了的照旧到抽取时报）
+        precheck.precheck_half()
     if args.before is None:
         return None
     program = Path(args.before)
@@ -761,6 +769,30 @@ def _run(state: _Round, data_dir: Path, program: Path | None, one_at_a_time: boo
     rejected = rejected_since(settings.failed_dir, started_epoch - 1)
     if rejected:
         state.look(f"收件拒收了 {rejected} 个文件：在 failed 目录里，为什么写在旁边的 .error.txt")
+
+    # 隔轮撤回（D482）：队里有撤回单（数据目录 retract\，feed12 写的）才跑，收件以后、抽取以前：这一轮收进来的目标包，抽取以前就撤了。
+    # 它出什么事都不停这一轮
+    from javmem.application.governance import retract
+
+    if retract.pending(settings, args.library):
+        code = state.stage("retract", "隔轮撤回", ["retract", "--library", args.library])
+        if code == EXIT_BUSY:
+            state.look("隔轮撤回那一段被占着（别的拿着收件、写账、结果库的锁）：单子留着，下一轮再撤")
+        elif code == EXIT_CONFIG:
+            state.look("隔轮撤回的设置有问题：看上面那一段")
+        elif code != EXIT_OK:
+            state.look("隔轮撤回有要看的（没撤成的、压着的）：看上面那一段，javmem patrol 也报")
+
+    # 明说才放（D387 ①）：收件以后、抽取以前，这一轮放出去的小包这一轮就跟着抽（D415 ⑤）。没开的（没设 JAVMEM_OUTWARD_FILE）
+    # 不跑这一段。它出什么事都不停这一轮：别的包照常抽，放出下一轮再找
+    if settings.outward_file is not None:
+        code = state.stage("outward", "放出", ["outward", "--library", args.library, "--scan"])
+        if code == EXIT_BUSY:
+            state.look("放出那一段被占着（别的拿着收件、写账、结果库的锁）：这一轮没放，下一轮再找")
+        elif code == EXIT_CONFIG:
+            state.look("放出名单、来源登记表有问题：这一轮没放，看上面放出那一段")
+        elif code != EXIT_OK:
+            state.look("放出有要看的：看上面放出那一段")
 
     # 抽取、写账（一次只抽一个包的提示词：抽一个写一个，循环）。这一回已经跑过抽取（钱可能花了）以后哪一段说别的在跑（3）：
     # 一轮自己隔一会儿再试那一段，不整轮让开（schedule run 看到 3 会整轮重跑，新的标签、新的一份封顶，复审中等 2）
@@ -1065,6 +1097,13 @@ def _write(state: _Round, tag: str) -> int:
     packets_failed = _number(this.get("packets_failed"))
     problems = summary.get("problems") if isinstance(summary.get("problems"), list) else []
     without = _number(this.get("windows_without_result"))
+    broken = this.get("windows_write_failed")
+    if isinstance(broken, dict) and broken:  # H3.23 A6：一个窗口写账出错只停它那个包，别的照写
+        listed = "、".join(f"{what} {_number(count)}" for what, count in sorted(broken.items()))
+        state.look(
+            f"写账出错，{sum(map(_number, broken.values()))} 个窗口没写（{listed}）：别的照写了，它们的包标成 failed、下一回再试；"
+            "一直这样是程序的毛病，看上面写账那一段"
+        )
     if missing_vectors and code != EXIT_STOPPED:
         state.look(f"还有 {missing_vectors} 条事实没有向量（向量服务拒了这几段），下一回再补")
     if problems:
@@ -1147,7 +1186,7 @@ def _finish(
     )
     if failed is not None and state.failed_start is not None and failed > state.failed_start:
         state.look(
-            f"{failed - state.failed_start} 个包新标成了 failed（重调也没用的窗口挡着，巡检会报）：看上面写账那一段"
+            f"{failed - state.failed_start} 个包新标成了 failed（重调也没用的窗口挡着，或者写账出错，巡检会报）：看上面写账那一段"
         )
     # 连着几回只数真跑了的：让开了的（退出码 3）不算一回，也不打断前后连着的
     mine = [one for one in recent if one.get("library") == args.library and one.get("exit") != EXIT_BUSY]

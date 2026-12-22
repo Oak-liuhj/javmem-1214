@@ -8,10 +8,10 @@ import sqlite3
 from dataclasses import asdict, replace
 from pathlib import Path
 
+from javmem.application.extraction.samecheck import NOT_INSTALLED as JUDGE_NOT_INSTALLED
 from javmem.application.extraction.samecheck import NOT_SENT as JUDGE_NOT_SENT
 from javmem.application.extraction.samecheck import OFF as JUDGE_OFF
-from javmem.application.extraction.samecheck import JudgeRequest, Judgment, judge
-from javmem.application.extraction.samecheck import build_request as build_judge_request
+from javmem.application.extraction.samecheck import Judgment, samecheck_half
 from javmem.application.governance.entities import (
     MERGE,
     SOURCES,
@@ -23,29 +23,32 @@ from javmem.application.governance.entities import (
     proposal_by_id,
     proposal_line,
     quotes_of,
-    sendable_of,
 )
 from javmem.application.governance.entities import SOURCE_TEXT as ENTITY_SOURCE_TEXT
 from javmem.application.governance.merging import MergeError, apart_record, detach_record, merge_record, undo_record
 from javmem.application.governance.merging import history as merge_history
 from javmem.application.governance.merging import run as run_merges
-from javmem.application.intake.intake import IntakeBusy
+from javmem.application.intake.intake import (
+    IntakeBusy,
+)
 from javmem.domain.extraction.merge import load_owner_names
 from javmem.domain.governance.redaction import load_patterns, redact
 from javmem.domain.language.lexicon import ENTITY_TYPES as ENTITY_TYPES_L3
 from javmem.domain.language.lexicon import load_lexicon, merges_path, read_records
 from javmem.infrastructure.models.llm import FakeModel, LLMSettings, OpenAIChat
-from javmem.infrastructure.storage.ledger import open_ledger
+from javmem.infrastructure.storage.ledger import (
+    open_ledger,
+)
 from javmem.infrastructure.storage.write_lock import WriteBusy
 from javmem.interfaces.commands.console import EXIT_ATTENTION, EXIT_BUSY, EXIT_OK, emit, print_error
-from javmem.interfaces.governance.projection import graph_after_admin, say_graph
+from javmem.interfaces.governance.projection import graph_after_admin, ledger_to_look, say_graph
 from javmem.shared.runtime.config import ConfigError, Settings
 from javmem.shared.runtime.timeutil import iso
 from javmem.shared.runtime.usage import TokenLedger, token_ledger_path
 
 
 def _entities_ledger(settings: Settings, library: str) -> sqlite3.Connection:
-    """合并工具读的账本：库要已经有账本，不然 open_ledger 会建一本空的。"""
+    """合并工具要改账本的那几样、确认卡片（要预演一遍合并）用的账本：旧的升到最新；库要已经有账本，不然 open_ledger 会建一本空的。"""
     if not settings.library(library).db_path.is_file():
         raise ConfigError(f"{library} 库还没有账本")
     return open_ledger(settings.library(library))
@@ -65,7 +68,7 @@ def _cmd_entities(args: argparse.Namespace, settings: Settings) -> int:
     if actions:
         return _entities_change(args, settings)
     lexicon = load_lexicon(settings.lexicon_file)
-    conn = _entities_ledger(settings, args.library)
+    conn = ledger_to_look(settings, args.library)
     try:
         proposals = find_proposals(conn, lexicon, args.source or SOURCES)
         infos = {proposal.proposal_id: describe(conn, proposal) for proposal in proposals}
@@ -92,9 +95,10 @@ def _cmd_entities(args: argparse.Namespace, settings: Settings) -> int:
 
 
 def _judge_model(args: argparse.Namespace, settings: Settings) -> tuple[object | None, TokenLedger | None]:
-    """卡片上模型的看法用哪个模型、记在哪本 token 账里。--no-model 不调；--fake 用假模型、不记账；不然用抽取在用的那个
+    """卡片上模型的看法用哪个模型、记在哪本 token 账里。--no-model 不调；送什么、调模型的那一半（javmem.samecheck_run，额外
+    那一份）没装也不调（正式库，卡片上写“没调模型（这里没装）”）；--fake 用假模型、不记账；不然用抽取在用的那个
     （JAVMEM_LLM_*，没配好报配置错误，什么都不动）。"""
-    if args.no_model:
+    if args.no_model or samecheck_half() is None:  # 送什么、调模型的那一半没装（正式库）：不调，卡片上写这里没装
         return None, None
     if args.fake:
         return FakeModel(), None
@@ -241,18 +245,21 @@ def _entities_show(args: argparse.Namespace, settings: Settings) -> int:
             entity_id: [replace(quote, text=redact(quote.text, patterns)[0]) for quote in quotes_of(conn, entity_id)]
             for entity_id in proposal.entities
         }
-        if model is None:
+        run = samecheck_half()
+        if args.no_model:
             judgment = Judgment(JUDGE_OFF)
+        elif model is None or run is None:  # 送什么、调模型的那一半没装（_judge_model 也就没给模型）
+            judgment = Judgment(JUDGE_NOT_SENT, detail=JUDGE_NOT_INSTALLED)
         else:
-            request = build_judge_request(
+            request = run.build_request(
                 proposal.proposal_id,
-                {entity_id: sendable_of(conn, infos[entity_id]) for entity_id in proposal.entities},
+                {entity_id: run.sendable_of(conn, infos[entity_id]) for entity_id in proposal.entities},
                 patterns,
                 owner_keys,
             )
             judgment = (
-                judge(conn, request, model, ledger=ledger, budget=args.budget, tag=args.tag)  # type: ignore[arg-type]
-                if isinstance(request, JudgeRequest)
+                run.judge(conn, request, model, ledger=ledger, budget=args.budget, tag=args.tag)
+                if isinstance(request, run.JudgeRequest)
                 else Judgment(JUDGE_NOT_SENT, detail=request)
             )
     finally:

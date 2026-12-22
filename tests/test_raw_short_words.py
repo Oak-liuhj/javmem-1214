@@ -12,7 +12,7 @@ from helpers import CHAT_ID, SHANGHAI, World, as_json, build_packet
 
 from javmem.application.query import execution, graphhook
 from javmem.application.query import raw_search as rs
-from javmem.application.query import search as memory
+from javmem.application.query import search as search_module
 from javmem.application.query.raw_search import raw_search
 from javmem.application.query.tools import memory_search
 from javmem.domain.language.search import LANE, search_key
@@ -63,7 +63,7 @@ def fallback(world: World, monkeypatch: pytest.MonkeyPatch, query: str) -> dict:
 def like_only(monkeypatch: pytest.MonkeyPatch) -> None:
     """改回原来的样子：两个字的词都走 LIKE（整张扫）。"""
     monkeypatch.setattr(rs, "short_candidates", lambda conn, key, limit: None)
-    monkeypatch.setattr(memory, "short_candidates", lambda conn, key, limit: None)
+    monkeypatch.setattr(search_module, "short_candidates", lambda conn, key, limit: None)
 
 
 def traced(monkeypatch: pytest.MonkeyPatch) -> list[str]:

@@ -1,13 +1,14 @@
-"""按组织上下级和亲属关系确定重算范围。"""
+"""按亲属、组织和任职范围计算关联关系。"""
 
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterable
 from dataclasses import dataclass
 
 from javmem.application.extraction.relcheck import PART_OF
-from javmem.application.extraction.writing.records import placeholders
+from javmem.application.extraction.writing.records import (
+    placeholders,
+)
 from javmem.domain.extraction.merge import (
     KINSHIP,
     ONE_AT_A_TIME,
@@ -15,16 +16,16 @@ from javmem.domain.extraction.merge import (
     entity_id_of,
 )
 
-PART_OF_DEPTH = 5  # 负责的“代表哪一家”顺着隶属于最多往上（重算时往下）找几层（D215）
+PART_OF_DEPTH = 5
 
 
-@dataclass(slots=True)
+@dataclass
 class RelationFamilies:
-    """按组织上下级和亲属关系确定重算范围。"""
+    """在同一事务内查找需要一起重算的关系。"""
 
     conn: sqlite3.Connection
 
-    def resolve(self, row: sqlite3.Row, identity: str) -> tuple[str, set[str]]:
+    def family(self, row: sqlite3.Row, identity: str) -> tuple[str, set[str]]:
         """这条关系和谁一起走一遍：同一时间一个的（托管于、负责），同一个可见范围里卡上那一头一样的都算（负责再按代表哪一家
         分开，在 _refresh_family 里分）；别的关系自己一个。返回 (组的名字, 里面的几条关系)。"""
         side = ONE_AT_A_TIME.get(row["relation_type"])
@@ -83,40 +84,42 @@ class RelationFamilies:
             )
         }
 
-    def employer(self, subject: str, partitions: str, sensitive: str) -> str | None:
-        """负责的“代表哪一家”还没有（D118）：先看这个人在账本里任职于哪家（同一个可见范围、没结束的），每一家顺着隶属于往上
-        找到最上面那家（D210、D215：同一家公司的部门、分公司算一家；top_unit），去掉重复的只剩一家，就是它；看不出的
-        （主人这边的人、Bot、几家都有）当成主人这边（D153 第 2 条）。主人自己记了任职于哪家，也算主人这边。"""
+    def employer(self, subject: str, partitions: str, sensitive: str, *, outside: bool = True) -> str | None:
+        """负责的“代表哪一家”还没有（D118）：先看这个人在账本里现行的任职于是哪家（同一个可见范围；还没定有没有这回事的不算，主人说
+        留了才算，H3.23 A7：以前判断 C 拿不准的一句也算，能把他现行的负责顶掉；主人亲口说过他在哪家的，只有外部内容说的别家不算，
+        不然一封邮件随口一句就看不出他代表谁了），每一家顺着隶属于往上找到最上面那家（D210、D215：同一家公司的部门、分公司算一家；
+        top_unit），去掉重复的只剩一家，就是它；看不出的（主人这边的人、Bot、几家都有）当成主人这边（D153 第 2 条）。主人自己记了
+        任职于哪家，也算主人这边。outside 是假的：他在哪家、那个部门归哪家，只有外部内容说的都不算（_sides）。"""
         if subject == entity_id_of("人", OWNER_NAME):
             return None
         rows = {
-            self.top_unit(str(one[0]), partitions, sensitive)
-            for one in self.conn.execute(
-                "SELECT DISTINCT object_entity_id FROM relations WHERE subject_entity_id = ? AND relation_type = '任职于'"
-                " AND scope_partitions = ? AND scope_sensitive = ? AND state != 'ended' AND withdrawn_at IS NULL",
-                (subject, partitions, sensitive),
-            )
+            self.top_unit(one, partitions, sensitive, outside)
+            for one in self.current_objects(subject, "任职于", partitions, sensitive, outside)
         }
         return next(iter(rows)) if len(rows) == 1 else None
 
-    def _parents(self, unit: str, partitions: str, sensitive: str) -> set[str]:
-        """这个部门、分公司现在归哪家：同一个可见范围里现行的隶属于（没结束、没撤回、没被替代、不是待确认的）的客体。"""
-        return {
-            str(one[0])
-            for one in self.conn.execute(
-                "SELECT DISTINCT object_entity_id FROM relations WHERE subject_entity_id = ? AND relation_type = ?"
-                " AND scope_partitions = ? AND scope_sensitive = ? AND state != 'ended' AND withdrawn_at IS NULL"
-                " AND superseded_by IS NULL AND status <> 'pending'",
-                (unit, PART_OF, partitions, sensitive),
-            )
-        }
+    def current_objects(
+        self, subject: str, kind: str, partitions: str, sensitive: str, outside: bool = True
+    ) -> set[str]:
+        """同一个可见范围里，这个主体现行的这种关系（没结束、没撤回、没被替代，不是还没定有没有这回事的）的客体。待确认只因为名字
+        对得上几家的（ambiguous_entity）也算：有这回事，只是没认清是哪家，当成单独一家（H3.23 复核）。有主人亲口说的、他认了的，只有
+        外部内容说的不算；outside 是假的，一律不算。"""
+        rows = self.conn.execute(
+            "SELECT object_entity_id, owner_said = 1 OR judged_by IS 'owner' AS owned, secondhand FROM relations"
+            " WHERE subject_entity_id = ? AND relation_type = ? AND scope_partitions = ? AND scope_sensitive = ? AND state != 'ended'"
+            " AND withdrawn_at IS NULL AND superseded_by IS NULL"
+            " AND (status <> 'pending' OR pending_reason NOT IN ('manual_review', 'soft_change', 'frozen_conflict'))",
+            (subject, kind, partitions, sensitive),
+        ).fetchall()
+        said = not outside or any(row["owned"] for row in rows)
+        return {str(row["object_entity_id"]) for row in rows if row["owned"] or not (said and row["secondhand"])}
 
-    def top_unit(self, unit: str, partitions: str, sensitive: str) -> str:
+    def top_unit(self, unit: str, partitions: str, sensitive: str, outside: bool = True) -> str:
         """顺着现行的隶属于一层层往上，找到最上面那家（D215）：最多走 PART_OF_DEPTH 层；没有上级、同时写着归两家（看不出是
         哪一家）、绕回走过的，就停在这一层。没有隶属于的就是它自己（和以前一样）。"""
         seen = [unit]
         for _ in range(PART_OF_DEPTH):
-            parents = self._parents(seen[-1], partitions, sensitive)
+            parents = self.current_objects(seen[-1], PART_OF, partitions, sensitive, outside)
             if len(parents) != 1:
                 break
             parent = parents.pop()
@@ -150,46 +153,3 @@ class RelationFamilies:
                 (*sorted(below), partitions, sensitive),
             )
         }
-
-    def affected(self, identities: Iterable[str | None]) -> tuple[dict[str, set[str]], set[tuple[str, str, str]]]:
-        """确定需要一起重算的关系，以及因雇主或部门变更受到影响的人员。"""
-        families: dict[str, set[str]] = {}
-        workers: set[tuple[str, str, str]] = set()
-        units: set[tuple[str, str, str]] = set()
-        for identity in sorted({one for one in identities if one}):
-            row = self.conn.execute(
-                "SELECT relation_type, subject_entity_id, object_entity_id, scope_partitions, scope_sensitive FROM relations"
-                " WHERE identity_key = ? LIMIT 1",
-                (identity,),
-            ).fetchone()
-            if row is None:
-                continue
-            key, members = self.resolve(row, identity)
-            families.setdefault(key, set()).update(members)
-            if row["relation_type"] == KINSHIP and members == {identity}:
-                # 同一对人的别的几种亲属各自重算（J4.6）：纠正撤回了、不再放在一起走的时候，被它顶掉的那种要回来
-                for other in sorted(self.kin_pair(row) - {identity}):
-                    families.setdefault(other, set()).add(other)
-            if row["relation_type"] == "任职于":
-                workers.add((row["scope_partitions"], row["scope_sensitive"], row["subject_entity_id"]))
-            elif row["relation_type"] == PART_OF:
-                units.add((row["scope_partitions"], row["scope_sensitive"], row["subject_entity_id"]))
-        for partitions, sensitive, unit in sorted(units):
-            workers |= {(partitions, sensitive, person) for person in self.unit_workers(unit, partitions, sensitive)}
-        # 负责要看任职于（代表哪一家）：任职于的组先算，负责的后算（第二轮审阅 G4：以前按组名排，负责有时先算、读到旧的）
-        return families, workers
-
-    def dependent(self, workers: set[tuple[str, str, str]], families: dict[str, set[str]]) -> dict[str, set[str]]:
-        """在任职和组织关系更新后重新读取受影响的负责关系。"""
-        extra: dict[str, set[str]] = {}
-        for partitions, sensitive, subject in sorted(workers):
-            for row in self.conn.execute(
-                "SELECT DISTINCT identity_key, relation_type, subject_entity_id, object_entity_id, scope_partitions, scope_sensitive"
-                " FROM relations WHERE subject_entity_id = ? AND relation_type = '负责' AND scope_partitions = ?"
-                " AND scope_sensitive = ? AND identity_key IS NOT NULL",
-                (subject, partitions, sensitive),
-            ).fetchall():
-                key, members = self.resolve(row, row["identity_key"])
-                if key not in families:
-                    extra.setdefault(key, set()).update(members)
-        return extra

@@ -13,7 +13,7 @@
   },
   "src/javmem/application/comparison/config.py": {
     "D101": 1,
-    "D102": 4
+    "D102": 2
   },
   "src/javmem/application/comparison/episodes.py": {
     "D101": 2,
@@ -51,9 +51,8 @@
   },
   "src/javmem/application/comparison/store.py": {
     "D101": 4,
-    "D102": 18,
+    "D102": 15,
     "D103": 2,
-    "D107": 1,
     "attr-defined": 4
   },
   "src/javmem/application/comparison/sweep.py": {
@@ -65,18 +64,16 @@
     "D103": 1
   },
   "src/javmem/application/extraction/batch.py": {
-    "C901": 2,
+    "C901": 1,
     "D101": 1
   },
   "src/javmem/application/extraction/extract.py": {
-    "C901": 4,
-    "D101": 4,
-    "D102": 10,
-    "D103": 2,
-    "D107": 1,
+    "C901": 5,
+    "D102": 3,
     "arg-type": 1
   },
   "src/javmem/application/extraction/prea.py": {
+    "C901": 1,
     "D102": 1,
     "D107": 1
   },
@@ -93,16 +90,15 @@
     "C901": 1,
     "D102": 2,
     "D103": 3,
-    "D107": 2,
-    "attr-defined": 4
+    "D107": 2
   },
   "src/javmem/application/extraction/precheck.py": {
-    "C901": 2,
     "D101": 1,
     "D102": 1,
-    "D103": 2,
-    "assignment": 1,
-    "attr-defined": 1
+    "D103": 2
+  },
+  "src/javmem/application/extraction/precheck_run.py": {
+    "C901": 2
   },
   "src/javmem/application/extraction/prer.py": {
     "C901": 1,
@@ -110,13 +106,14 @@
     "D107": 2,
     "assignment": 1
   },
+  "src/javmem/application/extraction/quotes.py": {
+    "C901": 1
+  },
   "src/javmem/application/extraction/recheck.py": {
-    "C901": 1,
-    "D101": 1,
-    "D102": 2,
-    "D103": 1,
-    "arg-type": 1,
-    "return-value": 1
+    "D103": 1
+  },
+  "src/javmem/application/extraction/recheck_run.py": {
+    "C901": 1
   },
   "src/javmem/application/extraction/relcheck.py": {
     "C901": 1,
@@ -140,28 +137,25 @@
     "D103": 1
   },
   "src/javmem/application/extraction/samecheck.py": {
-    "D101": 2,
-    "D102": 1,
-    "D103": 2
+    "D101": 1,
+    "D103": 1
   },
   "src/javmem/application/extraction/soft/find.py": {
     "D101": 1
   },
   "src/javmem/application/extraction/soft/judge.py": {
     "C901": 1,
-    "D101": 2,
-    "D102": 10,
-    "D103": 2,
-    "D107": 1,
-    "attr-defined": 5,
+    "D101": 1,
+    "D102": 2,
+    "D103": 1,
+    "attr-defined": 1,
     "return-value": 1
   },
   "src/javmem/application/extraction/verify.py": {
-    "D101": 3,
-    "D102": 6,
-    "D103": 1
+    "C901": 1
   },
   "src/javmem/application/extraction/write.py": {
+    "C901": 26,
     "D101": 1,
     "D102": 1
   },
@@ -169,10 +163,10 @@
     "C901": 1
   },
   "src/javmem/application/governance/decisions.py": {
-    "C901": 3,
+    "C901": 2,
     "D102": 1,
-    "attr-defined": 7,
-    "call-overload": 5
+    "attr-defined": 3,
+    "call-overload": 4
   },
   "src/javmem/application/governance/entities.py": {
     "C901": 2,
@@ -187,15 +181,28 @@
     "D103": 1,
     "attr-defined": 2
   },
+  "src/javmem/application/governance/outward.py": {
+    "C901": 4
+  },
+  "src/javmem/application/governance/repeats.py": {
+    "C901": 2
+  },
+  "src/javmem/application/governance/retract.py": {
+    "C901": 3
+  },
   "src/javmem/application/governance/review.py": {
+    "C901": 1,
     "D101": 1,
     "D102": 3,
     "D103": 1,
     "attr-defined": 2,
     "union-attr": 1
   },
+  "src/javmem/application/governance/share.py": {
+    "C901": 4
+  },
   "src/javmem/application/governance/withdraw.py": {
-    "C901": 2,
+    "C901": 4,
     "D101": 2,
     "D102": 2,
     "D103": 1,
@@ -203,11 +210,6 @@
   },
   "src/javmem/application/graph/hook.py": {
     "C901": 1
-  },
-  "src/javmem/application/graph/project.py": {
-    "D101": 1,
-    "D102": 4,
-    "D103": 4
   },
   "src/javmem/application/graph/search.py": {
     "C901": 1,
@@ -220,15 +222,11 @@
   },
   "src/javmem/application/graph/sync.py": {
     "C901": 4,
-    "D101": 2,
-    "D102": 18,
-    "D103": 1,
-    "D107": 1,
-    "assignment": 1,
-    "attr-defined": 4
+    "D102": 15,
+    "assignment": 1
   },
   "src/javmem/application/intake/convert12.py": {
-    "C901": 2,
+    "C901": 6,
     "D101": 4,
     "D102": 5,
     "arg-type": 3,
@@ -241,8 +239,7 @@
     "D101": 2,
     "D102": 1,
     "D103": 1,
-    "arg-type": 2,
-    "attr-defined": 4
+    "arg-type": 2
   },
   "src/javmem/application/intake/mailimport.py": {
     "C901": 3,
@@ -258,14 +255,11 @@
   },
   "src/javmem/application/operations/backup.py": {
     "C901": 5,
-    "D101": 2,
-    "D102": 2,
-    "D103": 8,
-    "arg-type": 12,
+    "arg-type": 10,
     "assignment": 2,
-    "attr-defined": 20,
-    "call-overload": 3,
-    "operator": 2,
+    "attr-defined": 7,
+    "call-overload": 2,
+    "operator": 1,
     "union-attr": 2
   },
   "src/javmem/application/operations/cycle.py": {
@@ -289,15 +283,20 @@
     "union-attr": 1
   },
   "src/javmem/application/operations/patrol.py": {
-    "C901": 1,
+    "C901": 3,
     "D101": 1,
     "D102": 4,
     "D107": 1,
-    "arg-type": 3,
-    "attr-defined": 1
+    "arg-type": 3
   },
   "src/javmem/application/operations/probes.py": {
     "D103": 1
+  },
+  "src/javmem/application/operations/rebuild.py": {
+    "C901": 5
+  },
+  "src/javmem/application/operations/release.py": {
+    "C901": 3
   },
   "src/javmem/application/operations/schedule/plan.py": {
     "C901": 2,
@@ -306,11 +305,10 @@
   },
   "src/javmem/application/operations/schedule/runlog.py": {
     "D101": 1,
-    "D103": 3,
-    "attr-defined": 4
+    "D103": 3
   },
   "src/javmem/application/operations/schedule/status.py": {
-    "C901": 1,
+    "C901": 2,
     "D103": 1,
     "attr-defined": 3
   },
@@ -322,11 +320,7 @@
   },
   "src/javmem/application/operations/versions.py": {
     "C901": 3,
-    "D103": 10,
-    "attr-defined": 26,
-    "call-overload": 2,
-    "index": 1,
-    "misc": 1
+    "attr-defined": 7
   },
   "src/javmem/application/query/common.py": {
     "D103": 6,
@@ -341,21 +335,22 @@
   "src/javmem/application/query/pending.py": {
     "C901": 1,
     "arg-type": 2,
-    "attr-defined": 2,
-    "index": 1
+    "attr-defined": 2
   },
   "src/javmem/application/query/qalog.py": {
     "C901": 1,
     "D101": 1,
     "D102": 1,
-    "D107": 1,
-    "attr-defined": 4
+    "D107": 1
   },
   "src/javmem/application/query/relation_at.py": {
     "C901": 1
   },
   "src/javmem/application/query/search.py": {
     "C901": 2
+  },
+  "src/javmem/application/query/service.py": {
+    "C901": 4
   },
   "src/javmem/application/query/view.py": {
     "D101": 1,
@@ -382,13 +377,13 @@
     "D103": 5
   },
   "src/javmem/domain/extraction/normalize.py": {
-    "C901": 5,
+    "C901": 1,
     "D101": 2,
     "D102": 6,
-    "D103": 1,
-    "assignment": 2,
-    "misc": 1,
-    "union-attr": 2
+    "D103": 1
+  },
+  "src/javmem/domain/extraction/normalize_mail.py": {
+    "C901": 4
   },
   "src/javmem/domain/extraction/soft/cases.py": {
     "C901": 1,
@@ -401,11 +396,19 @@
     "D101": 1,
     "D102": 1
   },
+  "src/javmem/domain/extraction/time_evidence.py": {
+    "C901": 2
+  },
+  "src/javmem/domain/extraction/timeline.py": {
+    "C901": 1
+  },
   "src/javmem/domain/extraction/window.py": {
-    "C901": 1,
     "D101": 2,
     "D102": 6,
     "var-annotated": 1
+  },
+  "src/javmem/domain/extraction/window_mail.py": {
+    "C901": 1
   },
   "src/javmem/domain/governance/access.py": {
     "D101": 1,
@@ -437,14 +440,14 @@
     "C901": 1,
     "D103": 1
   },
-  "src/javmem/domain/intake/packet/model.py": {
-    "D101": 10,
-    "D102": 1
+  "src/javmem/domain/intake/said.py": {
+    "C901": 1
   },
   "src/javmem/domain/intake/sentences.py": {
     "arg-type": 9
   },
   "src/javmem/domain/intake/sources.py": {
+    "C901": 2,
     "D101": 2,
     "D103": 1
   },
@@ -461,6 +464,9 @@
     "attr-defined": 1,
     "call-overload": 1,
     "var-annotated": 4
+  },
+  "src/javmem/domain/language/names.py": {
+    "C901": 1
   },
   "src/javmem/domain/language/numbers.py": {
     "C901": 2,
@@ -630,9 +636,7 @@
     "no-redef": 1
   },
   "src/javmem/infrastructure/graph/config.py": {
-    "C901": 1,
-    "D101": 1,
-    "D102": 3
+    "C901": 1
   },
   "src/javmem/infrastructure/graph/dirty.py": {
     "D103": 3
@@ -643,8 +647,6 @@
     "D103": 1
   },
   "src/javmem/infrastructure/graph/neo.py": {
-    "D102": 17,
-    "D107": 1,
     "arg-type": 39
   },
   "src/javmem/infrastructure/intake/attachments.py": {
@@ -665,17 +667,10 @@
   },
   "src/javmem/infrastructure/models/embedding.py": {
     "C901": 3,
-    "D101": 3,
-    "D102": 6,
-    "D103": 1,
-    "D107": 4,
     "str-bytes-safe": 1
   },
   "src/javmem/infrastructure/models/llm.py": {
     "C901": 1,
-    "D101": 3,
-    "D102": 15,
-    "D107": 3,
     "union-attr": 1
   },
   "src/javmem/infrastructure/operations/proc.py": {
@@ -685,10 +680,8 @@
     "D101": 1,
     "D103": 1
   },
-  "src/javmem/infrastructure/storage/store.py": {
-    "D101": 3,
-    "D102": 17,
-    "attr-defined": 4
+  "src/javmem/infrastructure/storage/raw_index.py": {
+    "C901": 1
   },
   "src/javmem/infrastructure/storage/vectors.py": {
     "D101": 1,
@@ -725,6 +718,9 @@
   "src/javmem/interfaces/governance/review.py": {
     "C901": 4
   },
+  "src/javmem/interfaces/governance/sharing.py": {
+    "C901": 2
+  },
   "src/javmem/interfaces/governance/withdrawal.py": {
     "C901": 2
   },
@@ -740,7 +736,7 @@
   },
   "src/javmem/interfaces/operations/schedule_cli.py": {
     "C901": 2,
-    "D103": 3,
+    "D103": 2,
     "arg-type": 1,
     "attr-defined": 1
   },
@@ -748,8 +744,6 @@
     "D107": 1
   },
   "src/javmem/shared/runtime/config.py": {
-    "D101": 1,
-    "D102": 8,
     "arg-type": 1
   },
   "src/javmem/shared/runtime/timeutil.py": {

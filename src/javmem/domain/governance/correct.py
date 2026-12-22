@@ -30,7 +30,9 @@ import unicodedata
 from collections.abc import Iterable, Mapping, Sequence
 
 from javmem.domain.extraction.soft import words as soft_words
-from javmem.domain.language.names import MIN_NAME_CHARS
+from javmem.domain.intake.sentences import sentence_order
+
+MIN_NAME_CHARS = 2
 
 WORDS_VERSION = (
     "correct-words-v5"  # v2：第一轮审阅（单独的“不是的”；“不对外”“并不”“not only”不算；带犹豫词的纠正词不算）
@@ -97,7 +99,6 @@ def cue_groups(text: str) -> tuple[str, ...]:
 
 
 def is_question(text: str) -> bool:
-    """判断分句是否是问句，避免将提问认作断言。"""
     return bool(_QUESTION.search(_clean(text)))
 
 
@@ -188,6 +189,7 @@ def owner_said(row: sqlite3.Row) -> bool:
 
 
 def message_key(row: sqlite3.Row) -> MessageKey | None:
+    """根据原文位置标识一条消息。"""
     if row["section_no"] is None or row["line_no"] is None:
         return None
     return str(row["packet_id"]), int(row["revision"]), int(row["section_no"]), int(row["line_no"])
@@ -204,9 +206,17 @@ def message_rows(conn: sqlite3.Connection, key: MessageKey) -> list[sqlite3.Row]
     ).fetchall()
 
 
+def _correction_order(proof: Mapping[str, object]) -> tuple[object, ...]:
+    # 旧证据可能没记时间戳，同一时刻再按原话里的句子位置排序。
+    epoch = proof.get("said_epoch") or 0
+    if not isinstance(epoch, (int, str)):
+        raise ValueError("纠正记录的证据时间无效")
+    return int(epoch), sentence_order(str(proof.get("sentence_id")))
+
+
 def correction_sentence(conn: sqlite3.Connection, proofs: Sequence[Mapping[str, object]]) -> str | None:
     """这一处说法是主人在纠正的话，返回带纠正词的那一句的编号；不是的返回 None（见开头）。proofs 是说法里存的证据。"""
-    for proof in sorted(proofs, key=lambda one: (int(one.get("said_epoch") or 0), str(one.get("sentence_id")))):  # type: ignore[call-overload]
+    for proof in sorted(proofs, key=_correction_order):
         row = _sentence(conn, str(proof["sentence_id"]), proof["revision"])
         if row is None or not owner_said(row):
             continue

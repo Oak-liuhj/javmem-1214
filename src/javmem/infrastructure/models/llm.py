@@ -27,16 +27,17 @@ import time
 from collections import deque
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
-from http import HTTPStatus
 from urllib.parse import urlsplit
 
 from javmem.shared.runtime.config import ConfigError
 
-_MIN_TIMEOUT_SECONDS = 0.1
-_MAX_TIMEOUT_SECONDS = 3600
-_MIN_OUTPUT_TOKENS = 256
-_MAX_OUTPUT_TOKENS = 200000
-
+HTTP_OK = 200
+HTTP_RATE_LIMIT = 429
+HTTP_SERVER_ERROR = 500
+MAX_OUTPUT_TOKENS = 200000
+MAX_TIMEOUT_SECONDS = 3600
+MIN_OUTPUT_TOKENS = 256
+MIN_TIMEOUT_SECONDS = 0.1
 
 ENV_BASE_URL = "JAVMEM_LLM_BASE_URL"
 ENV_MODEL = "JAVMEM_LLM_MODEL"
@@ -94,6 +95,7 @@ class ModelError(Exception):
         service_tier: str | None = None,
         response_model: str | None = None,
     ) -> None:
+        """初始化模型适配器的连接和调用参数。"""
         super().__init__(f"{kind}: {detail}" if detail else kind)
         self.kind = kind
         self.detail = detail
@@ -105,11 +107,14 @@ class ModelError(Exception):
 
     @property
     def fatal(self) -> bool:
+        """判断当前错误是否需要停止后续模型请求。"""
         return self.kind in FATAL_KINDS
 
 
 @dataclass(frozen=True)
 class Usage:
+    """一次调用的输入输出用量。"""
+
     input_tokens: int = 0
     output_tokens: int = 0  # 推理的 token 也算在里面
     reasoning_tokens: int = 0
@@ -125,9 +130,11 @@ class Usage:
 
     @property
     def total(self) -> int:
+        """返回输入和输出用量之和。"""
         return self.input_tokens + self.output_tokens
 
     def as_dict(self) -> dict[str, int]:
+        """转换为可写入结构化报告的字段。"""
         return {
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
@@ -138,6 +145,8 @@ class Usage:
 
 @dataclass(frozen=True)
 class ModelReply:
+    """模型原始返回、结束状态及计费用量。"""
+
     content: str
     finish_reason: str | None
     usage: Usage
@@ -154,12 +163,12 @@ def _float(env: Mapping[str, str], name: str, default: float) -> float:
         value = float(text)
     except ValueError:
         raise ConfigError(f"{name} 要写成秒数") from None
-    if not _MIN_TIMEOUT_SECONDS <= value <= _MAX_TIMEOUT_SECONDS:
-        raise ConfigError(f"{name} 要在 {_MIN_TIMEOUT_SECONDS} 到 {_MAX_TIMEOUT_SECONDS} 秒之间")
+    if not MIN_TIMEOUT_SECONDS <= value <= MAX_TIMEOUT_SECONDS:
+        raise ConfigError(f"{name} 要在 0.1 到 3600 秒之间")
     return value
 
 
-def validate_proxy(value: str) -> tuple[str, int] | None:
+def _check_proxy(value: str) -> tuple[str, int] | None:
     """代理只认本机的 http://地址:端口，不带用户名密码。"""
     if not value:
         return None
@@ -188,8 +197,8 @@ def _max_tokens(value: str, name: str) -> int:
         tokens = int(text) if text else DEFAULT_MAX_OUTPUT_TOKENS
     except ValueError:
         raise ConfigError(f"{name} 要写成整数") from None
-    if not _MIN_OUTPUT_TOKENS <= tokens <= _MAX_OUTPUT_TOKENS:
-        raise ConfigError(f"{name} 要在 {_MIN_OUTPUT_TOKENS} 到 {_MAX_OUTPUT_TOKENS} 之间")
+    if not MIN_OUTPUT_TOKENS <= tokens <= MAX_OUTPUT_TOKENS:
+        raise ConfigError(f"{name} 要在 256 到 200000 之间")
     return tokens
 
 
@@ -201,7 +210,7 @@ def _model(value: str, name: str) -> str:
 
 
 def is_loopback(host: str | None) -> bool:
-    """判断主机是否为本机回环地址。"""
+    """判断地址是否为本机回环地址，供模型适配器复用。"""
     if host is None:
         return False
     if host == "localhost":
@@ -212,8 +221,15 @@ def is_loopback(host: str | None) -> bool:
         return False
 
 
+def validate_proxy(value: str) -> tuple[str, int] | None:
+    """校验并解析本机 HTTP 代理，供可选模型适配器复用。"""
+    return _check_proxy(value)
+
+
 @dataclass(frozen=True)
 class LLMSettings:
+    """生成模型连接、推理参数和超时配置。"""
+
     base_url: str = DEFAULT_BASE_URL
     model: str = DEFAULT_MODEL
     api_key: str = field(default="", repr=False)
@@ -227,6 +243,7 @@ class LLMSettings:
 
     @classmethod
     def from_env(cls, env: Mapping[str, str] | None = None) -> LLMSettings:
+        """从进程环境读取并验证连接设置。"""
         env = os.environ if env is None else env
         base_url = env.get(ENV_BASE_URL, "").strip() or DEFAULT_BASE_URL
         try:
@@ -262,7 +279,7 @@ class LLMSettings:
             model=model,
             api_key=api_key,
             reasoning_effort=effort,
-            proxy=validate_proxy(env.get(ENV_PROXY_URL, "").strip()),
+            proxy=_check_proxy(env.get(ENV_PROXY_URL, "").strip()),
             timeout=timeout,
             read_timeout=read_timeout,
             structured_output=mode,
@@ -301,7 +318,7 @@ class LLMSettings:
         }
 
 
-def retry_delay(headers: Mapping[str, str]) -> float | None:
+def _retry_after(headers: Mapping[str, str]) -> float | None:
     """Retry-After、retry-after-ms，或者 x-ratelimit-reset-* 里的 1s、6m0s、20ms。"""
     if "retry-after-ms" in headers:
         try:
@@ -331,6 +348,11 @@ def retry_delay(headers: Mapping[str, str]) -> float | None:
     return max(finite) if finite else None
 
 
+def retry_delay(headers: Mapping[str, str]) -> float | None:
+    """返回服务端建议的重试等待时间。"""
+    return _retry_after(headers)
+
+
 _LABEL = re.compile(r"[A-Za-z0-9_.-]{1,40}")
 
 
@@ -346,7 +368,7 @@ def _error_info(data: bytes) -> tuple[str, str]:
     return (kind if _LABEL.fullmatch(kind) else ""), (code if _LABEL.fullmatch(code) else "")
 
 
-def token_count(value: object) -> int:
+def _count(value: object) -> int:
     """回复里的 token 数。不是正常的整数就当没有。"""
     if isinstance(value, bool):
         return 0
@@ -357,6 +379,11 @@ def token_count(value: object) -> int:
     return 0
 
 
+def token_count(value: object) -> int:
+    """返回回复中的非负 token 数，异常值按 0 处理。"""
+    return _count(value)
+
+
 def _usage_of(reply: Mapping[str, object]) -> Usage:
     usage = reply.get("usage")
     usage = usage if isinstance(usage, dict) else {}
@@ -365,10 +392,10 @@ def _usage_of(reply: Mapping[str, object]) -> Usage:
     prompt_details = usage.get("prompt_tokens_details")
     prompt_details = prompt_details if isinstance(prompt_details, dict) else {}
     return Usage(
-        token_count(usage.get("prompt_tokens")),
-        token_count(usage.get("completion_tokens")),
-        token_count(details.get("reasoning_tokens")),
-        token_count(prompt_details.get("cached_tokens")),
+        _count(usage.get("prompt_tokens")),
+        _count(usage.get("completion_tokens")),
+        _count(details.get("reasoning_tokens")),
+        _count(prompt_details.get("cached_tokens")),
     )
 
 
@@ -402,13 +429,16 @@ class ModelName:
 
     @property
     def name(self) -> str:
+        """返回用于展示与记账的模型名称。"""
         return self.settings.model
 
     @property
     def cache_name(self) -> str:
+        """返回包含推理配置的缓存标识。"""
         return cache_name_of(self.settings)
 
     def complete(self, system: str, user: str, schema: Mapping[str, object], schema_name: str) -> ModelReply:
+        """执行一次生成请求并返回结果和用量。"""
         raise ModelError(AUTH, "只算键，不调用")
 
 
@@ -434,6 +464,7 @@ class OpenAIChat:
     """OpenAI 兼容的 Chat Completions。一个实例可以在几个线程里同时用，每次请求一个连接。"""
 
     def __init__(self, settings: LLMSettings) -> None:
+        """初始化模型适配器的连接和调用参数。"""
         if not settings.api_key:
             raise ConfigError(f"没有设置 {ENV_API_KEY}")
         self.settings = settings
@@ -441,10 +472,12 @@ class OpenAIChat:
 
     @property
     def name(self) -> str:
+        """返回用于展示与记账的模型名称。"""
         return self.settings.model
 
     @property
     def cache_name(self) -> str:
+        """返回包含推理配置的缓存标识。"""
         return cache_name_of(self.settings)
 
     @property
@@ -453,6 +486,7 @@ class OpenAIChat:
         return self.settings.service_tier
 
     def payload(self, system: str, user: str, schema: Mapping[str, object], schema_name: str) -> dict[str, object]:
+        """按当前输出模式组装模型请求体。"""
         settings = self.settings
         body: dict[str, object] = {
             "model": settings.model,
@@ -542,14 +576,15 @@ class OpenAIChat:
             connection.close()
 
     def complete(self, system: str, user: str, schema: Mapping[str, object], schema_name: str) -> ModelReply:
+        """执行一次生成请求并返回结果和用量。"""
         body = json.dumps(self.payload(system, user, schema, schema_name), ensure_ascii=False).encode("utf-8")
         started = time.monotonic()
         status, headers, data = self._post(body)
         seconds = time.monotonic() - started
-        if status != HTTPStatus.OK:
+        if status != HTTP_OK:
             kind, code = _error_info(data)
             label = (f"HTTP {status} " + "/".join(part for part in (kind, code) if part)).strip()
-            if status == HTTPStatus.TOO_MANY_REQUESTS:
+            if status == HTTP_RATE_LIMIT:
                 if code == "insufficient_quota" or kind == "insufficient_quota":
                     raise ModelError(QUOTA, label)
                 if (
@@ -558,31 +593,18 @@ class OpenAIChat:
                     and kind not in ("requests", "tokens")
                 ):
                     # Flex 资源不够（官网叫 Resource Unavailable，不收钱）。认不出代码的 429 也算这一种：都是等一会儿再试
-                    raise ModelError(UNAVAILABLE, label, retry_after=retry_delay(headers))
-                raise ModelError(RATE_LIMIT, label, retry_after=retry_delay(headers))
-            if status in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN):
+                    raise ModelError(UNAVAILABLE, label, retry_after=_retry_after(headers))
+                raise ModelError(RATE_LIMIT, label, retry_after=_retry_after(headers))
+            if status in (401, 403):
                 raise ModelError(AUTH, f"HTTP {status}")  # 这种回复里可能带着打了星号的密钥，什么都不抄
-            if (
-                status in (HTTPStatus.BAD_REQUEST, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
-                and code == "context_length_exceeded"
-            ):
+            if status in (400, 413) and code == "context_length_exceeded":
                 raise ModelError(TOO_LONG, label)
-            if status in (HTTPStatus.BAD_REQUEST, HTTPStatus.UNPROCESSABLE_ENTITY) and (
-                code in _CONTENT_CODES or kind in _CONTENT_CODES
-            ):
+            if status in (400, 422) and (code in _CONTENT_CODES or kind in _CONTENT_CODES):
                 raise ModelError(CONTENT_REJECTED, label)
-            if status in (
-                HTTPStatus.BAD_REQUEST,
-                HTTPStatus.NOT_FOUND,
-                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
-                HTTPStatus.UNPROCESSABLE_ENTITY,
-            ):
+            if status in (400, 404, 413, 422):
                 raise ModelError(BAD_REQUEST, label)
-            if (
-                status in (HTTPStatus.REQUEST_TIMEOUT, HTTPStatus.CONFLICT)
-                or status >= HTTPStatus.INTERNAL_SERVER_ERROR
-            ):
-                raise ModelError(SERVER, label, retry_after=retry_delay(headers))
+            if status in (408, 409) or status >= HTTP_SERVER_ERROR:
+                raise ModelError(SERVER, label, retry_after=_retry_after(headers))
             raise ModelError(TRANSPORT, label)
         try:
             reply = json.loads(data.decode("utf-8"))
@@ -660,7 +682,7 @@ def fake_extract(user: str) -> dict[str, object]:
     return {"entities": [], "facts": facts, "relations": []}
 
 
-_FACTS_HEADING = "【要核的事实】\n"  # 和 javmem.application.extraction.recheck.FACTS_HEADING 一样
+_FACTS_HEADING = "【要核的事实】\n"  # 和 javmem.application.extraction.recheck_run.FACTS_HEADING 一样
 _FACT_LINE = re.compile(r"^(F\d+)（", re.MULTILINE)
 
 
@@ -722,6 +744,7 @@ class FakeModel:
         max_output_tokens: int | None = None,
         service_tier: str | None = None,
     ) -> None:
+        """初始化模型适配器的连接和调用参数。"""
         self.max_output_tokens = max_output_tokens
         self.script: deque[Behaviour] = deque(script)
         self.delay = delay
@@ -734,14 +757,17 @@ class FakeModel:
 
     @property
     def name(self) -> str:
+        """返回用于展示与记账的模型名称。"""
         return self._name
 
     @property
     def cache_name(self) -> str:
+        """返回包含推理配置的缓存标识。"""
         return f"{self._name}@fake/json_schema"
 
     @property
     def service_tier(self) -> str:
+        """返回本次请求的服务等级。"""
         return self._service_tier or ""
 
     def _reply(self, content: str, finish: str, system: str, user: str) -> ModelReply:
@@ -749,6 +775,7 @@ class FakeModel:
         return ModelReply(content, finish, usage, self._name, self.delay, self._service_tier)
 
     def complete(self, system: str, user: str, schema: Mapping[str, object], schema_name: str) -> ModelReply:
+        """执行一次生成请求并返回结果和用量。"""
         with self._lock:
             self.calls.append((system, user))
             behaviour = self.script.popleft() if self.script else "ok"

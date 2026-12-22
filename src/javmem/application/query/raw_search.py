@@ -38,10 +38,12 @@ from javmem.application.query.common import (
     time_range,
 )
 from javmem.domain.governance.access import (
+    SEE_ALL_REFUSED,
     Identity,
     UnknownIdentity,
     has_any_partition,
     load_identity,
+    see_all_allowed,
     visible_packet,
 )
 from javmem.domain.intake.sentences import MASKED, SECTION_ATTACHMENT, SECTION_RAW
@@ -178,7 +180,7 @@ def fallback_limit(conn: sqlite3.Connection) -> int:
 def word_condition(key: str, candidates: list[int] | None = None) -> tuple[str, list[object]]:
     """一个已经换成统一写法的词命中一句的条件（对着 raw_sentences 的别名 s）：三个字以上走全文索引，两个字走子串匹配。
     两个字的给了候选（short_candidates）就先限在候选里，再照子串核：结果和不给一样，只是不用把原文表整张读一遍（D196）。
-    memory_search 回退原文层时一个词一个词地数命中了几个（javmem.application.query.search），用的是这一个。"""
+    memory_search 回退原文层时一个词一个词地数命中了几个（javmem.application.query.tools），用的是这一个。"""
     if len(key) >= TRIGRAM_LENGTH:
         return (
             "s.id IN (SELECT rowid FROM raw_norm_fts WHERE raw_norm_fts MATCH ?)",
@@ -388,6 +390,11 @@ def raw_search(arguments: Mapping[str, object], *, settings: Settings) -> dict[s
     except UnknownIdentity:
         log_denied(settings, settings.caller, TOOL, UNKNOWN_IDENTITY, as_of)
         return failure(TOOL, UNKNOWN_IDENTITY, "不认识这个身份。")
+    if not see_all_allowed(
+        identity
+    ):  # 看全部的身份（JAVMEM_SEE_ALL）：拿读好的身份再核一回，直接调的也挡住（第四回专审第 3 条）
+        log_denied(settings, identity.name, TOOL, FORBIDDEN, as_of)
+        return failure(TOOL, FORBIDDEN, SEE_ALL_REFUSED)
 
     try:
         request = _parse_request(arguments, settings)

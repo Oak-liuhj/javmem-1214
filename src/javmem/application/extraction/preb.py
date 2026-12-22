@@ -22,7 +22,7 @@ L3 不等这些：extract.run_extraction 一个包标完，就把它的窗口交
 **防合错**（preb_keys，b2 起）：日子、编号、金额对不上的，名字再像也不标成同一样、不记成“也叫”；几项只差日子编号金额、
 说法分不出是哪一项的，不直接标、不记、不另起一个盖住几项的名字。拦下的都记下来。**股票和单子不合**（b3）。
 
-**可见范围：** 系统认出来的项、学来的“也叫”，只给分区一样、敏感标记是它的子集的窗口用（和 batch._visible 同一条规矩），
+**可见范围：** 系统认出来的项、学来的“也叫”，只给分区一样、敏感标记是它的子集的窗口用（和 quotes._visible 同一条规矩），
 不然一个分区学来的名字会被标进别的分区的窗口、发给 L3、写进账本。别名表的组照它写的 where 算。private 的窗口不收名字、
 不标。只用现行版本的包里学来的。
 
@@ -38,7 +38,6 @@ pre_b_choose；向量服务的调用也记（pre_b_embed）。
 
 from __future__ import annotations
 
-import hashlib
 import http.client
 import json
 import math
@@ -52,10 +51,14 @@ import urllib.request
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from dataclasses import dataclass, field
+from datetime import timezone
 from importlib import resources
 
+from javmem.application.extraction.notes import add_notes
+from javmem.application.extraction.notes import clean as _clean
+from javmem.application.extraction.notes import now as _now
+from javmem.application.extraction.notes import sha as _sha
 from javmem.application.extraction.preb_pick import (
     BOT,
     COMPANY,
@@ -84,21 +87,17 @@ from javmem.domain.extraction.preb_keys import Values, base_key, clash, values_n
 from javmem.domain.extraction.window import Window
 from javmem.domain.governance.redaction import RedactionPattern
 from javmem.domain.language.lexicon import Lexicon
-from javmem.domain.language.names import MIN_NAME_CHARS
 from javmem.infrastructure.models.embedding import Embedder, EmbeddingError
 from javmem.infrastructure.models.llm import is_loopback
 from javmem.infrastructure.storage.store import ResultStore
 from javmem.shared.runtime.config import ConfigError
-from javmem.shared.runtime.timeutil import iso
 from javmem.shared.runtime.usage import TokenLedger
 
-_MAX_POINTER_CHARS = 4
-_MIN_AMBIGUOUS_MATCHES = 2
-_MIN_SUBSTRING_CHARS = 4
-_SHORT_TICKER_CHARS = 3
-_MIN_LIST_ITEMS = 2
-_MIN_PLURAL_DEALS = 2
-
+MIN_ALTERNATIVES = 2
+MIN_CODE_CHARS = 3
+MIN_LIST_ITEMS = 2
+MIN_LONG_NAME = 4
+MIN_NAME_CHARS = 2
 
 PRE_B_VERSION = "b4"  # b3 + 名单单独维护（收名字、标上的说法记成也叫）、可见范围、按导出先后（J4.2）
 PROPOSE_FILE = "pre-b2.md"  # “提”的提示词：b2.1、b3 原样（加“先看是哪一类”那一节 Qwen 就少提，b3 试过）
@@ -122,7 +121,6 @@ DEFAULT_MODEL = "qwen3.8-27b"
 
 _EMAIL = re.compile(r"[^\s@]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")  # 带 @、@ 后面像域名的
 _HANDLE = re.compile(r"(?=[a-z0-9._]*[a-z])[a-z0-9]+(?:[._][a-z0-9]+)+")  # 全是小写字母、数字，中间连着点或下划线
-_ESCAPE = str.maketrans({"〔": "［", "〕": "］", "\n": " ", "\r": " "})
 _LIST_SPLIT = re.compile(r"\s*(?:[/／、，,;；]|\s&\s|\sand\s)\s*")  # 几样东西列在一起（“和”“与”不算：名字里也有）
 _CLASSES = tuple(KIND_OF_CLASS)  # 收名字时 Qwen 写的类：人、公司、股票、单子、项目、地点
 
@@ -191,29 +189,6 @@ def looks_like_account(mention: str) -> bool:
     return bool(_EMAIL.search(text)) or bool(_HANDLE.fullmatch(text))
 
 
-def _matches_roster_name(folded_text: str, name: str) -> bool:
-    key = name.strip().casefold()
-    if len(key) >= _MIN_SUBSTRING_CHARS or (len(key) >= MIN_NAME_CHARS and not key.isascii()):
-        return key in folded_text
-    if len(key) == _SHORT_TICKER_CHARS:
-        # 短股票代码必须独立出现，避免把较长英文词的一部分当成另一项。
-        return bool(re.search(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])", folded_text))
-    return False
-
-
-def _clean(text: object) -> str:
-    """写进名单和标注的名字：〔〕换成［］、换行换成空格，伪造不了别的标注和行。"""
-    return str(text).translate(_ESCAPE).strip()
-
-
-def _sha(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
-
-def _now() -> str:
-    return iso(datetime.now(timezone.utc).astimezone())
-
-
 def window_context(window: Window) -> str:
     """标注、收名字的记号除了按窗口编号和文字的指纹，还按这个存：窗口的可见范围和正文那几个包（T 行的包）的版本。同一个包
     换了范围、换了版本重发，窗口编号、文字都可能一样，可以前的标注是照以前那个范围的名单标的，不能照样用。上文那几行的包
@@ -241,7 +216,7 @@ def _own_ref(rendered: RenderedWindow, ref: object) -> str:
 
 
 def _visible(source: Scope, window: Scope) -> bool:
-    """看得到这个窗口的人都看得到 source：分区一样，source 的敏感标记是窗口的子集（batch._visible 同一条规矩）。"""
+    """看得到这个窗口的人都看得到 source：分区一样，source 的敏感标记是窗口的子集（quotes._visible 同一条规矩）。"""
     return tuple(source.partitions) == tuple(window.partitions) and set(source.sensitive) <= set(window.sensitive)
 
 
@@ -409,7 +384,7 @@ class Roster:
         return (
             not text
             or text in ("它", "他", "她", "它们", "他们")
-            or (len(text) <= _MAX_POINTER_CHARS and text[0] in "那这该此")
+            or (len(text) <= MIN_LONG_NAME and text[0] in "那这该此")
         )
 
     def listed(self, mention: str, item: Item) -> bool:
@@ -440,7 +415,7 @@ class Roster:
         looks = self.lookalikes(text)
         base = base_key(text)
         looks += [item for item in extra if base and any(base_key(name) == base for name in (item.name, *item.aliases))]
-        if len(looks) < _MIN_AMBIGUOUS_MATCHES:
+        if len(looks) < MIN_ALTERNATIVES:
             return []
         own = near if near is not None else values_of(text)
         kinds = {kind for item in looks for kind, found in self.values(item).items() if found}
@@ -558,25 +533,8 @@ class Rosters:
 
 def apply_notes(rendered: RenderedWindow, notes: Mapping[str, Sequence[Sequence[str]]]) -> RenderedWindow:
     """把标注写进窗口：那一行编号后面（开头已经有〔引用〕、预处理 A 的〔日子〕这类的，接在它们后面）加〔指：说法 = 名字；…〕。
-    别的行一字不变；shown（L4 比引文用的原文）不变。"""
-    if not notes:
-        return rendered
-    rows = rendered.text.split("\n")
-    out = []
-    for row in rows:
-        ref, space, rest = row.partition(" ")
-        pairs = notes.get(ref) if space else None
-        if pairs and ref in rendered.shown:
-            note = (
-                f"〔{NOTE_LABEL}：" + "；".join(f"{_clean(mention)} = {_clean(name)}" for mention, name in pairs) + "〕"
-            )
-            at = 0  # 原文里的〔〕都换成了［］，开头连着的〔…〕只能是标注：接在它们后面
-            while rest.startswith("〔", at) and "〕" in rest[at:]:
-                at = rest.index("〕", at) + 1
-            row = f"{ref} {rest[:at]}{note}{rest[at:]}"
-        out.append(row)
-    text = "\n".join(out)
-    return replace(rendered, text=text, sha256=_sha(text))
+    别的行一字不变；shown（L4 比引文用的原文）不变（javmem.application.extraction.notes.add_notes）。"""
+    return add_notes(rendered, notes, NOTE_LABEL)
 
 
 def packet_groups(windows: Sequence[Window], order: Mapping[str, float] | None = None) -> list[list[Window]]:
@@ -663,7 +621,7 @@ class _Learning:
 _LOCAL_ERRORS = (urllib.error.URLError, OSError, ValueError, http.client.HTTPException)
 
 
-class _DeadlineExceededError(Exception):
+class _LateError(Exception):
     """过了截止时间：这个窗口不收、不标，照原样交给 L3（L3 那边过了时间也不再开始新的调用）。"""
 
 
@@ -818,7 +776,7 @@ class PreB:
     def _ask_json(
         self, window: Window, system: str, user: str, schema: Mapping[str, object], key: str, purpose: str
     ) -> tuple[list[object], str]:
-        """问一段，要 JSON：→ (列出来的, 状态)。连不上、出错的抛出去；过了截止时间的抛 _DeadlineExceededError。"""
+        """问一段，要 JSON：→ (列出来的, 状态)。连不上、出错的抛出去；过了截止时间的抛 _LateError。"""
         self._check_time()
         out, seconds = self.model.chat(system, user, max_tokens=ASK_TOKENS, schema=schema)
         try:
@@ -841,7 +799,7 @@ class PreB:
     def _ask_choice(
         self, window: Window, system: str, user: str, labels: Sequence[str], purpose: str
     ) -> dict[str, float] | None:
-        """问一个字母：→ 每个选项的把握；回答的不是选项的 None。连不上、出错的抛出去；过了截止时间的抛 _DeadlineExceededError。"""
+        """问一个字母：→ 每个选项的把握；回答的不是选项的 None。连不上、出错的抛出去；过了截止时间的抛 _LateError。"""
         self._check_time()
         answer, asked = self.model.chat(system, user, max_tokens=1, logprobs=True)
         if not isinstance(answer, Mapping):
@@ -853,7 +811,7 @@ class PreB:
 
     def _check_time(self) -> None:
         if self.deadline is not None and time.monotonic() >= self.deadline:
-            raise _DeadlineExceededError
+            raise _LateError
 
     def _chunks(self, window: Window) -> list[list[str]]:
         refs = [line.ref for line in window.targets]
@@ -943,7 +901,7 @@ class PreB:
                     "新名字",
                     "pre_b_learn",
                 )
-            except _DeadlineExceededError:
+            except _LateError:
                 self._count(到时间没收的窗口=1)
                 return None
             except _LOCAL_ERRORS as error:
@@ -978,7 +936,7 @@ class PreB:
             self._count(向量服务出错的窗口=1)
             self._say(f"[B] {window.window_id}：收名字时向量服务出错（{error.kind}）")
             return None
-        except _DeadlineExceededError:
+        except _LateError:
             self._count(到时间没收的窗口=1)
             return None
         learning.seconds = time.monotonic() - started
@@ -1025,7 +983,7 @@ class PreB:
         if (
             plural_at(shown, *span)
             or any(phrase.plural and overlaps(span, phrase) for phrase in deals)
-            or any(self._mentions_multiple_items(view, text, cls) for text in dict.fromkeys((mention, name)))
+            or any(self._several(view, text, cls) for text in dict.fromkeys((mention, name)))
         ):
             return None, "说的是几样"
         if cls == DEAL and not (view.deal_finder().phrases(name) or view.deal_finder().phrases(mention)):
@@ -1033,23 +991,29 @@ class PreB:
         return {"ref": ref, "mention": mention, "name": name, "class": cls, "kind": KIND_OF_CLASS[cls]}, ""
 
     @staticmethod
-    def _mentions_multiple_items(view: Roster, text: str, cls: str) -> bool:
+    def _several(view: Roster, text: str, cls: str) -> bool:
         """收来的一个“名字”其实是几样东西：用“/”“、”“，”这类隔开的（“JKJ/YSJ/BNY”“甲科技、乙数据”），或者名单上两项以上的
         名字连写在一起的（“甲科技乙数据”）。单子不看这两样：篮子单子本来就是几只股票拼的（“JKJ+YSJ FCN”“JKJ/YSJ FCN”是一张），
         几张的照 DealFinder 认（“JKJ/YSJ 累购”是两张）。"""
         if cls == DEAL:
             return False
-        if sum(bool(piece.strip()) for piece in _LIST_SPLIT.split(text)) >= _MIN_LIST_ITEMS:
+        if len([piece for piece in _LIST_SPLIT.split(text) if piece.strip()]) >= MIN_LIST_ITEMS:
             return True
         folded = text.casefold()
-        matches = 0
-        for item in view.items():
-            # 同一个主体的多个别名只计一次，达到下限即可停止遍历。
-            if any(_matches_roster_name(folded, name) for name in (item.name, *item.aliases)):
-                matches += 1
-                if matches >= _MIN_LIST_ITEMS:
-                    return True
-        return False
+        hits = set()
+        for at, item in enumerate(view.items()):
+            for one in (item.name, *item.aliases):
+                one = one.strip().casefold()
+                if len(one) >= MIN_LONG_NAME or (len(one) >= MIN_NAME_CHARS and not one.isascii()):
+                    found = one in folded
+                elif len(one) == MIN_CODE_CHARS:
+                    found = bool(re.search(rf"(?<![a-z0-9]){re.escape(one)}(?![a-z0-9])", folded))
+                else:
+                    found = False
+                if found:
+                    hits.add(at)
+                    break
+        return len(hits) >= MIN_NAME_CHARS
 
     def _place(
         self, view: Roster, window: Window, rendered: RenderedWindow, head: str, checked: dict[str, object]
@@ -1329,7 +1293,7 @@ class PreB:
                     "标注",
                     "pre_b_propose",
                 )
-            except _DeadlineExceededError:
+            except _LateError:
                 self._count(到时间没标的窗口=1)
                 return None
             except _LOCAL_ERRORS as error:
@@ -1355,7 +1319,7 @@ class PreB:
             self._count(向量服务出错的窗口=1)
             self._say(f"[B] {window.window_id}：向量服务出错（{error.kind}），不标")
             return None
-        except _DeadlineExceededError:
+        except _LateError:
             self._count(到时间没标的窗口=1)
             return None
         notes: dict[str, list[list[str]]] = {}
@@ -1576,13 +1540,12 @@ class PreB:
                 elif cls == DEAL and (
                     plural_at(shown, *spans[0])
                     or any(phrase.plural and overlaps(spans[0], phrase) for phrase in deals(ref))
-                    or sum(spans[0][0] <= one.start and one.end <= spans[0][1] for one in deals(ref))
-                    >= _MIN_PLURAL_DEALS
+                    or sum(spans[0][0] <= one.start and one.end <= spans[0][1] for one in deals(ref)) >= MIN_NAME_CHARS
                 ):
                     reason = (
                         "说的是几张单子"  # “两张 FCN”“那两张”；一个说法里有两个单子说法（“X+Y / X+Z”），代码分开拿去对
                     )
-                elif cls == DEAL and len(spans) > 1 and len(hit) >= _MIN_PLURAL_DEALS:
+                elif cls == DEAL and len(spans) > 1 and len(hit) >= MIN_NAME_CHARS:
                     reason = "一行里几处，分不清是哪一张"  # “X1 那张……JKJ+BNY 那张”：光“那张”不标，代码找的两个照样对
                 elif (ref, mention) in seen:
                     reason = "重复"

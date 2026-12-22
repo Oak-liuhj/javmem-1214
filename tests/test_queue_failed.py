@@ -37,22 +37,26 @@ def state(world: World) -> tuple[str, str | None]:
     return row["extraction"], row["extraction_note"]
 
 
-def last_calls(world: World, status: str) -> None:
-    """抽过以后把结果库改成：这个窗口没有结果，最后一次调用是 status（和 test_write_review 第 9 条一样的做法）。"""
+def last_calls(world: World, status: str, times: int | None = None) -> None:
+    """抽过以后把结果库改成：这个窗口没有结果，最后 times 次调用是 status（和 test_write_review 第 9 条一样的做法）。格式错要
+    连着两次才算重调也没用（D305 ②），不说几次的照它真的样子记两次。"""
     store = sqlite3.connect(world.data / "l3" / "l3.db")
     try:
         store.execute("DELETE FROM windows")
         store.execute("DELETE FROM results")
         store.execute("UPDATE calls SET status = ?", (status,))
+        for _ in range((times or (2 if status == "format_error" else 1)) - 1):
+            columns = "run_id, window_id, cache_key, attempt, status, detail, input_tokens, output_tokens, reasoning_tokens, cached_tokens, seconds, at"
+            store.execute(f"INSERT INTO calls ({columns}) SELECT {columns} FROM calls")
         store.commit()
     finally:
         store.close()
 
 
-def extract_then(world: World, status: str) -> None:
+def extract_then(world: World, status: str, times: int | None = None) -> None:
     deliver(world, day_packet("2026-11-01", LINE))
     assert main(["extract", "--library", "prod", "--fake"]) == 0
-    last_calls(world, status)
+    last_calls(world, status, times)
 
 
 def failed_items(world: World) -> list[PatrolItem]:
@@ -263,18 +267,6 @@ def state_of(world: World, packet_id: str, revision: int = 1) -> tuple[str, str 
 
 
 NUMBERS = "我：样品箱 3 号寄出，运费 120 元。"
-
-
-def test_a_recheck_too_big_to_send_marks_the_packet_failed(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    """审阅第 1 条：复核要发的那一段太大，再跑 extract --recheck 也发不出去，是重调也没用的，不是“还没复核”。
-    真实里是快到 6 万字的窗口加上事实那一段；这里把上限压低，走的是同一条路。"""
-    deliver(world, day_packet("2026-11-01", NUMBERS))
-    assert main(["extract", "--library", "prod", "--fake"]) == 0
-    monkeypatch.setattr("javmem.application.extraction.recheck.MAX_RECHECK_CHARS", 10)
-    assert main([*WRITE, "--recheck"]) == 1
-    assert state(world) == ("failed", "recheck_too_big=1")
-    message = failed_items(world)[0].message
-    assert "复核：窗口太大 1 段" in message and "--retry-failed-recheck" not in message
 
 
 def test_the_reason_is_read_once(world: World, monkeypatch: pytest.MonkeyPatch) -> None:

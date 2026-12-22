@@ -1,6 +1,6 @@
 """管理命令改完账本当场同步主图（J5.6）：撤回、彻底删除、解除撤回、冻结、处理待确认、每天的提醒、合并拆开。
 
-图用内存里的（javmem.evaluation.testing.memory_graph.MemoryGraph），命令行连图都连到它；要真 Neo4j 的在 test_graph_neo4j.py。名字和句子都是编的。
+图用内存里的（tests/memory_graph.py 的 MemoryGraph），命令行连图都连到它；要真 Neo4j 的在 test_graph_neo4j.py。名字和句子都是编的。
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 from helpers import World
+from memory_graph import MemoryGraph
 from test_graph import PACKET_IDS, PACKETS, TZ, assert_matches_ledger, connect_graph, ledger, rich_extract, run_sync
 from test_merging import merged_world  # noqa: F401  合并那条测试用它的账本
 from test_review import frozen_and_contradicted, reviews
@@ -21,8 +22,7 @@ from javmem.application.extraction import precheck
 from javmem.application.governance.withdraw import withdraw
 from javmem.application.graph import hook
 from javmem.application.graph.project import Projector
-from javmem.application.graph.sync import graph_lock, needs_full
-from javmem.evaluation.testing.memory_graph import MemoryGraph
+from javmem.application.graph.sync import enable, graph_lock, needs_full
 from javmem.infrastructure.graph import neo
 from javmem.infrastructure.graph.gate import AdmitAll
 from javmem.infrastructure.storage.ledger import transaction
@@ -257,6 +257,22 @@ def test_an_old_trigger_version_counts_as_untracked_but_an_empty_graph_does_not(
     assert "这次改的不一定都记上了" in out and "下次同步补上" not in out and "主图还没清" in out
 
 
+def test_an_old_trigger_version_on_a_graph_taken_over_counts_as_untracked(graphed: tuple[World, MemoryGraph],
+                                                                          capsys: pytest.CaptureFixture[str]) -> None:
+    """换上来的新账本接着旧账本那张图（图里有东西，这本账没记着），触发器又是旧的一版：也不说“图里还没有东西”。"""
+    world, graph = graphed
+    conn = ledger(world)
+    try:
+        enable(conn, graph.marker_rows[0]["marker_id"], used=True)
+        with transaction(conn):
+            conn.execute("UPDATE graph_state SET triggers = 't1' WHERE id = 1")
+    finally:
+        conn.close()
+    assert main(["withdraw", "--library", "prod", "--packet", PACKET_IDS[1]]) == 1
+    out = capsys.readouterr().out
+    assert "这次改的不一定都记上了" in out and "图里还没有东西" not in out and "主图还没清" in out
+
+
 def test_a_rebuild_running_elsewhere_is_waited_for_not_reported_as_cut_short(graphed: tuple[World, MemoryGraph]) -> None:
     """别的进程的整张重建正在跑（账本这边记的刚清掉、还没装）：先等锁，等过了照“正在同步”说，不说“上一回没做完”（复审第 2 条）。"""
     world, graph = graphed
@@ -328,7 +344,7 @@ def test_a_rebuild_cut_short_is_not_taken_for_an_empty_graph(graphed: tuple[Worl
         conn.close()
     assert main(["withdraw", "--library", "prod", "--packet", PACKET_IDS[1]]) == 1
     out = capsys.readouterr().out
-    assert "上一回整张同步没做完，图里可能还有以前的东西，这次没同步" in out and "主图还没清" in out
+    assert "图还没照这本账重装好，里面可能还有以前的东西，这次没同步" in out and "主图还没清" in out
     assert SHIP_15 in contents(graph)
     assert main(["graph", "sync", "--library", "prod", "--fake-embeddings"]) == 0  # 清空重装
     assert SHIP_15 not in contents(graph)

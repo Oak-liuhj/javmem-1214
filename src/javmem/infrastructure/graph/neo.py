@@ -7,11 +7,12 @@
 - 边：JM_INVOLVES 事 → 实体（role：subject、object、mention），JM_ALIAS_OF 别名 → 实体，JM_RELATION 实体 → 实体（七种关系
   都是这一种边，type 写关系名）。
 
-和 javmem.evaluation.testing.memory_graph.MemoryGraph 是同一套方法（测试用那个，真图用这个）；sync 只认这套方法。
+和 tests/memory_graph.py 的 MemoryGraph 是同一套方法（测试用那个，真图用这个）；sync 只认这套方法。
 """
 
 from __future__ import annotations
 
+import math
 import secrets
 import struct
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -116,6 +117,10 @@ def stale_search_indexes(report: Mapping[str, Mapping[str, Any]]) -> list[str]:
 
 _LABEL_OF = {"entity": ENTITY, "alias": ALIAS, "fact": FACT, "scope": SCOPE}
 
+# 清空时一批删几个。每条事、每条关系都带着 2560 维的向量，一批占的事务内存照个数涨，主图、测试图一共只给 256 MB，过了就一个也删不掉：
+# 2 万条事实的图上，一批 5,000 个过得去、7,500 个过不去（12-12 演练换账本时量的；以前一批 10,000 个，正好清不掉）
+WIPE_BATCH = 1_000
+
 
 class GraphRefused(Exception):
     """防串库：这个图不是这本账本的（不空又没有标记、标记对不上、库对不上……），一个字不写。消息里没有内容。"""
@@ -185,6 +190,7 @@ class NeoGraph:
     """一个 Neo4j 图。connect() 只连上；写东西以前要 check_marker()（init 用 create_marker()）。"""
 
     def __init__(self, target: GraphTarget, *, timeout: float | None = None) -> None:
+        """配置当前图连接使用的驱动和数据库。"""
         self.target = target
         self.timeout = timeout
         self.driver: Any = None
@@ -192,6 +198,7 @@ class NeoGraph:
     # ---------- 连接 ----------
 
     def connect(self) -> None:
+        """创建图数据库连接。"""
         from neo4j import GraphDatabase
         from neo4j.exceptions import AuthError
 
@@ -208,6 +215,7 @@ class NeoGraph:
             raise GraphUnavailable(type(error).__name__) from None
 
     def close(self) -> None:
+        """释放连接和底层驱动资源。"""
         if self.driver is not None:
             self.driver.close()
             self.driver = None
@@ -219,6 +227,7 @@ class NeoGraph:
         self.close()
 
     def query(self, cypher: str, **params: Any) -> list[dict[str, Any]]:
+        """执行参数化图查询并读取结果。"""
         try:
             result = self.driver.execute_query(cypher, parameters_=params, database_=DATABASE)
         except _driver_errors() as error:
@@ -244,6 +253,7 @@ class NeoGraph:
     # ---------- 设置 ----------
 
     def config(self) -> dict[str, str]:
+        """读取运行实例的配置用于初始化核对。"""
         try:
             rows = self.driver.execute_query(
                 "CALL dbms.listConfig() YIELD name, value RETURN name, value", database_="system"
@@ -253,12 +263,14 @@ class NeoGraph:
         return {record["name"]: str(record["value"]) for record in rows.records}
 
     def analyzers(self) -> list[str]:
+        """读取全文索引实际采用的分词器。"""
         rows = self.query("CALL db.index.fulltext.listAvailableAnalyzers() YIELD analyzer RETURN analyzer")
         return sorted(str(row["analyzer"]) for row in rows)
 
     # ---------- 防串库 ----------
 
     def markers(self) -> list[dict[str, Any]]:
+        """列出图中识别账本归属的标记。"""
         return self.query(f"MATCH (m:{MARKER}) RETURN properties(m) AS props")
 
     def has_other_content(self) -> bool:
@@ -267,9 +279,11 @@ class NeoGraph:
         return bool(found)
 
     def check_marker(self, marker_id: str | None, library: str) -> None:
+        """校验图标记与当前账本绑定关系。"""
         check_marker([row["props"] for row in self.markers()], self.has_other_content(), marker_id, library)
 
     def create_marker(self, library: str, projection: str) -> str:
+        """写入图与账本绑定标记。"""
         if self.markers() or self.has_other_content():
             raise GraphRefused("图不是空的：不放标记")
         marker_id = secrets.token_hex(16)
@@ -284,6 +298,7 @@ class NeoGraph:
         return marker_id
 
     def set_marker_projection(self, projection: str) -> None:
+        """写入当前投影版本以便下一次同步核对。"""
         self.query(f"MATCH (m:{MARKER}) SET m.projection = $projection", projection=projection)
 
     def remove_marker(self, marker_id: str) -> None:
@@ -303,13 +318,16 @@ class NeoGraph:
             self.query(statement)
 
     def drop_search_indexes(self) -> None:
+        """清除依赖旧投影的检索索引。"""
         for name in SEARCH_INDEXES:
             self.query(f"DROP INDEX {name} IF EXISTS")
 
     def await_indexes(self, seconds: int = 3600) -> None:
+        """等待索引就绪后再允许检索。"""
         self.query("CALL db.awaitIndexes($seconds)", seconds=int(seconds))
 
     def index_report(self) -> dict[str, dict[str, Any]]:
+        """按名称报告索引类型和状态。"""
         rows = self.query(
             "SHOW INDEXES YIELD name, type, entityType, labelsOrTypes, properties, options, state "
             "RETURN name, type, entityType, labelsOrTypes, properties, options, state"
@@ -330,11 +348,13 @@ class NeoGraph:
         return report
 
     def constraint_names(self) -> list[str]:
+        """返回已创建的约束名称。"""
         return sorted(str(row["name"]) for row in self.query("SHOW CONSTRAINTS YIELD name RETURN name"))
 
     # ---------- 写 ----------
 
     def upsert_scopes(self, rows: Sequence[Mapping[str, Any]]) -> None:
+        """按可见范围标识批量写入或更新分区节点。"""
         if rows:
             self._write(
                 lambda tx: tx.run(
@@ -343,6 +363,7 @@ class NeoGraph:
             )
 
     def upsert_entities(self, rows: Sequence[Mapping[str, Any]]) -> None:
+        """按账本编号批量写入或更新实体。"""
         if rows:
             self._write(
                 lambda tx: tx.run(
@@ -358,6 +379,7 @@ class NeoGraph:
             )
 
     def upsert_aliases(self, rows: Sequence[Mapping[str, Any]]) -> None:
+        """批量写入有来源依据的别名。"""
         if not rows:
             return
         rows = list(rows)
@@ -443,6 +465,7 @@ class NeoGraph:
         self._write(work)
 
     def delete(self, kind: str, ids: Sequence[str]) -> None:
+        """按对象种类和账本编号移除图投影。"""
         if not ids:
             return
         ids = sorted(set(ids))
@@ -458,8 +481,9 @@ class NeoGraph:
             lambda tx: tx.run(f"UNWIND $ids AS id MATCH (n:{label} {{id: id}}) DETACH DELETE n", ids=ids).consume()
         )
 
-    def wipe(self, batch: int = 10_000) -> None:
-        """除了标记全删：先一批批删边（一个实体可能连着几十万条），再一批批删节点，每一批一个事务，不超过事务内存的上限。"""
+    def wipe(self, batch: int = WIPE_BATCH) -> None:
+        """除了标记全删：先一批批删边（一个实体可能连着几十万条），再一批批删节点，每一批一个事务，不超过事务内存的上限。断在半路的，删掉的
+        就是没了，再清一次接着删。"""
         self._auto(f"MATCH ()-[r]->() CALL (r) {{ DELETE r }} IN TRANSACTIONS OF {int(batch)} ROWS")
         self._auto(
             f"MATCH (n) WHERE NOT n:{MARKER} CALL (n) {{ DETACH DELETE n }} IN TRANSACTIONS OF {int(batch)} ROWS"
@@ -543,3 +567,8 @@ def _now() -> Any:
     from datetime import datetime
 
     return datetime.now().astimezone().replace(microsecond=0)
+
+
+def finite_vector(values: Sequence[float] | None) -> bool:
+    """校验向量各维度的取值均为有限数。"""
+    return values is not None and len(values) == EMBEDDING_DIM and all(math.isfinite(value) for value in values)

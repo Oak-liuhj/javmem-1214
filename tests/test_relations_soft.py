@@ -19,13 +19,13 @@ from test_relcheck import BANK, BROKER, NOTE, relation
 from test_write import checked_items, day_packet, deliver, dump, l3_fact, write
 
 from javmem.application.extraction.soft.find import find_cases
-from javmem.application.extraction.soft.judge import PROMPT_VERSION, SoftStore, case_key, render_case
+from javmem.application.extraction.soft.verdicts import PROMPT_VERSION, SoftStore, case_key, render_case
 from javmem.application.extraction.write import LedgerWriter
 from javmem.application.governance.decisions import export_decisions, import_decisions
 from javmem.application.governance.review import remind
 from javmem.domain.extraction.soft.cases import Case
 from javmem.domain.extraction.window import Window
-from javmem.infrastructure.models.claude import SoftSettings
+from javmem.infrastructure.models.soft_settings import SoftSettings
 from javmem.infrastructure.storage.ledger import connect_readonly, open_ledger, transaction
 from javmem.infrastructure.storage.vectors import VectorCache
 from javmem.interfaces.commands.cli import main

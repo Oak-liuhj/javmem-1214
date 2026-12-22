@@ -18,20 +18,6 @@ def overlaps(span: tuple[int, int], start: int, end: int) -> bool:
     return span[0] < end and start < span[1]
 
 
-def end_said(view: LedgerView, row: sqlite3.Row) -> tuple[int, str] | None:
-    """优先使用替代或纠正时间，其次使用最早明确结束的原话。"""
-    for column in ("superseded_at", "corrected_at"):
-        moment = said_epoch(row[column])
-        if moment is not None:
-            return moment, str(row[column])
-    found = view.conn.execute(
-        "SELECT said_from_epoch, said_from FROM relation_claims WHERE relation_id = ? AND state = 'ended'"
-        " ORDER BY said_from_epoch LIMIT 1",
-        (row["relation_id"],),
-    ).fetchone()
-    return None if found is None else (int(found[0]), str(found[1]))
-
-
 def _day_of(span: tuple[int, int], view: LedgerView) -> tuple[int, int]:
     """按那一天比（5.4）：比一天还细的时间换成它所在的那一天（服务配置的时区）。"""
     if span[1] - span[0] >= SECONDS_PER_DAY:
@@ -51,7 +37,7 @@ class RelationBounds:
 
 
 def relation_bounds(view: LedgerView, row: sqlite3.Row, whole_day: bool) -> RelationBounds:
-    """保留日期精度和未知边界，避免把推测日期当成精确时间。"""
+    """将关系起止时间和证据精度换算为查询区间。"""
     tz = view.settings.timezone
     start = period(row["valid_from"], tz)
     if start is None:  # 开始不知道：最早一处说法的时候一定已经开始了，再早说不准
@@ -69,7 +55,7 @@ def relation_bounds(view: LedgerView, row: sqlite3.Row, whole_day: bool) -> Rela
             "SELECT max(said_to_epoch) FROM relation_claims WHERE relation_id = ? AND state IN ('active', 'paused')",
             (row["relation_id"],),
         ).fetchone()[0]
-        ended = end_said(view, row)
+        ended = view.end_said(row)
         high = ended[0] if ended is not None else (said_epoch(row["as_of"]) or 0)
         low = min(int(last), high) if last is not None else high
         end = (low, max(high, low))

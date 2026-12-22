@@ -21,10 +21,9 @@ import re
 import unicodedata
 from collections.abc import Iterable, Mapping
 
-from javmem.shared.runtime.timeutil import MAX_DAY, MAX_MONTH
-
-_MIN_CODE_DIGITS = 3
-
+MAX_DAY = 31
+MAX_MONTH = 12
+MIN_CODE_DIGITS = 3
 
 DATE, CODE, AMOUNT = "日子", "编号", "金额"
 KINDS = (DATE, CODE, AMOUNT)
@@ -117,7 +116,7 @@ def spans(text: str) -> list[tuple[int, int, str, str]]:
                 found.append((match.start(), match.end(), DATE, value))
     for match in _CODE.finditer(text):
         code = match.group(1)
-        if sum(ch.isdigit() for ch in code) >= _MIN_CODE_DIGITS:
+        if sum(ch.isdigit() for ch in code) >= MIN_CODE_DIGITS:
             found.append((match.start(), match.end(), CODE, code.upper()))
     for pattern in (_AMOUNT_UNIT, _AMOUNT_CURRENCY):
         for match in pattern.finditer(text):

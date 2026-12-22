@@ -1,4 +1,4 @@
-"""schedule.yaml：部署的人写的按时跑的单子，`javmem schedule install` 读它（规矩见 `javmem.interfaces.operations.schedule_cli` 开头）。
+"""schedule.yaml：部署的人写的按时跑的单子，`javmem schedule install` 读它（规矩见 `javmem.schedule.cli` 开头）。
 
 读出来的是一份 Plan：启动脚本、任务计划程序里的文件夹、库、每一条任务（叫什么、什么时候、跑哪一行 javmem 命令、时限）。
 写错一个字、多了一个不认识的名字、少了要写的，都报设置错误（ConfigError），一个都不装。钱的数（一轮的 budget）没有默认值。
@@ -30,7 +30,7 @@ from javmem.shared.runtime.yamlio import load_yaml
 FORMAT = "javmem-schedule/1"
 DEFAULT_FOLDER = "\\javmem\\"
 DEFAULT_KEEP_DAYS = 180
-TASK_NAMES = ("round", "remind", "patrol", "backup", "versions", "graph-up")
+TASK_NAMES = ("round", "remind", "patrol", "backup", "versions", "graph-up", "query-service")
 WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
 WEEKDAY_TEXT = dict(zip(WEEKDAYS, ("一", "二", "三", "四", "五", "六", "日"), strict=True))
 LOGON = "logon"
@@ -47,6 +47,7 @@ _KEYS: dict[str, frozenset[str]] = {
     "backup": frozenset({"at", "to", "push", "wait_seconds", "timeout_minutes"}),
     "versions": frozenset({"at", "weekly", "only", "timeout_minutes"}),
     "graph-up": frozenset({"at", "compose", "docker_desktop", "wait_minutes", "delay_minutes", "timeout_minutes"}),
+    "query-service": frozenset({"at", "delay_minutes"}),
 }
 DESCRIBE = {
     "round": "一轮：前面的程序、收件、抽取（每回封顶）、写账、同步主图",
@@ -55,6 +56,7 @@ DESCRIBE = {
     "backup": "备份（拷一份、推到异地）",
     "versions": "查模型、版本、探针有没有变",
     "graph-up": "登录时等 Docker 起来、起主图",
+    "query-service": "登录时起常驻查询程序（一直开着，不限时；每 15 分钟看一回，没在跑的再起）",
 }
 SECRET_WORDS = ("key", "password", "secret", "token")  # yaml 里不收这样的名字：密钥不进单子、不进命令行
 BUSY_RETRY_MINUTES = 60.0  # 一轮、备份撞不上对方（单子里只有一条）时，忙了再试的时间
@@ -82,7 +84,7 @@ class Task:
     name: str
     triggers: tuple[Trigger, ...]
     command: tuple[str, ...]  # javmem 后面的参数
-    timeout_minutes: float  # 一回最多跑多久（到了连子进程一起停）
+    timeout_minutes: float  # 一回最多跑多久（到了连子进程一起停）；0 是不限时（常驻查询程序）
     json_out: bool = False  # 标准输出存成 JSON（巡检）
     busy_retry_minutes: float = 0.0  # 忙（退出码 3）的话开始以后这么久里隔一会儿再试；一共最多它加 timeout_minutes
 
@@ -258,6 +260,10 @@ def _task(name: str, entry: object, library: str) -> Task:
         if not isinstance(only, str) or not re.fullmatch(r"[a-z]+(,[a-z]+)*", only):
             raise ConfigError("tasks.versions.only 要写成 probes,served,models 这样")
         command, timeout = ("versions", "--check", "--only", only), 60.0
+    elif name == "query-service":  # 常驻查询程序（F2）：只在登录时起，一直开着
+        if triggers != (Trigger(LOGON, delay_minutes=triggers[0].delay_minutes),):
+            raise ConfigError("tasks.query-service 只给登录时跑的（at: logon）：它一直开着")
+        command, timeout = ("query-service",), 0.0
     else:  # graph-up
         if "compose" not in entry:
             raise ConfigError("tasks.graph-up.compose 要写（主图的 compose 文件）")
@@ -320,6 +326,8 @@ def parse_plan(text: str, *, source: Path | None = None) -> Plan:
         raise ConfigError(f"tasks 里有不认识的任务：{'、'.join(unknown)}（认得的：{'、'.join(TASK_NAMES)}）")
     if library != "prod" and "graph-up" in tasks_raw:
         raise ConfigError("graph-up 只给正式库的图：测试库的图由回归、删除演练照锁文件起停，不交给登录时起")
+    if library != "prod" and "query-service" in tasks_raw:
+        raise ConfigError("query-service 只给正式库：Bot 查的是正式库")
     tasks = _busy_retry(tuple(_task(name, tasks_raw[name], library) for name in TASK_NAMES if name in tasks_raw))
     digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
     return Plan(launcher, folder, library, keep_days, tasks, digest, source)
@@ -404,4 +412,7 @@ tasks:
     compose: 'Q:\\javmem\\app\\deploy\\graph-neo4j\\compose.yaml'
     # docker_desktop: 'Q:\\Programs\\Docker\\Docker Desktop.exe'   # Docker 没起来就打开它
     wait_minutes: 10
+  query-service:               # 登录时起常驻查询程序（一直开着，Bot 查一句约 0.4 秒；没开着照旧走老路）
+    at: logon
+    delay_minutes: 2
 """

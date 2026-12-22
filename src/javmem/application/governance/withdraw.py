@@ -46,21 +46,31 @@ from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
-from typing import Any, TypedDict
+from types import ModuleType
+from typing import TypedDict
 
-from javmem.application.extraction import prer
+from javmem import extra_missing
 from javmem.application.extraction.samecheck import forget_judgments
-from javmem.application.extraction.write import LedgerWriter
-from javmem.application.intake.intake import RECOVERED, intake_lock, reconcile_library
-from javmem.domain.extraction.normalize import WITHDRAWN, normal_text, normalize, quote_body
+from javmem.application.extraction.write import LedgerWriter, WriteBusy, WriteLock, admin_ledger
+from javmem.application.governance import repeats
+from javmem.application.intake.intake import RECOVERED, add_warning, intake_lock, reconcile_library
+from javmem.application.operations.versions import open_readonly
+from javmem.domain.extraction.normalize import (
+    WITHDRAWN,
+    MailNotInstalled,
+    mail_half_installed,
+    normal_text,
+    normalize,
+    quote_body,
+    withdrawn_quote,
+)
 from javmem.domain.governance import correct
 from javmem.domain.intake.packet import Packet, Rejected, parse_packet
 from javmem.domain.intake.sentences import MAIL_WIDE_FIELDS
 from javmem.infrastructure.storage.ledger import connect_readonly, open_ledger, transaction
-from javmem.infrastructure.storage.raw_index import covered, mark_withdrawn, sentence_hash
+from javmem.infrastructure.storage.raw_index import MOVED_CAUSE, covered, mark_withdrawn, sentence_hash, withdrawn_lines
 from javmem.infrastructure.storage.store import ResultStore
 from javmem.infrastructure.storage.vectors import VECTOR_FILE, VectorCache
-from javmem.infrastructure.storage.write_lock import WriteBusy, WriteLock
 from javmem.shared.runtime.config import ConfigError, Library, Settings
 from javmem.shared.runtime.timeutil import iso
 
@@ -68,6 +78,109 @@ MIN_COPY_CHARS = 8  # 别的包里的引用、一字不差的句子，这么长�
 RECORDS_SCHEMA = "javmem-withdrawals/1"
 ON_SPOT_REASON = f"L5:{correct.ON_SPOT}"  # 隔离表里 R05 从关系证据里去掉的 Bot 那句（J4.6，见 _left_out）
 _TRAILING = " \u3000。．.!！?？;；"  # 比引用时去掉的结尾标点
+
+
+SIDE_KIND = "witness_mismatch"  # 第二证人的待确认：只有支线写（javmem.side.witness.KIND，测试钉着一样）
+
+
+def side_half() -> ModuleType | None:
+    """支线撤回、彻底删除以后扫一遍的实现。优先使用当前分层路径，兼容旧的额外包路径。"""
+    try:
+        from javmem.application.comparison import hook
+    except ModuleNotFoundError as error:
+        if not extra_missing(error, "javmem.application.comparison"):
+            raise
+        try:
+            import javmem.side.hook as legacy_hook
+
+            return legacy_hook
+        except ModuleNotFoundError as legacy_error:
+            if extra_missing(legacy_error, "javmem.side", "javmem.side.hook"):
+                return None
+            raise
+    return hook
+
+
+SIDE_SHELL_META = frozenset(
+    {"schema", "library"}
+)  # 支线的库刚建好时 meta 里就有的两行（javmem.side.store，测试钉着一样）
+
+
+def side_empty(path: Path) -> bool:
+    """支线的库（side.db）是不是空壳，不算用过支线。空壳要正面认出来，认不出来的一律当用过、照停（撤回、彻底删除宁可多停）：
+    - 刚建好、什么都没跑过的：meta 里正好是刚建好的那两行，别的表一行没有。敲一句只看的 `javmem side status` 就会留下这样一个；
+    - 0 字节、旁边的 -wal、-journal 也没东西的。有东西的不打开（一打开 SQLite 会把 -wal 删掉），当用过；旁边有没收尾的
+      -journal 的也是。
+    只读，旁边不留东西。"""
+    try:
+        path = path.resolve()  # 软链接的：-wal、-journal 在真文件旁边
+        if not path.is_file():
+            return False
+        logs = {
+            suffix: log.stat().st_size if (log := path.with_name(path.name + suffix)).exists() else 0
+            for suffix in ("-wal", "-journal")
+        }
+        if path.stat().st_size == 0:
+            return not any(logs.values())
+        if logs["-journal"]:
+            return False
+        conn = open_readonly(path)
+    except (OSError, RuntimeError, sqlite3.Error):
+        return False
+    try:
+        tables = {
+            str(row[0])
+            for row in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'"
+            )
+        }
+        if "meta" not in tables or {str(row[0]) for row in conn.execute("SELECT key FROM meta")} != SIDE_SHELL_META:
+            return False
+        for table in tables - {"meta"}:
+            name = table.replace('"', '""')
+            if conn.execute(f'SELECT 1 FROM "{name}" LIMIT 1').fetchone() is not None:
+                return False
+        return True
+    except (OSError, sqlite3.Error):
+        return False
+    finally:
+        conn.close()
+
+
+def side_used(data_dir: Path, library: str, ledger: Path) -> str | None:
+    """这个库用过支线没有（只读，不 import 支线）：数据目录里有支线的库（side/<库>/side.db，javmem.side.store.side_dir；
+    空壳不算，见 side_empty），或者账本里有第二证人的待确认。用过说是哪一样，没用过是 None（正式库两样都没有）。"""
+    side_db = data_dir / "side" / library / "side.db"
+    if side_db.exists() and not side_empty(side_db):
+        return "数据目录里有支线的库"
+    if not ledger.exists():
+        return None
+    try:
+        conn = connect_readonly(ledger)
+    except sqlite3.Error:
+        return None
+    try:
+        row = conn.execute("SELECT 1 FROM review_queue WHERE kind = ? LIMIT 1", (SIDE_KIND,)).fetchone()
+    except sqlite3.Error:
+        row = None
+    finally:
+        conn.close()
+    return None if row is None else "账本里有第二证人的待确认"
+
+
+def require_side(settings: Settings, library: str) -> ModuleType | None:
+    """撤回、彻底删除一开头叫。接上了支线那一半：回它（做完以后照旧扫一遍，没用过支线的库它什么都不做）。没接上、这个库又
+    用过支线：报配置错误，什么都没动（做完以后支线那边清不了，撤回了的原文会留在支线的库里）。没接上、也没用过：回 None。"""
+    hook = side_half()
+    if hook is not None:
+        return hook
+    why = side_used(settings.require_data_dir(), library, settings.library(library).db_path)
+    if why is not None:
+        raise ConfigError(
+            f"{library} 库用过支线（{why}）；支线在额外那一份里，这里没装：撤回、彻底删除以后支线那边清不了，"
+            "什么都没动；到装了它的环境里跑"
+        )
+    return None
 
 
 class WithdrawError(Exception):
@@ -107,6 +220,12 @@ class WithdrawReport:
     # 问答日志里删了几行（D243 ③）；这个数据目录没有问答日志（没配、也没记过一笔）的是 None，报告里也不写这一栏
     query_log_deleted: int | None = None
     query_log_problems: list[str] = field(default_factory=list)  # 没清成的问答日志（哪一本、为什么）；没有的不写这一栏
+    # 点名共享（H3.4）：原条撤回了、跟着撤回的共享小包（也在 packets 里）；没有的不写这一栏
+    shares: list[str] = field(default_factory=list)
+    lapsed: list[int] = field(default_factory=list)  # 要改的那句撤回了、现在不算的软变化判定（D344）：待确认的编号
+    # 明说才放（D387 ①，复审第 4 条）：撤回的是放出去的那几句里面原话（读回、确认）所在的包、句子，外面那份照旧在群里（独立的
+    # 一份）：每条一行，带撤的命令；没有的不写这一栏
+    outward: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, object]:
         return _without_unset(asdict(self))
@@ -131,6 +250,9 @@ class PurgeReport:
     incomplete: list[str] = field(default_factory=list)  # 没整理完的库（有查询正读着），删掉的内容可能还在空页、日志里
     query_log_deleted: int | None = None  # 同 WithdrawReport
     query_log_problems: list[str] = field(default_factory=list)
+    shares: list[str] = field(default_factory=list)  # 点名共享（H3.4）：跟着彻底删除的共享小包；没有的不写这一栏
+    # 明说才放（D387 ①，复审第 4 条）：还放在群里的（带撤的命令）、还没放出去跟着取消了的，每条一行；没有的不写这一栏
+    outward: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, object]:
         return _without_unset(asdict(self))
@@ -142,6 +264,9 @@ def _without_unset(found: dict[str, object]) -> dict[str, object]:
         found.pop("query_log_deleted", None)
     if not found.get("query_log_problems"):
         found.pop("query_log_problems", None)
+    for name in ("shares", "lapsed", "outward"):  # 没有跟着撤回的共享小包、不算了的判定、还放着的放出：和以前一字不差
+        if not found.get(name):
+            found.pop(name, None)
     return found
 
 
@@ -151,6 +276,9 @@ class UndoReport:
     resend: list[str] = field(default_factory=list)  # 其中这本账里没有包登记的（整本重建时导进来的）：要再投一次原包
 
 
+FOLLOWERS_UNMARKED = "followers_unmarked"  # 巡检警告：新来的那一版里复述、引用撤回内容的句子没标上（邮件那一半没装）
+
+
 @dataclass
 class _Plan:
     packets: list[tuple[str, int]] = field(default_factory=list)  # (包号, 现行版本)
@@ -158,7 +286,9 @@ class _Plan:
     facts: list[str] = field(default_factory=list)
     fact_sentences: list[str] = field(default_factory=list)  # 点名的事实在现行版本里的证据句
     reassert: list[str] = field(default_factory=list)  # 点名的、早就撤回了的句子：记录改成“点名撤回的”
+    moved: list[str] = field(default_factory=list)  # 挪了格撤下来的句子（cause 记 MOVED_CAUSE，不算点名撤回）
     recorded: list[str] = field(default_factory=list)  # 撤回记录里早就有、原文还没标的句子（导进来的）：只标原文
+    everything: bool = False  # 带着导进来的撤回记录（--import），或者一个都没点名（接着清）：Bot 又说了的整个认一遍
 
 
 # ---------- 锁和目录 ----------
@@ -191,11 +321,19 @@ def withdraw(
     store_dir: Path | None = None,
     vectors_dir: Path | None = None,
     records: Mapping[str, object] | None = None,
+    refuse_mail_records: bool = False,
+    moved: Sequence[str] = (),
 ) -> WithdrawReport:
     """撤回点名的包、事实、原文句。点名的有一个不在库里，抛 WithdrawError，什么都不动。
 
+    moved（隔轮撤回给，D496、D500）：删了、挪了格的那条在旧包里、主人这一批别处还说着的那几句（批注跨来源挪了格，新格还说着；删了
+    重写，新写的还说着）。照原文句撤，撤回记录的 cause 记 MOVED_CAUSE：不算点名
+    撤回（不挡 Bot 以后原样复述），别的包里引用它的行不跟着标。早就单条撤回了的不动；包整包撤回着的也记上，以后解除整包撤回它不回来。
+
     一个都没点名（都是空的）：只清一遍（结果库、向量缓存、跟着标的引用），撤回中途断了这样接着清。
-    records 是 export_records 导出的撤回记录：先记进账本，再撤回这个库里已经有的那些包和句子。
+    records 是 export_records 导出的撤回记录：先记进账本，再撤回这个库里已经有的那些包和句子。refuse_mail_records（命令行的
+    --import 给）：只装 src、记录里有这本账里邮件包的单句时先拒，什么都不动（和点名按句撤回一样，审阅减肥块 3 低 3）；恢复核对
+    照旧导（演练不能拒）。
     """
     library = settings.library(library_name)
     store_dir, vectors_dir = default_dirs(settings, store_dir, vectors_dir)
@@ -205,12 +343,20 @@ def withdraw(
         try:
             report.recovered = reconcile_library(settings, library, conn).count(RECOVERED)
             now = iso(settings.now())
+            if records is not None and refuse_mail_records and not mail_half_installed():
+                mails = _mail_packets_in_records(conn, records)
+                if mails:
+                    raise WithdrawError(
+                        f"撤回记录里有邮件包里的单句（{'、'.join(mails)}），这台没装邮件那一半（额外那一份），找不了复述和引用，"
+                        "什么都没动：到两半都装的地方导"
+                    )
             if records is not None:
                 _import_records(conn, records, now, library_name)
             # 撤回记录里有、这本账里还没撤回的（刚导进来的，或者导进来以后中途断了的）：接着撤回
             pending, recorded = _pending_records(conn)
-            plan = _resolve(conn, [*packets, *pending], facts, sentences, report)
+            plan = _resolve(conn, [*packets, *pending], facts, sentences, report, moved)
             plan.recorded = [sentence_id for sentence_id in recorded if sentence_id not in plan.sentences]
+            plan.everything = records is not None or not (packets or facts or sentences or moved)
             report.facts_before, report.claims_before = _count(conn, "facts"), _count(conn, "fact_claims")
             with transaction(conn):
                 _apply(conn, settings, plan, now, report)
@@ -220,9 +366,13 @@ def withdraw(
             report.facts_after, report.claims_after = _count(conn, "facts"), _count(conn, "fact_claims")
         finally:
             conn.close()
-        report.vectors_deleted = _clean_vectors(settings, vectors_dir)
+        report.vectors_deleted = clean_vectors(settings, vectors_dir)
         # 问答日志最后清（D243 修补）：清不成只记下来，前面账本、结果库、向量这几步不受它连累
         report.query_log_deleted, report.query_log_problems = _clean_query_log(settings, library_name, *log_targets)
+    # 明说才放（D387 ①，复审第 4 条）：里面原话撤回了，外面那份照旧在群里（独立的一份）：说一声，带上撤的命令。锁放了以后只读
+    from javmem.application.governance.outward import still_out
+
+    report.outward = still_out(settings, library_name, packets=report.packets, sentences=report.sentences)
     return report
 
 
@@ -236,9 +386,17 @@ def _resolve(
     facts: Sequence[str],
     sentences: Sequence[str],
     report: WithdrawReport,
+    moved: Sequence[str] = (),
 ) -> _Plan:
     plan = _Plan()
     unknown: list[str] = []
+    for sentence_id in dict.fromkeys(moved):  # 挪了格撤下来的：早就单条撤回了的不动，记录照旧
+        row = _raw_row(conn, sentence_id)
+        if row is None:
+            unknown.append(sentence_id)
+        elif row["withdrawn_at"] is None and sentence_id not in sentences:
+            # 包整包撤回着的也记上（跟点名撤回的那条 reassert 一样）：不然以后解除整包撤回，挪走了的那句又回到旧格（D482 第十五节第 4 条）
+            plan.moved.append(sentence_id)
     for packet_id in dict.fromkeys(packets):
         row = conn.execute(
             "SELECT revision, withdrawn_at FROM packets WHERE packet_id = ? AND state = 'current'", (packet_id,)
@@ -295,7 +453,47 @@ def _resolve(
         raise WithdrawError(
             f"库里没有这些：{'、'.join(unknown)}（撤回中途断了的话，不写目标再跑一次 javmem withdraw 就接着清）"
         )
+    mails = (
+        _mail_packets(conn, [*plan.sentences, *plan.reassert, *plan.fact_sentences, *plan.moved])
+        if not mail_half_installed()
+        else []
+    )
+    if mails:  # 只装正式库那份（审阅减肥块 2 中 2）：按句、按事实撤回要照邮件那一半找复述、引用，做一半不如不做
+        raise WithdrawError(
+            f"点名的句子在邮件包里（{'、'.join(mails)}），这台没装邮件那一半（额外那一份），按句、按事实撤回找不了复述和引用，"
+            "什么都没动：整包撤回（--packet），或者到两半都装的地方撤"
+        )
     return plan
+
+
+def _mail_packets_in_records(conn: sqlite3.Connection, records: Mapping[str, object]) -> list[str]:
+    """撤回记录里的单句落在这本账里哪几个现行的邮件包里。照包号认，不看 message_id（审阅减肥块 4 低 4）：迁移 0011 以前在两半
+    都装的地方撤的邮件单句，导出来 message_id 是空的；更老的导出没有这一栏。"""
+    sentences = records.get("sentences")
+    items = sentences if isinstance(sentences, list) else []
+    wanted = {str(item.get("packet_id")) for item in items if isinstance(item, Mapping) and item.get("packet_id")}
+    found = []
+    for packet_id in sorted(wanted):
+        row = conn.execute(
+            "SELECT 1 FROM packets WHERE packet_id = ? AND state = 'current' AND channel = 'email'", (packet_id,)
+        ).fetchone()
+        if row is not None:
+            found.append(packet_id)
+    return found
+
+
+def _mail_packets(conn: sqlite3.Connection, sentence_ids: Sequence[str]) -> list[str]:
+    """这几句里在邮件包（channel 是 email）里的，它们的包号。"""
+    found: set[str] = set()
+    for sentence_id in dict.fromkeys(sentence_ids):
+        row = conn.execute(
+            "SELECT p.packet_id FROM raw_sentences AS s JOIN packets AS p ON p.packet_id = s.packet_id AND p.revision = s.revision"
+            " WHERE s.sentence_id = ? AND p.channel = 'email'",
+            (sentence_id,),
+        ).fetchone()
+        if row is not None:
+            found.add(str(row[0]))
+    return sorted(found)
 
 
 def _left_out(conn: sqlite3.Connection, relation_id: str) -> list[dict[str, object]]:
@@ -334,6 +532,7 @@ def _apply(conn: sqlite3.Connection, settings: Settings, plan: _Plan, now: str, 
     writer = LedgerWriter(conn, extracted_by="", embedding_model="", register=False)
     requeue: set[str] = set()
     changed: set[str] = set()  # 内容少了的包：拿它当上文的后一包也要重抽
+    because = repeats.withdraw_items(conn, plan.facts, now)  # 趁事实还在，记下点名撤回的是哪几条（D354）
 
     # 和撤回的包在同一个窗口里写过说法的包（邮件往来串一起写过）：窗口少了内容，要重抽。没有 L3 结果库也认得出
     requeue |= _window_mates(conn, packets={packet_id for packet_id, _ in plan.packets})
@@ -377,6 +576,8 @@ def _apply(conn: sqlite3.Connection, settings: Settings, plan: _Plan, now: str, 
     marked: list[str] = []
     for sentence_id in base:
         marked += mark_withdrawn(conn, sentence_id, now)
+    for sentence_id in plan.moved:  # 挪了格撤下来的：cause 记 MOVED_CAUSE，不算点名撤回（D496）
+        marked += mark_withdrawn(conn, sentence_id, now, cause=MOVED_CAUSE)
     for sentence_id in plan.recorded:  # 记录（连同它的 cause）早就有了：只标原文
         cursor = conn.execute(
             "UPDATE raw_sentences SET withdrawn_at = ? WHERE sentence_id = ? AND withdrawn_at IS NULL",
@@ -386,7 +587,18 @@ def _apply(conn: sqlite3.Connection, settings: Settings, plan: _Plan, now: str, 
             marked.append(sentence_id)
     if marked:
         marked += _mark_followers(conn, settings, {sentence_id.split("#", 1)[0] for sentence_id in marked}, now, report)
-    marked += _mark_quotes(conn, now)
+    marked += _followers_left_over(conn, settings, now, report)
+    marked += mark_quotes(conn, now)
+    repeats.remember(
+        conn, repeats.bot_names(settings), because
+    )  # 趁原文句还在，记下指纹：以后到的包里 Bot 又说的认得出
+    if (
+        plan.everything
+    ):  # 记录是导进来的，或者上一回断在半路：这本账里早就有的包，Bot 后来又说的那些也补上挡住（平常收件时挡，D343）
+        more, again = settle_all(conn, settings, now, report)
+        marked += more
+        requeue |= again
+        writer.check_withdrawn_items(now)  # 点名撤回过的事实，这本账里还有说法撑着的（D354）
     report.sentences = sorted(set(marked))
     rows = [_raw_row(conn, sentence_id) for sentence_id in report.sentences]
     proofs = [(row["sentence_id"], row["packet_id"], int(row["revision"])) for row in rows if row is not None]
@@ -406,6 +618,8 @@ def _apply(conn: sqlite3.Connection, settings: Settings, plan: _Plan, now: str, 
 
     for fact_id in plan.facts:  # 点名的那条：证据句都撤回了，说法没了已经删了；冻结的也删，是主人点名的
         writer.delete_fact(fact_id)
+    if plan.facts:  # 账上还有一字不差的另一条（模型换了个属性写，编号不一样）：也是它，一起挪走
+        writer.check_withdrawn_items(now, plan.facts)
     report.facts = [
         fact_id
         for fact_id in plan.facts
@@ -416,8 +630,13 @@ def _apply(conn: sqlite3.Connection, settings: Settings, plan: _Plan, now: str, 
         is None
     ]
     report.hidden = writer.hide_withdrawn(now)
+    # 点名共享（H3.4）：原条的证据都撤回了，共享出去的那条的小包跟着撤回（藏起来、进待确认）。照撤回的包算，后面清结果库、
+    # 向量、问答日志、同步主图都带着它
+    report.shares = writer.follow_shares(now)
+    report.packets += report.shares
     writer.drop_dead_ambiguities()
     requeue |= writer.realign_after_withdrawal()
+    report.lapsed = sorted(set(writer.lapsed))
     if changed:
         requeue |= {
             row[0]
@@ -507,34 +726,43 @@ def _whole_mails(conn: sqlite3.Connection, sentence_ids: list[str]) -> tuple[lis
 
 
 def _followers_in(conn: sqlite3.Connection, packet: Packet, now: str) -> list[str]:
-    """一个包里，撤回了的句子的复述、引用它的行（L1 认的那些）也标上撤回，一直标到没有新的。"""
+    """一个包里，撤回了的句子的复述、引用它的行（L1 认的那些）也标上撤回，一直标到没有新的。原因照它跟的那一句写：跟着主人点名的是点名的，
+    跟着别的（Bot 又说了一遍挡下的，D343）写同一个原因，那一句放回来时一起放回来；后一种不带走附件，附件是新的。"""
     packet_id = packet.header.packet_id
     marked: list[str] = []
     for _ in range(5):  # 复述的复述、引用复述的行；几轮就到头了
-        withdrawn = {
-            found["sentence_id"]
-            for found in conn.execute(
-                "SELECT sentence_id FROM raw_sentences WHERE packet_id = ? AND withdrawn_at IS NOT NULL", (packet_id,)
-            )
-        }
+        withdrawn = withdrawn_lines(conn, packet_id)
         if not withdrawn:
             break
-        more = [
-            line.sentence_id
-            for unit in normalize(packet, withdrawn=withdrawn).units
-            for line in unit.lines
-            if line.kind == WITHDRAWN and line.sentence_id not in withdrawn
-        ]
+        more: dict[str, str | None] = {}
+        named = {one for one, cause in withdrawn.items() if cause is None}
+        for cause in (
+            None,
+            *sorted({cause for cause in withdrawn.values() if cause is not None}),
+        ):  # 两样都跟着的算点名的
+            mine = {one: why for one, why in withdrawn.items() if one in named or why == cause}
+            if not mine:
+                continue
+            for line in (line for unit in normalize(packet, withdrawn=mine).units for line in unit.lines):
+                if line.kind == WITHDRAWN and line.sentence_id not in withdrawn:
+                    more.setdefault(line.sentence_id, cause)
         if not more:
             break
-        for sentence_id in more:
-            marked += mark_withdrawn(conn, sentence_id, now)
+        for sentence_id, cause in more.items():
+            marked += mark_withdrawn(conn, sentence_id, now, cause=cause)
     return marked
 
 
 def _mark_followers(
-    conn: sqlite3.Connection, settings: Settings, packet_ids: Iterable[str], now: str, report: WithdrawReport
+    conn: sqlite3.Connection,
+    settings: Settings,
+    packet_ids: Iterable[str],
+    now: str,
+    report: WithdrawReport,
+    failed: list[str] | None = None,
 ) -> list[str]:
+    """这几包里复述、引用撤回内容的句子标上撤回，回标了的。归档读不了、没装邮件那一半的包跳过，记一条问题；给了 failed 的，
+    这几包的包号也记进去（_followers_left_over 照它认哪几包没找成，审阅减肥块 5 低 3）。"""
     data_dir = settings.require_data_dir()
     marked: list[str] = []
     for packet_id in sorted(packet_ids):
@@ -547,24 +775,56 @@ def _mark_followers(
             packet = parse_packet((data_dir / row["archive_path"]).read_bytes(), filename=f"{packet_id}.md")
         except (OSError, Rejected):
             report.problems.append(f"{packet_id}：归档读不了，没找复述和引用")
+            if failed is not None:
+                failed.append(packet_id)
             continue
-        marked += _followers_in(conn, packet, now)
+        try:
+            marked += _followers_in(conn, packet, now)
+        except MailNotInstalled as missing:  # 正式库不装邮件那一半，也没有邮件包；真碰上了照上面一样记一条
+            report.problems.append(f"{packet_id}：{missing}，没找复述和引用")
+            if failed is not None:
+                failed.append(packet_id)
     return marked
 
 
-def _quote_key(text: str) -> str:
+def _followers_left_over(conn: sqlite3.Connection, settings: Settings, now: str, report: WithdrawReport) -> list[str]:
+    """只装 src 收件时没找成复述、引用的那几版（巡检警告 followers_unmarked 还开着的，审阅减肥块 3 低 2）：接上了邮件那一半的
+    地方，随便哪一回撤回（不写目标也行）补上，标完把警告关掉。还是没装就不动，警告照旧开着；这一包没找成的（归档读不了），
+    警告也留着。"""
+    if not mail_half_installed():
+        return []
+    rows = conn.execute(
+        "SELECT DISTINCT w.packet_id FROM patrol_warnings AS w JOIN packets AS p ON p.packet_id = w.packet_id"
+        " AND p.revision = w.revision AND p.state = 'current' WHERE w.kind = ? AND w.resolved_at IS NULL ORDER BY w.packet_id",
+        (FOLLOWERS_UNMARKED,),
+    ).fetchall()
+    marked: list[str] = []
+    for row in rows:
+        failed: list[str] = []
+        marked += _mark_followers(conn, settings, [row["packet_id"]], now, report, failed)
+        if failed:  # 归档读不了这类，这一包没找成：警告留着，下回再补（审阅减肥块 4 低 1、块 5 低 3）
+            continue
+        conn.execute(
+            "UPDATE patrol_warnings SET resolved_at = ? WHERE kind = ? AND packet_id = ? AND resolved_at IS NULL",
+            (now, FOLLOWERS_UNMARKED, row["packet_id"]),
+        )
+    return marked
+
+
+def quote_key(text: str) -> str:
     """比引用用的写法：压空白，去掉结尾的句末标点（“…ship on Nov 15.”和引用里的“…ship on Nov 15”是一句）。"""
     return normal_text(text).rstrip(_TRAILING)
 
 
-def _key_hash(key: str) -> str:
+def key_hash(key: str) -> str:
+    """用稳定摘要关联撤回记录与原文。"""
     return hashlib.sha256(f"javmem-withdrawn-text\n{key}".encode("utf-8")).hexdigest()
 
 
 def withdrawn_text_hash(key: str) -> str:
     """撤回了的话的指纹（withdrawn_texts.key_hash），key 是比引用用的写法。取包时拿它挡住撤回了的话：只在引用里
     看到过的话不能是撤回了的（D101）。"""
-    return _key_hash(key)
+    return key_hash(key)
 
 
 def _remember_texts(conn: sqlite3.Connection, texts: Mapping[str, str | None], now: str) -> None:
@@ -572,7 +832,7 @@ def _remember_texts(conn: sqlite3.Connection, texts: Mapping[str, str | None], n
     conn.executemany(
         "INSERT INTO withdrawn_texts (key_hash, cause, withdrawn_at) VALUES (?, ?, ?)"
         " ON CONFLICT (key_hash) DO UPDATE SET cause = CASE WHEN excluded.cause IS NULL THEN NULL ELSE cause END",
-        [(_key_hash(key), cause, now) for key, cause in texts.items()],
+        [(key_hash(key), cause, now) for key, cause in texts.items()],
     )
 
 
@@ -580,28 +840,51 @@ def _remember_texts(conn: sqlite3.Connection, texts: Mapping[str, str | None], n
 # 都要找一遍（mark_on_arrival），原来一条 OR 用不上索引，整张原文索引从头扫，库越大越慢（邮件导入报告第 22 条）。
 # 第二段写 CROSS JOIN，先找撤回了的包、再按包号取句子，不然 SQLite 又会整张扫原文索引。第二段只要没单条撤回的，两段不重。
 _WITHDRAWN_ROWS = (
-    "SELECT s.id, s.packet_id, s.text, s.withdrawn_at, p.withdrawn_at AS packet_withdrawn FROM raw_sentences AS s"
+    "SELECT s.id, s.packet_id, s.text, s.withdrawn_at, p.withdrawn_at AS packet_withdrawn, s.speaker, s.message_id FROM raw_sentences AS s"
     " JOIN packets AS p ON p.packet_id = s.packet_id AND p.revision = s.revision"
     " WHERE s.withdrawn_at IS NOT NULL AND s.quoted = 0"
     " UNION ALL"
-    " SELECT s.id, s.packet_id, s.text, s.withdrawn_at, p.withdrawn_at FROM packets AS p"
+    " SELECT s.id, s.packet_id, s.text, s.withdrawn_at, p.withdrawn_at, s.speaker, s.message_id FROM packets AS p"
     " CROSS JOIN raw_sentences AS s ON s.packet_id = p.packet_id AND s.revision = p.revision"
     " WHERE p.withdrawn_at IS NOT NULL AND s.withdrawn_at IS NULL AND s.quoted = 0"
 )
 
 
-def _withdrawn_texts(conn: sqlite3.Connection) -> dict[str, str | None]:
+def _withdrawn_texts(conn: sqlite3.Connection) -> tuple[dict[str, str | None], dict[str, str | None]]:
     """撤回了的话（不算引用行），按比引用用的写法：写法 → 是因为撤回哪个包才算撤回的（单条撤回的是 None，
     两样都有的算单条）。按原文索引的先后（id）排，和以前整张扫的时候一样（以前的先后是 SQLite 没有统计表时给的，
-    javmem 不建统计表；现在自己排，有了统计表也不变）：同一句话记哪个包、截短了的引用对上哪一句，都看先后。"""
+    javmem 不建统计表；现在自己排，有了统计表也不变）：同一句话记哪个包、截短了的引用对上哪一句，都看先后。
+
+    因为别的包里撤回了才跟着标上的（Bot 又说了一遍挡下的、跟着它的复述，D343）照记录算到那个包头上，解除撤回那个包时一起放开。返回
+    (全部, 不算这一种的)：记下来的指纹只记真撤回过的话，它们不是。"""
     texts: dict[str, str | None] = {}
+    own: dict[str, str | None] = {}
+
+    def add(found: dict[str, str | None], text: str, cause: str | None) -> None:
+        found[text] = None if (text in found and found[text] is None) or cause is None else cause
+
+    caused: dict[str, dict[tuple[str, str], str]] = {}
+    for packet, mail, digest, why in conn.execute(
+        "SELECT packet_id, message_id, sentence_hash, cause FROM withdrawn_sentences WHERE cause IS NOT NULL"
+    ):
+        caused.setdefault(packet, {})[mail, digest] = why
     for row in sorted(conn.execute(_WITHDRAWN_ROWS), key=lambda found: found["id"]):
-        text = _quote_key(row["text"])
+        text = quote_key(row["text"])
         if len(text) < MIN_COPY_CHARS:
             continue
-        cause = row["packet_id"] if row["packet_withdrawn"] is not None and row["withdrawn_at"] is None else None
-        texts[text] = None if (text in texts and texts[text] is None) or cause is None else cause
-    return texts
+        why = None
+        if row["withdrawn_at"] is not None and row["packet_id"] in caused:
+            why = caused[row["packet_id"]].get((row["message_id"] or "", sentence_hash(row["speaker"], row["text"])))
+        if why == MOVED_CAUSE and row["packet_withdrawn"] is None:
+            continue  # 挪走撤的：主人这一批别处还说着（挪了格、删了重写），不算撤回了的话，别的包里引用它的行不跟着标（D496、D500）
+        if row["withdrawn_at"] is None or why is not None and row["packet_withdrawn"] is not None:
+            why = row["packet_id"]  # 整包撤回的
+        elif why is not None:
+            add(texts, text, why)
+            continue
+        add(texts, text, why)
+        add(own, text, why)
+    return texts, own
 
 
 def _quoted_cause(
@@ -616,12 +899,12 @@ def _quoted_cause(
         body, truncated = body[:-1], True
     elif body.endswith("..."):
         body, truncated = body[:-3], True
-    key = _quote_key(body)
+    key = quote_key(body)
     if len(key) < MIN_COPY_CHARS:
         return False, None
     if key in withdrawn:
         return True, withdrawn[key]
-    digest = _key_hash(key)
+    digest = key_hash(key)
     if digest in hashes:
         return True, hashes[digest]
     if truncated:
@@ -631,13 +914,13 @@ def _quoted_cause(
     return False, None
 
 
-def _mark_quotes(
+def mark_quotes(
     conn: sqlite3.Connection, now: str, *, packet_id: str | None = None, revision: int | None = None
 ) -> list[str]:
     """别的包里引用撤回内容的行也标上撤回：引用行只是旧话重说。packet_id 给了就只看这个包这一版（收件时）。
     因为撤回一个包才标上的，记下是哪个包，解除撤回那个包时一起解除。"""
-    withdrawn = _withdrawn_texts(conn)
-    _remember_texts(conn, withdrawn, now)
+    withdrawn, own = _withdrawn_texts(conn)
+    _remember_texts(conn, own, now)
     hashes = {row[0]: row[1] for row in conn.execute("SELECT key_hash, cause FROM withdrawn_texts")}
     if not withdrawn and not hashes:
         return []
@@ -684,10 +967,75 @@ def _mark_quotes(
     return marked
 
 
+def stale_quotes(conn: sqlite3.Connection) -> list[tuple[sqlite3.Row, str]]:
+    """跟着别的标上撤回的引用行（引用、正在当证据的引用行、回信的人插在引用里的话；现行的、没撤回的包里的），引的话现在哪儿都不撤回了的：
+    (那一行, cause)。放不放由调用方（repeats.quotes_back）。cause 是整包撤回着的那个包的不算：解除撤回那个包时照 cause 放（_release_followers）；
+    别的都算：点名撤回过的事实编号、关系的键（3c 跟着标上的原话、Bot 照事实的文字又说的那句），没整包撤回的包号（Bot 又说了主人点名撤回过的那句，
+    原因记的是原句所在的包，复审 review13 第 2 条）。引的话放回来的时候不一定在同一刻（那个包整包撤回着、别的包里同一句还撤着），所以放回来的、
+    解除撤回的、不带目标的撤回都来全量查一遍（复审 review11）。
+
+    判法和 mark_quotes 全量那一遍一样（复审 review13 第 1 条）：正在当证据的（quote_holders 里的、回信的人插在引用里的），不管是不是带 > 的
+    引用行，引的是撤回了的那句中间一段也算引着；不然这边标、那边放，每一回都来回改排队。
+
+    跟着同一包里撤着的那句标上的（L1 标它的规矩：那句里任何 4 个字以上的一截，normalize.withdrawn_quote），照 L1 的规矩再认一遍，那句还撤着
+    就不放（_quotes_own_withdrawn；0.13.0 发版前复审第 2 条：原来只照 _quoted_cause 的严规矩认，只引了一截的认不出，一触发就整本放回来）。"""
+    rows = conn.execute(
+        "SELECT s.sentence_id, s.packet_id, s.revision, s.speaker, s.text, coalesce(s.message_id, '') AS mail, s.quoted,"
+        " s.copy_role = 3 OR EXISTS (SELECT 1 FROM quote_holders AS h WHERE h.sentence_id = s.sentence_id AND h.revision = s.revision) AS holder"
+        " FROM raw_sentences AS s JOIN packets AS p ON p.packet_id = s.packet_id AND p.revision = s.revision"
+        " WHERE s.withdrawn_at IS NOT NULL AND p.state = 'current' AND p.withdrawn_at IS NULL"
+        " AND (s.quoted = 1 OR s.copy_role = 3 OR s.sentence_id IN (SELECT sentence_id FROM quote_holders))"
+        " ORDER BY s.id"
+    ).fetchall()
+    found: list[tuple[sqlite3.Row, str]] = []
+    for row in rows:
+        record = conn.execute(
+            "SELECT cause FROM withdrawn_sentences WHERE packet_id = ? AND message_id = ? AND sentence_hash = ?",
+            (row["packet_id"], row["mail"], sentence_hash(row["speaker"], row["text"])),
+        ).fetchone()
+        if (
+            record is not None
+            and record[0] is not None
+            and record[0] != MOVED_CAUSE
+            and conn.execute(
+                "SELECT 1 FROM withdrawn_packets WHERE packet_id = ?1 UNION ALL SELECT 1 FROM packets WHERE packet_id = ?1 AND withdrawn_at IS NOT NULL",
+                (record[0],),
+            ).fetchone()
+            is None
+        ):
+            found.append((row, str(record[0])))
+    if not found:
+        return []
+    withdrawn, _ = _withdrawn_texts(conn)
+    hashes = {row[0]: row[1] for row in conn.execute("SELECT key_hash, cause FROM withdrawn_texts")}
+    blob = "\n".join(withdrawn)
+    return [
+        (row, cause)
+        for row, cause in found
+        if not _quoted_cause(row["text"], withdrawn, hashes)[0]
+        and not (row["holder"] and _inside_withdrawn(row["text"], withdrawn, blob)[0])
+        and not _quotes_own_withdrawn(conn, row)
+    ]
+
+
+def _quotes_own_withdrawn(conn: sqlite3.Connection, row: sqlite3.Row) -> bool:
+    """这一行引的，是不是它自己包里（同一版）还撤着的一句（L1 标它时的规矩：normalize.withdrawn_quote，那句里任何 4 个字以上的一截，一样的、
+    截短了带 … 的都算）。只拿不是引用的那几句比：引用行之间不互相撑着，不然原话放回来以后，引了同一截的两行一直互相挡着。"""
+    texts = {
+        normal_text(str(text))
+        for (text,) in conn.execute(
+            "SELECT text FROM raw_sentences WHERE packet_id = ? AND revision = ? AND withdrawn_at IS NOT NULL AND quoted = 0"
+            " AND coalesce(copy_role, 0) != 3 AND sentence_id NOT IN (SELECT sentence_id FROM quote_holders)",
+            (row["packet_id"], row["revision"]),
+        )
+    }
+    return bool(texts) and withdrawn_quote(row["text"], texts)
+
+
 def _inside_withdrawn(text: str, withdrawn: Mapping[str, str | None], blob: str) -> tuple[bool, str | None]:
     """正在当证据的引用行（D101）是一句撤回了的话的一部分（引用时折了行），8 个字以上。原文彻底删除了的只有指纹，
     比不了（取包时按记下的 Message-ID、指纹挡）。blob 是撤回了的话用换行连起来的，先整个比一遍。"""
-    key = _quote_key(quote_body(text))
+    key = quote_key(quote_body(text))
     if len(key) < MIN_COPY_CHARS or key not in blob:
         return False, None
     for whole, cause in withdrawn.items():
@@ -696,15 +1044,50 @@ def _inside_withdrawn(text: str, withdrawn: Mapping[str, str | None], blob: str)
     return False, None
 
 
-def mark_on_arrival(conn: sqlite3.Connection, packet: Packet, now: str) -> list[str]:
-    """收件收尾的那个事务里（intake._finish 调）：新来的这一版里，复述、引用撤回内容的句子标上撤回。
+def mark_on_arrival(conn: sqlite3.Connection, packet: Packet, now: str, names: Collection[str] = ()) -> list[str]:
+    """收件收尾的那个事务里（intake._finish 调）：新来的这一版里，复述、引用撤回内容的句子标上撤回；Bot 又说了撤回过的话的
+    也挡住（javmem.application.governance.repeats，D343；names 是别的 Bot 的名字）；以前挡下的，那会儿这句话在这一包里还算数的，放回来。
 
     换版本时单条撤回的句子按指纹标上了，可新版本里新加的复述、引用指纹对不上；撤回以后才到的包里引用撤回的话也是。
     不标的话原文层查得到，抽取时也会当上文发给模型。
     """
-    marked = _followers_in(conn, packet, now)
-    marked += _mark_quotes(conn, now, packet_id=packet.header.packet_id, revision=packet.header.revision)
-    return marked
+    packet_id = packet.header.packet_id
+    settled = repeats.arrive(conn, now, names, packet_id)
+    try:
+        marked = _followers_in(conn, packet, now)
+    except (
+        MailNotInstalled
+    ):  # 只装正式库那份、来了带撤回句的邮件包新版（审阅减肥块 2 中 1）：照收，和别的没用上的包一样等着；标复述
+        marked = []  # 这一步做不了，记一条巡检警告，不让收件失败（不然归档换了、账本退回去，每一轮都卡在这里）
+        add_warning(conn, kind=FOLLOWERS_UNMARKED, now=now, packet_id=packet_id, revision=packet.header.revision)
+    marked += mark_quotes(conn, now, packet_id=packet_id, revision=packet.header.revision)
+    _requeue(conn, _given_back(conn, settled, now), now)
+    return settled.marked + marked
+
+
+def settle_all(
+    conn: sqlite3.Connection, settings: Settings, now: str, report: WithdrawReport
+) -> tuple[list[str], set[str]]:
+    """现行的包整个认一遍：Bot 又说了撤回过的话的挡住，不该挡了的放回来（javmem.application.governance.repeats）。返回 (标上的句子，连同跟着标的；要重抽的包)。"""
+    settled = repeats.settle(conn, now, repeats.bot_names(settings))
+    marked = settled.marked
+    if marked:
+        marked += _mark_followers(conn, settings, {sentence_id.split("#", 1)[0] for sentence_id in marked}, now, report)
+    return marked, _given_back(conn, settled, now) | repeats.quotes_back(
+        conn, now
+    )  # 不带目标的撤回：引用行全量查一遍（复审 review11）
+
+
+def _given_back(conn: sqlite3.Connection, settled: repeats.Settled, now: str) -> set[str]:
+    """放回了句子的包：引着别的撤回了的话的那几行再标上；别的包里引着放回来的那几句的引用行，引的话哪儿都不撤回了的，放回来（复审 review11）。
+    返回要改回排队的包。"""
+    for packet_id in sorted(settled.requeue):
+        row = conn.execute(
+            "SELECT revision FROM packets WHERE packet_id = ? AND state = 'current'", (packet_id,)
+        ).fetchone()
+        if row is not None:
+            mark_quotes(conn, now, packet_id=packet_id, revision=row[0])
+    return settled.requeue | (repeats.quotes_back(conn, now) if settled.requeue else set())
 
 
 def _copies_elsewhere(conn: sqlite3.Connection, sentence_ids: Sequence[str]) -> list[str]:
@@ -784,7 +1167,7 @@ def _caused_by_packets(conn: sqlite3.Connection) -> set[str]:
         "SELECT sentence_id, text FROM raw_sentences WHERE withdrawn_at IS NOT NULL AND quoted = 1"
     ).fetchall()
     if quoted_rows:
-        withdrawn = _withdrawn_texts(conn)
+        withdrawn, _own = _withdrawn_texts(conn)
         hashes = {row[0]: row[1] for row in conn.execute("SELECT key_hash, cause FROM withdrawn_texts")}
         for row in quoted_rows:
             quoted, cause = _quoted_cause(row["text"], withdrawn, hashes)
@@ -793,7 +1176,7 @@ def _caused_by_packets(conn: sqlite3.Connection) -> set[str]:
     return found
 
 
-def _withdrawn_in(conn: sqlite3.Connection) -> tuple[set[str], set[str], list[tuple[str, int, str]]]:
+def withdrawn_in(conn: sqlite3.Connection) -> tuple[set[str], set[str], list[tuple[str, int, str]]]:
     """这个库里撤回了的包号、撤回了的句子。L3 结果库按这些清，所以上一次没清完的，这一次也清掉。
 
     第三样：发件人那一句撤回了、结果库还没清过的信（masked_mails，D73 第 16 条）。这封信的每一句也算：撤回以前存的
@@ -826,9 +1209,9 @@ def _forget_in_store(conn: sqlite3.Connection, store: ResultStore, report: Withd
     往来串一起写的、标注用了从它学来的名字的、有跟着它标上撤回的引用行的）连别的包写的说法也删，下一次 extract、write
     照剩下的原文重抽回来。单条撤回带出来的窗口，别的说法留着等重抽（证据是别的句子）。"""
     report.store = True
-    packets, sentences, mails = _withdrawn_in(conn)
+    packets, sentences, mails = withdrawn_in(conn)
     # 放进去的现有关系：账本已经按剩下的内容改了名、删了别名，写着的名字、认出一头的别名对不上了的，用过它的窗口也算
-    stale = prer.stale_keys(conn, store)
+    stale = stale_keys(conn, store)
     found = store.doomed_windows(
         packets=packets,
         sentences=sentences,
@@ -848,11 +1231,8 @@ def _forget_in_store(conn: sqlite3.Connection, store: ResultStore, report: Withd
         more = _requeue(conn, targets, now)
     report.requeued = sorted(set(report.requeued) | set(more))
     report.store_windows = len(doomed)
-    report.store_results = store.delete_windows(doomed)
-    # 预处理 B：撤回的内容里学来的名字、“也叫”，没有窗口的标注也删（窗口的标注 delete_windows 已经连着删了）
-    store.forget_preb(packets=packets, sentences=sentences)
-    store.forget_prea(packets=packets, sentences=sentences)  # 预处理 A：没有窗口的标注也删
-    store.forget_prer(packets=packets, sentences=sentences)  # 放进去的现有关系：出自撤回内容的、没有窗口的也删
+    # 预处理 B（撤回的内容里学来的名字、“也叫”）、A、放进去的现有关系：出自撤回内容的、没有窗口的也删
+    report.store_results = store.forget(doomed, packets=packets, sentences=sentences)
     store.forget_prer_keys(stale)  # 对不上账本的那几行（没有窗口的也算）
     if mails:
         with transaction(conn):
@@ -863,10 +1243,72 @@ def _forget_in_store(conn: sqlite3.Connection, store: ResultStore, report: Withd
             )
 
 
+# ---------- 抽之前放进去的现有关系：撤回以后照账本核一遍（从 javmem.application.extraction.prer 挪过来，D314 ③：放的那一半在额外那一份里，
+# 删干净不靠它；_scope_key 和 prer 里那一份一样，这里不 import 它） ----------
+
+_ScopeKey = tuple[tuple[str, ...], tuple[str, ...]]  # (分区, 敏感标记)，都排好序
+
+
+def _scope_key(partitions: object, sensitive: object) -> _ScopeKey:
+    return tuple(sorted(set(json.loads(str(partitions))))), tuple(sorted(set(json.loads(str(sensitive or "[]")))))
+
+
+def stale_keys(conn: sqlite3.Connection, store: ResultStore) -> list[tuple[str, str, str, str, str]]:
+    """撤回、彻底删除把账本改完以后调（账本已经按剩下的内容改了名、删了别名）：结果库里放过的那一段，写着的名字已经不是
+    这个实体现在的名字、这个写法在账本里也没有看得到的出处了（实体没了也算），或者认出一头用的别名在那个可见范围里已经没有
+    出处了的，这些行的键（窗口编号, 没加标注的指纹, 版本, context, notes_sha）。用过它们的窗口要删、要重抽：名字可能就出自
+    撤回的内容。出处的快照会因为包重发、窗口重写而对不上，这里按账本现在的样子核，不靠快照。名字换了、旧的写法还有看得到的
+    出处的（后来对上别名表的标准名、合并）不算：那个写法不是撤回的内容。没记下这些的旧行一律算。只读账本。"""
+    from javmem.domain.extraction.merge import name_key  # 用到时才导入：merge 导入 extract
+
+    names = {str(row[0]): str(row[1]) for row in conn.execute("SELECT entity_id, canonical_name FROM entities")}
+    alive: set[tuple[str, str, _ScopeKey]] = set()
+    for entity_id, key, partitions, sensitive in conn.execute(
+        "SELECT DISTINCT a.entity_id, a.alias_key, p.partitions, p.sensitive FROM aliases AS a"
+        " JOIN evidence AS v ON v.alias_id = a.alias_id"
+        " JOIN packets AS p ON p.packet_id = v.packet_id AND p.revision = v.revision"
+        " WHERE a.withdrawn_at IS NULL AND p.state = 'current' AND p.withdrawn_at IS NULL"
+    ):
+        alive.add((str(entity_id), str(key), _scope_key(partitions, sensitive)))
+    alive_anywhere = {(entity_id, key) for entity_id, key, _ in alive}
+    stale = []
+    for row in store.prer_rows():
+        key = (
+            str(row["window_id"]),
+            str(row["window_sha"]),
+            str(row["version"]),
+            str(row["context"]),
+            str(row["notes_sha"]),
+        )
+        if not row["block"]:
+            continue  # 一条都没放：没有名字
+        try:
+            entities = json.loads(row["entities"]) if row["entities"] else None
+        except ValueError:
+            entities = None
+        if not isinstance(entities, dict):
+            stale.append(key)  # 旧行（没记写着的名字）：照撤回连带算
+            continue
+        partitions, sensitive = entities.get("scope") or [[], []]
+        scope: _ScopeKey = (tuple(sorted(partitions)), tuple(sorted(sensitive)))
+        if any(
+            str(entity_id) not in names
+            or (names[str(entity_id)] != str(name) and (str(entity_id), name_key(str(name))) not in alive_anywhere)
+            for entity_id, name in entities.get("shown") or []
+        ):
+            stale.append(key)
+            continue
+        if any(
+            (str(entity_id), str(alias_key), scope) not in alive for entity_id, alias_key in entities.get("alias") or []
+        ):
+            stale.append(key)
+    return stale
+
+
 # ---------- 软变化判定的 soft.db（U3；以后要修.md“加关系隶属于”第 6 条） ----------
 #
 # verdicts 存着发给模型的题（前后几行原话打过码拼起来，还带着旧事实最后一次被说到的那一句）和原样的回复（引着原话）。
-# 撤回以后，带着撤回句子的判定整条删：拿撤回的句子照发题时的写法（javmem.application.extraction.soft.judge.shown_text）写出来，在题和回复里
+# 撤回以后，带着撤回句子的判定整条删：拿撤回的句子照发题时的写法（javmem.application.extraction.soft.verdicts.shown_text）写出来，在题和回复里
 # 找。宁可多删：删了的判定，写账最后一步找不到就留在待确认里，下次 javmem soft judge 重判（花钱）。只认数据目录的
 # soft/soft.db：写账最后一步只照它执行；javmem soft judge --store 指到别处的不清，用完自己删。
 
@@ -877,10 +1319,10 @@ def _soft_dir(settings: Settings) -> Path:
     return settings.require_data_dir() / "soft"
 
 
-def _soft_texts(conn: sqlite3.Connection, settings: Settings) -> set[str]:
+def soft_texts(conn: sqlite3.Connection, settings: Settings) -> set[str]:
     """这个库里撤回了的句子（单条撤回的，加上撤回了的包的全部句子），照发题时的写法写出来的样子。按库里所有撤回了的
     东西算：上一次没清成的（判定正在跑），这一次接着清。"""
-    from javmem.application.extraction.soft.judge import shown_text
+    from javmem.application.extraction.soft.verdicts import shown_text
     from javmem.domain.governance.redaction import load_patterns
 
     rows = conn.execute(
@@ -892,7 +1334,7 @@ def _soft_texts(conn: sqlite3.Connection, settings: Settings) -> set[str]:
     return {shown_text(str(row[0]), patterns) for row in rows if len("".join(str(row[0]).split())) >= SOFT_MIN_CHARS}
 
 
-def _soft_doomed(store: object, texts: Collection[str]) -> list[str]:
+def soft_doomed(store: object, texts: Collection[str]) -> list[str]:
     """带着撤回句子的判定的键（题里有，或者回复里引着）。"""
     if not texts:
         return []
@@ -905,12 +1347,12 @@ def _soft_doomed(store: object, texts: Collection[str]) -> list[str]:
 
 def _clean_soft(conn: sqlite3.Connection, settings: Settings, report: WithdrawReport) -> None:
     """撤回：删 soft.db 里带着撤回句子的判定。软变化判定正在跑（拿着 soft.db 的锁）的不去抢，说一句，下一次接着清。"""
-    from javmem.application.extraction.soft.judge import STORE_FILE, SoftStore, StoreBusy
+    from javmem.application.extraction.soft.verdicts import STORE_FILE, SoftStore, StoreBusy
 
     soft_dir = _soft_dir(settings)
     if not (soft_dir / STORE_FILE).is_file():
         return
-    texts = _soft_texts(conn, settings)
+    texts = soft_texts(conn, settings)
     if not texts:
         return
     try:
@@ -921,7 +1363,7 @@ def _clean_soft(conn: sqlite3.Connection, settings: Settings, report: WithdrawRe
         )
         return
     with soft:
-        doomed = _soft_doomed(soft, texts)
+        doomed = soft_doomed(soft, texts)
         if doomed:
             report.soft_deleted += soft.delete_verdicts(doomed)
 
@@ -974,7 +1416,7 @@ def _clean_query_log(
 def _open_soft(settings: Settings) -> object | None:
     """彻底删除：先拿住 soft.db 的锁（没有 soft.db 的回 None）。判定正在跑的，什么都不删，抛 WithdrawError：
     原文删掉以后就比不出来哪几道题带着它了。"""
-    from javmem.application.extraction.soft.judge import STORE_FILE, SoftStore, StoreBusy
+    from javmem.application.extraction.soft.verdicts import STORE_FILE, SoftStore, StoreBusy
 
     soft_dir = _soft_dir(settings)
     if not (soft_dir / STORE_FILE).is_file():
@@ -1031,8 +1473,8 @@ def _relation_texts(settings: Settings) -> set[str]:
     return texts
 
 
-def _clean_vectors(settings: Settings, vectors_dir: Path, *, vacuum: bool = False) -> int:
-    """返回删了几条。vacuum 时整理没做完（有人正读着）抛 _CleanupIncompleteError。"""
+def clean_vectors(settings: Settings, vectors_dir: Path, *, vacuum: bool = False) -> int:
+    """返回删了几条。vacuum 时整理没做完（有人正读着）抛 _IncompleteError。"""
     if not (vectors_dir / VECTOR_FILE).is_file():
         return 0
     keep = _fact_texts(settings) | _relation_texts(settings)
@@ -1041,7 +1483,7 @@ def _clean_vectors(settings: Settings, vectors_dir: Path, *, vacuum: bool = Fals
         for model in cache.models():
             deleted += cache.delete_unused(model, keep)
         if vacuum and not cache.vacuum():
-            raise _CleanupIncompleteError("向量缓存")
+            raise _IncompleteError("向量缓存")
     return deleted
 
 
@@ -1049,14 +1491,14 @@ def _clean_vectors(settings: Settings, vectors_dir: Path, *, vacuum: bool = Fals
 
 
 class WithdrawalRecords(TypedDict):
-    """跨重建保留撤回和删除状态，导出物不包含原文。"""
+    """重建和备份恢复时保留的撤回指纹，不包含原句。"""
 
     schema: str
     library: str
-    packets: list[dict[str, Any]]
-    sentences: list[dict[str, Any]]
-    texts: list[dict[str, Any]]
-    revisions: list[dict[str, Any]]
+    packets: list[dict[str, object]]
+    sentences: list[dict[str, object]]
+    texts: list[dict[str, str | None]]
+    revisions: list[dict[str, object]]
 
 
 def export_records(settings: Settings, library_name: str) -> WithdrawalRecords:
@@ -1077,11 +1519,20 @@ def export_records(settings: Settings, library_name: str) -> WithdrawalRecords:
                 "SELECT packet_id, withdrawn_at, purged_at FROM withdrawn_packets ORDER BY packet_id"
             )
         ]
-        stored = {row[0]: row[1] for row in conn.execute("SELECT key_hash, cause FROM withdrawn_texts")}
-        for key, cause in _withdrawn_texts(conn).items():  # 还没记下指纹的（以前的账本）现算
-            digest = _key_hash(key)
+        stored = {}
+        when = {}  # 什么时候撤回的：Bot 又说的只挡撤回以后的（D343）
+        for row in [
+            *conn.execute("SELECT key_hash, cause, withdrawn_at FROM withdrawn_texts"),
+            *repeats.fingerprints(conn, repeats.bot_names(settings)),
+        ]:
+            stored[row[0]], when[row[0]] = row[1], row[2]
+        for key, cause in _withdrawn_texts(conn)[1].items():  # 还没记下指纹的（以前的账本）现算
+            digest = key_hash(key)
             stored[digest] = None if cause is None or stored.get(digest, cause) is None else cause
-        texts = [{"key_hash": digest, "cause": cause} for digest, cause in sorted(stored.items())]
+        texts = [
+            {"key_hash": digest, "cause": cause, "withdrawn_at": when.get(digest)}
+            for digest, cause in sorted(stored.items())
+        ]
         sentences = [
             {
                 "packet_id": row["packet_id"],
@@ -1128,7 +1579,9 @@ def _import_records(conn: sqlite3.Connection, records: Mapping[str, object], now
         raise ConfigError("撤回记录的 texts 要是列表")
     try:
         packet_rows = [(str(item["packet_id"]), str(item["withdrawn_at"]), item.get("purged_at")) for item in packets]
-        text_rows = [(str(item["key_hash"]), item.get("cause"), now) for item in texts]
+        text_rows = [
+            (str(item["key_hash"]), item.get("cause"), str(item.get("withdrawn_at") or now)) for item in texts
+        ]  # 老代码导的没写时刻
         # 这一版以前导出的没有 message_id：照旧挡整个包（宁可多挡）
         sentence_rows = [
             (
@@ -1148,7 +1601,8 @@ def _import_records(conn: sqlite3.Connection, records: Mapping[str, object], now
         )
         conn.executemany(
             "INSERT INTO withdrawn_texts (key_hash, cause, withdrawn_at) VALUES (?, ?, ?)"
-            " ON CONFLICT (key_hash) DO UPDATE SET cause = CASE WHEN excluded.cause IS NULL THEN NULL ELSE cause END",
+            " ON CONFLICT (key_hash) DO UPDATE SET cause = CASE WHEN excluded.cause IS NULL THEN NULL ELSE cause END,"
+            " withdrawn_at = CASE WHEN key_hash LIKE 'item:%' THEN max(withdrawn_at, excluded.withdrawn_at) ELSE withdrawn_at END",
             text_rows,
         )
         conn.executemany(
@@ -1188,75 +1642,96 @@ def _pending_records(conn: sqlite3.Connection) -> tuple[list[str], list[str]]:
 # ---------- 解除撤回 ----------
 
 
-def unwithdraw(settings: Settings, library_name: str, packets: Sequence[str]) -> UndoReport:
+def unwithdraw(settings: Settings, library_name: str, packets: Sequence[str], *, shared: bool = False) -> UndoReport:
     """解除撤回（packet-spec 第 10 节）：只按包。包重新排队，派生的东西要重抽、重写。撤回它时别的包里跟着标上的
     引用行（单条撤回的记录记着是因为它）一起解除，那些包也改回排队。彻底删除过的回不来。
 
     单条撤回的句子不解除：点名撤回的是主人定的。整本重建时导进来的撤回（新账本里没有包登记）也能解除，
     解除以后要再投一次原包才收得进来（resend）。
+
+    点名共享的小包（H3.4，共享清单里记着的）不在这里解除：收回了的要重新共享，原条撤回、藏起来的由处理那条待确认放回来
+    （javmem.share 用 shared=True 调这里，接着照共享清单重写说法）。不然小包回来了、说法没有，共享清单也对不上。
     """
     library = settings.library(library_name)
     data_dir = settings.require_data_dir()
-    with intake_lock(data_dir), WriteLock(data_dir):
-        conn = open_ledger(library)
-        try:
-            reconcile_library(settings, library, conn)
-            todo, unknown, purged, resend = [], [], [], []
-            for packet_id in dict.fromkeys(packets):
-                rows = conn.execute(
-                    "SELECT withdrawn_at, purged_at FROM packets WHERE packet_id = ?", (packet_id,)
-                ).fetchall()
-                record = conn.execute(
-                    "SELECT purged_at FROM withdrawn_packets WHERE packet_id = ?", (packet_id,)
+    with admin_ledger(data_dir, library) as conn:
+        reconcile_library(settings, library, conn)
+        if not shared:
+            found = [
+                f"{packet_id}（共享 #{row[0]}）"
+                for packet_id in dict.fromkeys(packets)
+                for row in conn.execute("SELECT share_id FROM shares WHERE packet_id = ?", (packet_id,))
+            ]
+            if found:
+                raise WithdrawError(
+                    f"这些是点名共享的小包：{'、'.join(found)}。收回了的要重新共享（javmem share），原条撤回、藏起来的"
+                    "处理那条待确认放回来（javmem review --decide）"
+                )
+        todo, unknown, purged, resend = [], [], [], []
+        for packet_id in dict.fromkeys(packets):
+            rows = conn.execute(
+                "SELECT withdrawn_at, purged_at FROM packets WHERE packet_id = ?", (packet_id,)
+            ).fetchall()
+            record = conn.execute(
+                "SELECT purged_at FROM withdrawn_packets WHERE packet_id = ?", (packet_id,)
+            ).fetchone()
+            if not rows and record is None:
+                unknown.append(packet_id)
+            elif any(row["purged_at"] is not None for row in rows) or (record is not None and record[0] is not None):
+                purged.append(packet_id)
+            elif any(row["withdrawn_at"] is not None for row in rows) or record is not None:
+                todo.append(packet_id)
+                if not rows:  # 整本重建时导进来的：新账本里没有包登记，只记在 withdrawn_packets
+                    resend.append(packet_id)
+        if unknown:
+            raise WithdrawError(f"库里没有这些包：{'、'.join(unknown)}")
+        if purged:
+            raise WithdrawError(f"这些包彻底删除过了，回不来：{'、'.join(purged)}")
+        now = iso(settings.now())
+        with transaction(conn):
+            requeue: set[str] = set()
+            for packet_id in todo:
+                # 现行的那一版真撤回过（不是只记在 withdrawn_packets 里：导进来的记录、包还没撤回）
+                current = conn.execute(
+                    "SELECT withdrawn_at FROM packets WHERE packet_id = ? AND state = 'current'", (packet_id,)
                 ).fetchone()
-                if not rows and record is None:
-                    unknown.append(packet_id)
-                elif any(row["purged_at"] is not None for row in rows) or (
-                    record is not None and record[0] is not None
-                ):
-                    purged.append(packet_id)
-                elif any(row["withdrawn_at"] is not None for row in rows) or record is not None:
-                    todo.append(packet_id)
-                    if not rows:  # 整本重建时导进来的：新账本里没有包登记，只记在 withdrawn_packets
-                        resend.append(packet_id)
-            if unknown:
-                raise WithdrawError(f"库里没有这些包：{'、'.join(unknown)}")
-            if purged:
-                raise WithdrawError(f"这些包彻底删除过了，回不来：{'、'.join(purged)}")
-            now = iso(settings.now())
-            with transaction(conn):
-                requeue: set[str] = set()
-                for packet_id in todo:
-                    # 现行的那一版真撤回过（不是只记在 withdrawn_packets 里：导进来的记录、包还没撤回）
-                    current = conn.execute(
-                        "SELECT withdrawn_at FROM packets WHERE packet_id = ? AND state = 'current'", (packet_id,)
-                    ).fetchone()
-                    back = current is not None and current["withdrawn_at"] is not None
-                    conn.execute("UPDATE packets SET withdrawn_at = NULL WHERE packet_id = ?", (packet_id,))
-                    conn.execute("DELETE FROM withdrawn_packets WHERE packet_id = ?", (packet_id,))
-                    # 开始排队的时刻（queued_at，迁移 0029）：真撤回过的从解除这一刻起算，撤回的那一阵不算，撤回时本来就在
-                    # 排队的也一样；没真撤回过的照改回排队的规矩（写完了的从现在起算，failed、queued 的一直在排队）
-                    conn.execute(
-                        "UPDATE packets SET extraction = 'queued', extraction_note = NULL,"
-                        " queued_at = CASE WHEN ? OR extraction = 'done' THEN ? ELSE queued_at END"
-                        " WHERE packet_id = ? AND state = 'current' AND extraction IN ('done', 'failed', 'queued')",
-                        (back, now, packet_id),
+                back = current is not None and current["withdrawn_at"] is not None
+                conn.execute("UPDATE packets SET withdrawn_at = NULL WHERE packet_id = ?", (packet_id,))
+                conn.execute("DELETE FROM withdrawn_packets WHERE packet_id = ?", (packet_id,))
+                # 开始排队的时刻（queued_at，迁移 0029）：真撤回过的从解除这一刻起算，撤回的那一阵不算，撤回时本来就在
+                # 排队的也一样；没真撤回过的照改回排队的规矩（写完了的从现在起算，failed、queued 的一直在排队）
+                conn.execute(
+                    "UPDATE packets SET extraction = 'queued', extraction_note = NULL,"
+                    " queued_at = CASE WHEN ? OR extraction = 'done' THEN ? ELSE queued_at END"
+                    " WHERE packet_id = ? AND state = 'current' AND extraction IN ('done', 'failed', 'queued')",
+                    (back, now, packet_id),
+                )
+                requeue |= _release_followers(conn, packet_id)
+                conn.execute("DELETE FROM withdrawn_texts WHERE cause = ?", (packet_id,))
+            # 跟着点名撤回过的事实、关系标上的引用行，引的话在这个包里也有、这下哪儿都不撤回了的，放回来（复审 review11：3c 那句先放回来了、
+            # 包还撤着，那一刻没放）
+            requeue |= repeats.quotes_back(conn, now)
+            if restored_packets := sorted(
+                {*requeue, *todo}
+            ):  # 拿它们当上文的后一包，窗口里又有上文了（跟着放回来的句子所在的包也算）
+                requeue |= {
+                    row[0]
+                    for row in conn.execute(
+                        f"SELECT packet_id FROM packets WHERE state = 'current' AND continues IN ({_marks(restored_packets)})",
+                        restored_packets,
                     )
-                    requeue |= _release_followers(conn, packet_id)
-                    conn.execute("DELETE FROM withdrawn_texts WHERE cause = ?", (packet_id,))
-                if todo:  # 拿它当上文的后一包，窗口里又有上文了
-                    requeue |= {
-                        row[0]
-                        for row in conn.execute(
-                            f"SELECT packet_id FROM packets WHERE state = 'current' AND continues IN ({_marks(todo)})",
-                            todo,
-                        )
-                    }
-                # 放回来的引用行里，引的是别的还撤回着的包、句子的，再标上（两个包里有同一句话时）
-                requeue |= {sentence_id.split("#", 1)[0] for sentence_id in _mark_quotes(conn, now)}
-                _requeue(conn, requeue, now)
-        finally:
-            conn.close()
+                }
+            # 放回来的引用行里，引的是别的还撤回着的包、句子的，再标上（两个包里有同一句话时）；Bot 又说了一遍的也一样（D343）
+            requeue |= {sentence_id.split("#", 1)[0] for sentence_id in mark_quotes(conn, now)}
+            names = repeats.bot_names(settings)
+            for packet_id in sorted({*requeue, *todo}):
+                settled = repeats.arrive(conn, now, names, packet_id)
+                if settled.marked:
+                    _mark_followers(conn, settings, [packet_id], now, WithdrawReport(library_name))
+                requeue |= _given_back(conn, settled, now)
+            for packet_id in todo:
+                repeats.released(conn, packet_id, now)
+            _requeue(conn, requeue, now)
     return UndoReport(todo, resend)
 
 
@@ -1294,7 +1769,7 @@ def _release_followers(conn: sqlite3.Connection, cause: str) -> set[str]:
 # ---------- 彻底删除 ----------
 
 
-class _CleanupIncompleteError(Exception):
+class _IncompleteError(Exception):
     """整理没做完：有查询正读着，删掉的内容可能还在空页、日志里。"""
 
 
@@ -1351,11 +1826,12 @@ def purge(
             # 跳过的副本每次都找：删过以后打包方又重发的，收件照样跳过、放进 skipped/，再删一次就清掉
             report.files = _delete_archives(settings, library, packet_id, targets, revision=revision)
             if soft is not None:  # 原文句删掉以前：撤回时没清成的（判定正在跑），这里接着清
-                report.soft_deleted = soft.delete_verdicts(_soft_doomed(soft, _soft_texts(conn, settings)))
+                report.soft_deleted = soft.delete_verdicts(soft_doomed(soft, soft_texts(conn, settings)))
             now = iso(settings.now())
             conn.execute("PRAGMA secure_delete = ON")  # 删的时候就把内容抹成 0
             with transaction(conn):
-                _remember_texts(conn, _withdrawn_texts(conn), now)  # 原文句删掉以前记下指纹：以后到的引用还认得出
+                _remember_texts(conn, _withdrawn_texts(conn)[1], now)  # 原文句删掉以前记下指纹：以后到的引用还认得出
+                repeats.remember(conn, repeats.bot_names(settings))  # Bot 以后又说的也认得出（D343）
                 if revision is None:
                     conn.execute(
                         "INSERT INTO withdrawn_packets (packet_id, withdrawn_at, purged_at) VALUES (?, ?, ?)"
@@ -1405,11 +1881,11 @@ def purge(
                 forget_judgments(conn)
             conn.execute("INSERT INTO raw_fts (raw_fts) VALUES ('optimize')")  # 全文索引里删掉的词条合并掉
             conn.execute("INSERT INTO raw_norm_fts (raw_norm_fts) VALUES ('optimize')")
-            if not _vacuum(conn):
+            if not vacuum(conn):
                 report.incomplete.append("账本")
             purged = {(packet_id, int(row["revision"])) for row in chosen}
             # 放进去的现有关系：账本删完了以后写着的名字、认出一头的别名对不上了的，用过它的窗口也删、也改回排队
-            stale = prer.stale_keys(conn, store)
+            stale = stale_keys(conn, store)
             extra = {(key[0], key[1]) for key in stale}
             doomed, _ = (
                 store.doomed(packets={packet_id}, extra=extra)
@@ -1426,16 +1902,11 @@ def purge(
                 with transaction(conn):
                     report.requeued = _requeue(conn, noted, now)
             report.store_windows = len(doomed)
-            report.store_results = store.delete_windows(doomed)
-            # 预处理 B：从这个包（这几个版本）学来的名字、“也叫”，没有窗口的标注也删
+            # 预处理 B（从这个包、这几个版本学来的名字、“也叫”）、A、放进去的现有关系：没有窗口的也删
             if revision is None:
-                store.forget_preb(packets={packet_id})
-                store.forget_prea(packets={packet_id})
-                store.forget_prer(packets={packet_id})
+                report.store_results = store.forget(doomed, packets={packet_id})
             else:
-                store.forget_preb(revisions=purged)
-                store.forget_prea(revisions=purged)
-                store.forget_prer(revisions=purged)
+                report.store_results = store.forget(doomed, revisions=purged)
             store.forget_prer_keys(stale)
             if not store.vacuum():
                 report.incomplete.append("L3 结果库")
@@ -1447,14 +1918,25 @@ def purge(
                 soft.close()
             conn.close()
         try:
-            report.vectors_deleted = _clean_vectors(settings, vectors_dir, vacuum=True)
-        except _CleanupIncompleteError as error:
+            report.vectors_deleted = clean_vectors(settings, vectors_dir, vacuum=True)
+        except _IncompleteError as error:
             report.incomplete.append(str(error))
         report.query_log_deleted, report.query_log_problems = _clean_query_log(settings, library_name, *log_targets)
+    if revision is None:
+        # 点名共享（H3.4，主人 12-09 第 2 件）：彻底删除的是共享的小包，共享清单那一行的字抹掉；是某条藏着、还没定的共享的
+        # 原条证据所在的包，那条共享的小包也彻底删除。锁都放了以后做（彻底删除小包自己要拿锁）
+        from javmem.application.governance.share import after_purge
+
+        report.shares = after_purge(settings, library_name, packet_id, store_dir=store_dir, vectors_dir=vectors_dir)
+    # 明说才放（D387 ①）：删的是放出去的小包，放出清单那一行的字抹掉；删的是里面原话所在的包（只删一版的只算那一版，复审 5-4），
+    # 还没放出去的取消；还放在群里的、跟着取消了的写进报告（复审第 4 条）
+    from javmem.application.governance.outward import after_purge as outward_after_purge
+
+    report.outward = outward_after_purge(settings, library_name, packet_id, revision=revision)
     return report
 
 
-def _vacuum(conn: sqlite3.Connection) -> bool:
+def vacuum(conn: sqlite3.Connection) -> bool:
     """整理库文件、清日志。有查询正读着（还开着读事务）时做不完，返回 False。"""
     try:
         conn.execute("VACUUM")

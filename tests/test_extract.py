@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 from helpers import CHAT_ID, CHAT_PACKET, MAIL_PACKET, World, build_packet, file_name
 
+import javmem
 from javmem.application.extraction import extract as extract_module
 from javmem.application.extraction.extract import (
     CACHED,
@@ -46,12 +47,10 @@ from javmem.application.extraction.extract import (
     summarize,
 )
 from javmem.application.extraction.render import render_window
-from javmem.domain.comparison import common as scoring_common
 from javmem.domain.extraction.normalize import normalize
 from javmem.domain.extraction.window import Window, build_windows
 from javmem.domain.governance.redaction import default_patterns
 from javmem.domain.intake.packet import parse_packet
-from javmem.evaluation.scoring.results import side_from_result
 from javmem.infrastructure.models.llm import (
     AUTH,
     PROXY,
@@ -118,7 +117,8 @@ def test_prompt_is_chosen_by_config() -> None:
     assert DEFAULT_PROMPT == PROMPT_VERSION == "l3-v17"
     # l3-v20、v21：两条线加了预处理 A；l3-v22、v23：再加放进账本里的现有关系（J4.2 后一半）；l3-v24、v25：l3-v20、v21
     # 加隶属于（D210）
-    assert set(PROMPTS) == {"l3-v4", "l3-v16", "l3-v17", "l3-v20", "l3-v21", "l3-v22", "l3-v23", "l3-v24", "l3-v25"}
+    relations = {"l3-v22", "l3-v23"}
+    assert set(PROMPTS) == {"l3-v4", "l3-v16", "l3-v17", "l3-v20", "l3-v21", "l3-v24", "l3-v25"} | relations
     assert prompt_from_env({"JAVMEM_L3_PROMPT": "l3-v20"}) == "l3-v20"
     assert prompt_from_env({}) == "l3-v17"
     assert prompt_from_env({"JAVMEM_L3_PROMPT": " l3-v16 "}) == "l3-v16"
@@ -263,6 +263,8 @@ def ref_of(window: Window, phrase: str) -> str:
 
 def test_relation_types_match_the_scorer() -> None:
     """L3 的关系类型、状态就是打分认的那几种（定义卡 D13，D210 加了隶属于）：不一样的关系，打分一条都不收。"""
+    from javmem.domain.comparison import common as scoring_common
+
     assert RELATION_TYPES == scoring_common.RELATION_TYPES
     assert set(RELATION_STATES) <= set(scoring_common.RELATION_STATES)
     for schema, kinds in ((SCHEMA, D13_RELATION_TYPES), (SCHEMA_V5, RELATION_TYPES)):
@@ -495,6 +497,8 @@ def test_map_output_reads_old_results_without_relations() -> None:
 
 def test_relations_reach_the_store_and_the_scorer(store: ResultStore, tmp_path: Path) -> None:
     """模型回的关系存进结果库，打分从结果库读得到（J3.9：以前 map_output 只留 entities、facts，关系被丢掉）。"""
+    from javmem.evaluation.scoring.results import side_from_result  # 打分在额外那一份里（减肥块 6）：用到才 import
+
     windows = windows_of(CHAT_PACKET)
     window = windows[0]
     later = ref_of(window, "越南那批从下周一开始交给老周")
@@ -1062,16 +1066,6 @@ def test_same_text_in_one_batch_is_called_once(store: ResultStore) -> None:
     assert summary["calls"] == 1 and summary["retries"] == 0
 
 
-def test_same_text_failure_marks_followers_failed(store: ResultStore) -> None:
-    one = windows_of(chat_packet("2026-11-08_2330", "越南那批 300 件。"))
-    two = windows_of(chat_packet("2026-11-08_2340", "越南那批 300 件。", packet_id="2026-11-08_2340_desk-bot"))
-    fake = FakeModel(["bad_json", "bad_json"], delay=0.05)
-    result = run_extraction([*one, *two], fake, store, patterns=PATTERNS, options=OPTIONS)
-    assert [outcome.status for outcome in result.outcomes] == [FAILED, FAILED]
-    assert result.outcomes[1].detail.startswith("same_text:format_error")
-    assert store.extraction(two[0].window_id, result.outcomes[1].cache_key) is None
-
-
 def test_max_minutes_zero_means_now(world: World, capsys: pytest.CaptureFixture[str]) -> None:
     world.drop("inbox/desk-bot", CHAT_PACKET)
     world.intake()
@@ -1363,3 +1357,13 @@ def test_network_wait_gives_way_to_a_stop_or_the_deadline(store: ResultStore) ->
                                ExtractOptions(sleep=late.append, concurrency=1, deadline=time.monotonic() - 1), None)
     over.wait_network(4, None)
     assert late == []
+
+
+def test_same_text_failure_marks_followers_failed(store: ResultStore) -> None:
+    one = windows_of(chat_packet("2026-11-08_2330", "越南那批 300 件。"))
+    two = windows_of(chat_packet("2026-11-08_2340", "越南那批 300 件。", packet_id="2026-11-08_2340_desk-bot"))
+    fake = FakeModel(["bad_json", "bad_json"], delay=0.05)
+    result = run_extraction([*one, *two], fake, store, patterns=PATTERNS, options=OPTIONS)
+    assert [outcome.status for outcome in result.outcomes] == [FAILED, FAILED]
+    assert result.outcomes[1].detail.startswith("same_text:format_error")
+    assert store.extraction(two[0].window_id, result.outcomes[1].cache_key) is None

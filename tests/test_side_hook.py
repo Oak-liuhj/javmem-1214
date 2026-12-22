@@ -190,7 +190,7 @@ def test_a_locked_ledger_does_not_hold_up_the_withdraw(world: World, monkeypatch
 
 def test_the_hook_takes_the_ledger_write_locks_like_review(world: World) -> None:
     from javmem.application.comparison.hook import after_withdraw
-    from javmem.infrastructure.storage.write_lock import WriteLock
+    from javmem.application.extraction.write import WriteLock
 
     _group_with_witness_item(world)
     world.execute(WITHDRAW_PACKET)
@@ -417,7 +417,7 @@ def test_compare_queue_reads_the_main_line_from_the_ledger(world: World, tmp_pat
 def test_compare_reads_the_main_line_under_the_ledger_locks(world: World, tmp_path: Path,
                                                             monkeypatch: pytest.MonkeyPatch) -> None:
     import javmem.evaluation.comparison.mainline as mainline
-    from javmem.infrastructure.storage.write_lock import WriteBusy, WriteLock
+    from javmem.application.extraction.write import WriteBusy, WriteLock
     from javmem.interfaces.comparison.side_cli import EXIT_BUSY, EXIT_OK, run
 
     _, path = _ledger_world(world, tmp_path)
@@ -593,7 +593,7 @@ def test_rows_survive_a_renumbering_of_the_main_relation(world: World, tmp_path:
 
 def test_a_busy_first_clean_is_caught_up_by_the_next_side_sweep(world: World) -> None:
     from javmem.application.comparison.hook import after_withdraw
-    from javmem.infrastructure.storage.write_lock import WriteLock
+    from javmem.application.extraction.write import WriteLock
     from javmem.interfaces.comparison import side_cli as side_cli
 
     _packet(world)
@@ -738,7 +738,7 @@ def test_other_database_errors_in_the_cleanup_do_not_fail_the_withdraw(world: Wo
 def test_report_only_compare_reads_once_more_instead_of_waiting_for_the_locks(world: World, tmp_path: Path,
                                                                               monkeypatch: pytest.MonkeyPatch) -> None:
     import javmem.evaluation.comparison.mainline as mainline
-    from javmem.infrastructure.storage.write_lock import WriteLock
+    from javmem.application.extraction.write import WriteLock
     from javmem.interfaces.comparison.side_cli import EXIT_OK, run
 
     _, path = _ledger_world(world, tmp_path)

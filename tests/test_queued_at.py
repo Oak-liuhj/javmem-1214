@@ -13,9 +13,9 @@ from pathlib import Path
 
 import pytest
 from helpers import SHANGHAI, World
+from quote_world import CRATES, REPLY, mail, mail_packet, written
+from quote_world import deliver as deliver_mail
 from test_queue_failed import LINE, PACKET, WRITE, last_calls, mark_failed
-from test_quote_only import CRATES, REPLY, mail, mail_packet, written
-from test_quote_only import deliver as deliver_mail
 from test_withdraw import P1, P2, TWO_DAYS, extract_and_write
 from test_write import day_packet, deliver, l3_fact, ref_of, write
 from test_write_review import _mail

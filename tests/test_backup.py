@@ -21,13 +21,13 @@ from helpers import CHAT_ID, REPO_ROOT, SHANGHAI, World, build_packet
 from test_admin_graph import graphed  # noqa: F401  夹具：接着内存里的图、整张同步过的账本（撤回清向量那几条测试的那一份）
 from test_write import day_packet, deliver
 
+from javmem.application.extraction.write import WriteLock
 from javmem.application.graph.sync import enable
 from javmem.application.intake.intake import intake_lock
 from javmem.application.operations.backup import MANIFEST, STATUS_FILE
 from javmem.application.operations.patrol import run_patrol
 from javmem.infrastructure.storage.ledger import open_ledger
 from javmem.infrastructure.storage.store import ResultStore
-from javmem.infrastructure.storage.write_lock import WriteLock
 from javmem.interfaces.commands.cli import main
 
 P1 = "2026-11-01_2330_desk-bot"
@@ -653,37 +653,6 @@ def test_an_old_revision_that_is_still_current_in_the_backup_is_reported(world: 
     assert [problem for problem in report["problems"] if CHAT_ID in problem and "现行" in problem]
 
 
-def test_the_side_store_is_swept_and_forgets_the_checkup_db_after_restore(world: World, tmp_path: Path) -> None:
-    """支线的库（side.db）：备份以后彻底删除的原文，恢复时照清单在本机删掉；恢复出来的支线库忘了正在用的体检库的标记，
-    不然在它上面扫一遍会连上正在用的体检库，把备份以后跑出来的组当没主的删掉。"""
-    from test_side import PACKET_ID as SIDE_PACKET
-    from test_side import FakeGraph, _packet, _ran
-
-    from javmem.application.comparison.store import SideStore
-
-    _packet(world)
-    with SideStore.open(world.data, "prod") as store:
-        _ran(world, store, FakeGraph())
-        store.set_meta("marker_id", "made-up-checkup-marker")
-        assert store.groups()
-    staging = tmp_path / "staging"
-    assert backup(staging) == 0
-    assert main(["withdraw", "--library", "prod", "--packet", SIDE_PACKET]) == 0
-    assert main(["purge", "--library", "prod", "--packet", SIDE_PACKET, "--yes"]) == 0
-    latest = export_latest(tmp_path)
-    target = tmp_path / "restored"
-    assert restore(staging, target, "--withdrawals", str(latest)) == 0
-    side_db = target / "data" / "side" / "prod" / "side.db"
-    conn = sqlite3.connect(f"{side_db.resolve().as_uri()}?mode=ro", uri=True)
-    try:
-        assert conn.execute("SELECT count(*) FROM lines").fetchone()[0] == 0
-        assert conn.execute("SELECT count(*) FROM meta WHERE key = 'marker_id'").fetchone()[0] == 0
-    finally:
-        conn.close()
-    report = json.loads((target / "restore-check.json").read_text(encoding="utf-8"))
-    assert report["detached"] and "side:prod" in report["detached"]
-
-
 def test_a_packet_waiting_in_the_inbox_and_purged_later_does_not_come_back(
     stocked: World, tmp_path: Path
 ) -> None:
@@ -809,7 +778,7 @@ def test_files_are_copied_while_the_three_locks_are_held(
     stocked: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     import javmem.application.operations.backup as backup_module
-    from javmem.infrastructure.storage.write_lock import WriteBusy
+    from javmem.application.extraction.write import WriteBusy
 
     real = backup_module._copy_plain
     seen: list[str] = []
@@ -939,6 +908,41 @@ def test_patrol_flags_a_backup_that_stopped_being_pushed(stocked: World, tmp_pat
     assert [item for item in run_patrol(stocked.at(start + timedelta(hours=33)).settings) if item.kind == "backup_stale"] == []
 
 
+def test_patrol_flags_a_second_copy_that_stopped(stocked: World) -> None:
+    """推异地的程序推第二份（比如云盘）时每一回记在 logs/offsite-status.json：上一次推成超过 26 小时报 offsite_stale，
+    说最近一次没成是为什么；从没推成过的、记录读不了的也报；没有这个文件不报。backup_stale 不因为它报。"""
+    start = datetime(2031, 3, 7, 2, 30, tzinfo=SHANGHAI)
+
+    def kinds(hours: float, kind: str = "offsite_stale") -> list:
+        return [item for item in run_patrol(stocked.at(start + timedelta(hours=hours)).settings) if item.kind == kind]
+
+    logs = stocked.at(start).settings.logs_dir
+    logs.mkdir(parents=True, exist_ok=True)
+    path = logs / "offsite-status.json"
+
+    def record(ok: datetime | None, error: str | None, attempt: datetime = start) -> None:
+        path.write_text(json.dumps({"format": "javmem-offsite-status/1", "name": "云盘", "last_attempt_at": attempt.isoformat(),
+                                    "last_ok_at": ok.isoformat() if ok else None, "last_error": error}), encoding="utf-8")
+
+    assert kinds(1) == []  # 没推第二份：不报
+    record(start, None)
+    assert kinds(25) == []
+    items = kinds(27)
+    assert len(items) == 1 and items[0].library is None and "云盘" in items[0].message and "27 小时" in items[0].message
+    assert kinds(27, "backup_stale") == []  # 第一份那一条不因为第二份报
+    record(start, "timeout", attempt=start + timedelta(hours=24))
+    items = kinds(27)
+    assert "到了时限" in items[0].message and items[0].stats["last_error"] == "timeout"
+    record(None, "not_created")
+    items = kinds(1)
+    assert len(items) == 1 and "还没推成过一次" in items[0].message and "还没建" in items[0].message
+    record(start, "made-up-kind", attempt=start + timedelta(hours=24))
+    assert "原因没记下" in kinds(27)[0].message
+    path.write_text("{not json", encoding="utf-8")
+    items = kinds(1)
+    assert len(items) == 1 and "读不了" in items[0].message
+
+
 def test_checks_skipped_is_not_compared_after_restore(stocked: World, tmp_path: Path) -> None:
     """巡检“这一回没看的那几种”（checks_skipped）不比：备份拿着收件锁跑巡检，对账那几样一定是“没看”的（intake_busy），
     恢复出来的那一份没人拿着锁、照常看，两边这一条一定对不上。清单里记着它也不算巡检多了少了。"""
@@ -1038,18 +1042,12 @@ def test_an_inbox_packet_written_with_a_bom_is_recognised(stocked: World, tmp_pa
     assert not [path for path in (target / "data").rglob("*.md") if P3 in path.name]
 
 
-def test_a_restore_that_stops_while_copying_still_forgets_the_graphs(
+def test_a_restore_that_stops_while_copying_still_forgets_the_main_graph(
     stocked: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from test_side import FakeGraph, _packet, _ran
-
+    """支线的库那一半（体检库的标记）在 tests/extra/test_side_restore.py。"""
     import javmem.application.operations.backup as backup_module
-    from javmem.application.comparison.store import SideStore
 
-    _packet(stocked)
-    with SideStore.open(stocked.data, "prod") as store:
-        _ran(stocked, store, FakeGraph())
-        store.set_meta("marker_id", "made-up-checkup-marker")
     conn = open_ledger(stocked.settings.library("prod"))
     try:
         enable(conn, "made-up-marker")
@@ -1060,7 +1058,7 @@ def test_a_restore_that_stops_while_copying_still_forgets_the_graphs(
     real = backup_module.shutil.copyfile
 
     def full(source: object, target: object, *args: object, **kwargs: object) -> object:
-        if "vectors" in str(source):  # 账本、支线的库拷完了，拷向量缓存时盘满了
+        if "vectors" in str(source):  # 账本拷完了，拷向量缓存时盘满了
             raise OSError(28, "made-up: no space left on device")
         return real(source, target, *args, **kwargs)
 
@@ -1073,11 +1071,25 @@ def test_a_restore_that_stops_while_copying_still_forgets_the_graphs(
         assert conn.execute("SELECT enabled, marker_id FROM graph_state WHERE id = 1").fetchone() == (0, None)
     finally:
         conn.close()
-    side = sqlite3.connect(f"{(target / 'data' / 'side' / 'prod' / 'side.db').resolve().as_uri()}?mode=ro", uri=True)
-    try:
-        assert side.execute("SELECT count(*) FROM meta WHERE key = 'marker_id'").fetchone()[0] == 0
-    finally:
-        side.close()
+
+
+@pytest.mark.parametrize(("step", "started"), [("_verify", False), ("_export_again", True)])
+def test_a_restore_that_breaks_after_copying_says_not_to_use_the_copy(
+    stocked: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, step: str, started: bool
+) -> None:
+    """恢复核对跑到一半出错的：已经往 --to 里拷了的，说清恢复出来的这一份可能没删完、别用；还没开始拷的（核暂存那一步）不说。"""
+    import javmem.application.operations.backup as backup_module
+
+    def broken(*args: object, **kwargs: object) -> None:
+        raise OSError("made-up trouble")
+
+    staging = tmp_path / "staging"
+    assert backup(staging) == 0
+    monkeypatch.setattr(backup_module, step, broken)
+    target = tmp_path / "restored"
+    assert restore(staging, target) == 1
+    [problem] = json.loads((target / "restore-check.json").read_text(encoding="utf-8"))["problems"]
+    assert "跑到一半出错（OSError）" in problem and ("别用" in problem) is started
 
 
 def test_relation_vectors_of_a_graphed_ledger_are_kept_after_restore(graphed: tuple[World, object], tmp_path: Path) -> None:

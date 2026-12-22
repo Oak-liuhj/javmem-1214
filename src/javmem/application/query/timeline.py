@@ -18,7 +18,7 @@ from javmem.application.query.common import (
     time_range,
 )
 from javmem.application.query.execution import LEDGER, RAW_SEARCH, TIMELINE, not_found, ordered_result, run_tool
-from javmem.application.query.periods import end_said, overlaps
+from javmem.application.query.periods import overlaps
 from javmem.application.query.targets import (
     EntityTarget,
     candidates,
@@ -84,11 +84,14 @@ def _parse_timeline(arguments: Mapping[str, object], settings: Settings) -> _Tim
 
 def _relation_events(view: LedgerView, row: sqlite3.Row) -> list[tuple[str, int, int, str]]:
     """一条关系在时间线上的几个点：(change, 起, 止, at 的写法)。开始不知道用最早一句证据的时间；结束了又不知道哪天的，
-    用被替代、被纠正的时间，再没有用最早说它结束的那一处的时间。"""
+    用被替代、被纠正的时间，再没有用最早说它结束的那一处的时间（view.end_said）。说好哪天开始、没到那天就换了、不算了的，没开始过：
+    只有没了的那一条，正文里写着本来定的哪天。"""
     tz = view.settings.timezone
     events: list[tuple[str, int, int, str]] = []
     start = period(row["valid_from"], tz)
-    if start is not None:
+    if view.never_began(row):
+        pass
+    elif start is not None:
         events.append(("started", start[0], start[1], str(row["valid_from"])))
     else:
         said = view.earliest_said("relation_evidence", "relation_id", row["relation_id"])
@@ -101,7 +104,7 @@ def _relation_events(view: LedgerView, row: sqlite3.Row) -> list[tuple[str, int,
     if end is not None and (row["state"] == "ended" or end[1] <= view.as_of_epoch):
         events.append(("ended", end[0], end[1], str(row["valid_to"])))
     elif end is None and view.relation_state(row) == "ended":
-        when = end_said(view, row)
+        when = view.end_said(row)
         if when is not None:
             events.append(("ended", when[0], when[0] + 1, when[1]))
     return events

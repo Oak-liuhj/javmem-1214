@@ -13,7 +13,6 @@ import pytest
 from javmem.evaluation.regress import graph as regress_graph
 from javmem.evaluation.regress import run as regress
 from javmem.evaluation.regress.suite import GraphSpec, RetrievalLine, Suite
-from javmem.infrastructure.graph import mounts
 
 SOMEONE = ["/run/desktop/mnt/host/q/someone/big/data", "/run/desktop/mnt/host/q/someone/big/logs"]
 
@@ -91,9 +90,9 @@ def test_the_lock_is_released_only_by_its_own_holder(tmp_path: Path) -> None:
 
 def test_wsl_mounts_are_not_taken_for_a_drive() -> None:
     """Docker Desktop 的 WSL 挂载（/run/desktop/mnt/host/wsl/…）不是盘符：认不出原来的目录，就不去还原。"""
-    assert mounts.host_dir("/run/desktop/mnt/host/wsl/docker-desktop-bind-mounts/Ubuntu/abc") is None
-    assert mounts.host_dir("/run/desktop/mnt/host/q/x/data") == Path("Q:/x/data")
-    assert not mounts.same_dir("/run/desktop/mnt/host/wsl/x/data", Path("w:sl/x/data"))
+    assert regress_graph.host_dir("/run/desktop/mnt/host/wsl/docker-desktop-bind-mounts/Ubuntu/abc") is None
+    assert regress_graph.host_dir("/run/desktop/mnt/host/q/x/data") == Path("Q:/x/data")
+    assert not regress_graph.same_dir("/run/desktop/mnt/host/wsl/x/data", Path("w:sl/x/data"))
 
 
 def test_restoring_says_so_when_it_did_not_work(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

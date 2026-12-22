@@ -28,7 +28,7 @@ from javmem.domain.intake.packet.header import (
     unknown_field_warnings,
 )
 from javmem.domain.intake.packet.model import ChatSection, Packet, PacketHeader
-from javmem.domain.intake.sources import Registry
+from javmem.domain.intake.sources import FROM_PRIVATE_TAG, Registry
 
 _ONE_DAY = timedelta(days=1)
 
@@ -57,7 +57,9 @@ def _check_against_registry(header: PacketHeader, registry: Registry) -> None:
         raise Rejected(BAD_HEADER, "channel 和登记表不一样")
     if header.mailbox != source.mailbox:
         raise Rejected(BAD_HEADER, "mailbox 和登记表不一样")
-    if not set(header.sensitive) <= source.may_carry:
+    # 放出来源（outward: true）的包还可以带 from-private：主人亲自再确认、从 private 放出去的那几句（D424）
+    allowed = source.may_carry | {FROM_PRIVATE_TAG} if source.outward else source.may_carry
+    if not set(header.sensitive) <= allowed:
         raise Rejected(BAD_HEADER, "sensitive 里有这个来源 may_carry 之外的标记")
 
 

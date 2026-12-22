@@ -220,35 +220,6 @@ def test_withdraw_and_purge_clear_the_rows_that_point_at_withdrawn_content(tmp_p
     assert _touching(rows(settings), P0920) == []
 
 
-def test_purging_an_old_revision_clears_only_its_query_logs(tmp_path: Path) -> None:
-    """历史版本和当前版本共用包号时，彻底删除只清理历史版本产生的日志。"""
-    world = build_world(tmp_path / "w")
-    settings = logged(world, "qa")
-    old = call_tool("raw_search", {"query": "越南那批订单"}, settings=settings)
-    assert old["items"] and old["items"][0]["evidence"][0]["revision"] == 1
-
-    world.drop(
-        "inbox/desk-bot",
-        build_packet(
-            packet_id=P0920,
-            revision=2,
-            body="## 原话 · 10:30\n- [10:30] 我：新版本仍然有效。\n",
-        ),
-    )
-    world.intake()
-    current = call_tool("raw_search", {"query": "新版本仍然有效"}, settings=settings)
-    assert current["items"] and current["items"][0]["evidence"][0]["revision"] == 2
-
-    report = purge(settings, "prod", P0920, revision=1)
-
-    assert report.query_log_deleted == 1
-    remaining = rows(settings)
-    assert len(remaining) == 1
-    assert remaining[0]["items"][0]["packet_revisions"] == [{"packet_id": P0920, "revision": 2}]
-    call_tool("raw_search", {"query": "新版本仍然有效"}, settings=settings)
-    assert len(rows(settings)) == 2
-
-
 def test_withdrawing_one_fact_clears_the_rows_that_got_it(tmp_path: Path, capsys: pytest.CaptureFixture[str],
                                                           monkeypatch: pytest.MonkeyPatch) -> None:
     world = build_world(tmp_path / "w")
@@ -716,23 +687,6 @@ def test_the_lock_files_stay_readable_while_held(tmp_path: Path) -> None:
         holder.wait(30)
 
 
-def test_backup_and_the_drill_leave_the_query_log_locks_out(tmp_path: Path) -> None:
-    """备份、删除演练拷数据目录时，问答日志旁边的 .lock 不拷（锁文件拷了没用）。日志、那一笔照拷。"""
-    from javmem.application.operations import backup
-    from javmem.evaluation.drill.common import copy_data_dir
-
-    for name in ("qa.jsonl.lock", "desk-two.jsonl.lock", f"{qalog.INDEX_FILE}.lock"):
-        assert backup._is_lock(name) and qalog.is_lock_name(name)
-    assert not backup._is_lock("qa.jsonl") and not qalog.is_lock_name(qalog.INDEX_FILE)
-    source = tmp_path / "source"
-    logs = source / "logs"
-    logs.mkdir(parents=True)
-    for name in ("qa.jsonl", "qa.jsonl.lock", qalog.INDEX_FILE, f"{qalog.INDEX_FILE}.lock"):
-        (logs / name).write_bytes(b"")
-    copy_data_dir(source, tmp_path / "copy")
-    assert sorted(path.name for path in (tmp_path / "copy" / "logs").iterdir()) == sorted([qalog.INDEX_FILE, "qa.jsonl"])
-
-
 def test_a_log_left_out_of_the_list_is_still_cleaned(tmp_path: Path) -> None:
     """`logs/query-log-files.json` 删了、手改少了一本：撤回另外照 `logs/` 底下开头是问答日志样子的 `.jsonl` 找，照样清
     （第 3 条：以前只认那一笔，没人再写的那一本撤回再也清不到，删除演练却查得出来）。"""
@@ -832,3 +786,32 @@ def test_purge_cleans_the_log_by_the_same_rule_as_the_check_under_the_lock(tmp_p
         conn.close()
     assert purge(settings, "prod", P0920).query_log_deleted == 0
     assert path.read_bytes() == kept
+
+
+def test_purging_an_old_revision_clears_only_its_query_logs(tmp_path: Path) -> None:
+    """历史版本和当前版本共用包号时，彻底删除只清理历史版本产生的日志。"""
+    world = build_world(tmp_path / "w")
+    settings = logged(world, "qa")
+    old = call_tool("raw_search", {"query": "越南那批订单"}, settings=settings)
+    assert old["items"] and old["items"][0]["evidence"][0]["revision"] == 1
+
+    world.drop(
+        "inbox/desk-bot",
+        build_packet(
+            packet_id=P0920,
+            revision=2,
+            body="## 原话 · 10:30\n- [10:30] 我：新版本仍然有效。\n",
+        ),
+    )
+    world.intake()
+    current = call_tool("raw_search", {"query": "新版本仍然有效"}, settings=settings)
+    assert current["items"] and current["items"][0]["evidence"][0]["revision"] == 2
+
+    report = purge(settings, "prod", P0920, revision=1)
+
+    assert report.query_log_deleted == 1
+    remaining = rows(settings)
+    assert len(remaining) == 1
+    assert remaining[0]["items"][0]["packet_revisions"] == [{"packet_id": P0920, "revision": 2}]
+    call_tool("raw_search", {"query": "新版本仍然有效"}, settings=settings)
+    assert len(rows(settings)) == 2

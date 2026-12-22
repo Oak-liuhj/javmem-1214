@@ -1,7 +1,7 @@
 """javmem regress（U2 甲，D205 ①）里不要真数据、不要 Neo4j、不要 docker 的那几块：套件写错了怎么报、证据命中率的算法
 （照 J2.15）、和基准比的规矩、记账核一遍、测试图那几道保险。两个系统都跑，很快。
 
-GitHub 那一层（编的小套件整个跑一遍）在 tests/test_regress_mini.py，只在 ubuntu 跑。
+GitHub 那一层（编的小套件整个跑一遍）在 tests/extra/test_regress_mini.py，只在 ubuntu 跑。
 """
 
 from __future__ import annotations
@@ -16,7 +16,6 @@ from javmem.evaluation.regress import evidence
 from javmem.evaluation.regress import graph as regress_graph
 from javmem.evaluation.regress import run as regress
 from javmem.evaluation.regress.suite import load_suite
-from javmem.infrastructure.graph import mounts
 from javmem.shared.runtime.config import ConfigError
 from javmem.shared.runtime.usage import TokenLedger
 
@@ -278,12 +277,12 @@ def test_never_wipes_a_directory_that_is_not_its_own(tmp_path: Path) -> None:
 
 
 def test_docker_desktop_mount_paths() -> None:
-    assert mounts.same_dir("/run/desktop/mnt/host/q/demo/regress/graph/data",
+    assert regress_graph.same_dir("/run/desktop/mnt/host/q/demo/regress/graph/data",
                                    Path("Q:/demo/regress/graph/data"))
-    assert not mounts.same_dir("/run/desktop/mnt/host/q/demo/graph-test-neo4j/data",
+    assert not regress_graph.same_dir("/run/desktop/mnt/host/q/demo/graph-test-neo4j/data",
                                        Path("Q:/demo/regress/graph/data"))
-    assert mounts.host_dir("/run/desktop/mnt/host/q/x/y/data") == Path("Q:/x/y/data")
-    assert mounts.same_dir("/home/runner/graph/data/", Path("/home/runner/graph/data"))
+    assert regress_graph.host_dir("/run/desktop/mnt/host/q/x/y/data") == Path("Q:/x/y/data")
+    assert regress_graph.same_dir("/home/runner/graph/data/", Path("/home/runner/graph/data"))
 
 
 # ---------- 录好的回复 ----------

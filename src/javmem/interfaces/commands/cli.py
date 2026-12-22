@@ -25,7 +25,7 @@ def build_parser(*, query_only: bool = False) -> argparse.ArgumentParser:
     from javmem.interfaces.commands import extensions
     from javmem.interfaces.evaluation import commands as evaluation
     from javmem.interfaces.extraction import extract, verify, windows, write
-    from javmem.interfaces.governance import entities, export, review, withdrawal
+    from javmem.interfaces.governance import entities, export, review, sharing, withdrawal
     from javmem.interfaces.intake import commands as intake
     from javmem.interfaces.operations import commands as operations
 
@@ -42,6 +42,7 @@ def build_parser(*, query_only: bool = False) -> argparse.ArgumentParser:
     verify.register(commands)
     write.register(commands)
     withdrawal.register(commands)
+    sharing.register(commands)
     review.register(commands)
     entities.register(commands)
     export.register(commands)
@@ -59,6 +60,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
     arguments = sys.argv[1:] if argv is None else argv
+    if arguments and arguments[0] == "query-service":
+        from javmem.application.query.service import main as service_main
+
+        return service_main(list(arguments[1:]))
     query_only = bool(arguments) and arguments[0] in query.QUERY_COMMANDS
     args = build_parser(query_only=query_only).parse_args(arguments)
     try:

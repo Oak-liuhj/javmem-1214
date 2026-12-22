@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from helpers import World
+from memory_graph import MemoryGraph
 from test_relcheck import relation
 from test_write import day_packet, deliver, l3_fact, write
 
@@ -30,7 +31,6 @@ from javmem.application.graph.sync import (
     sync,
 )
 from javmem.domain.extraction.window import Window
-from javmem.evaluation.testing.memory_graph import MemoryGraph
 from javmem.infrastructure.graph import dirty, neo
 from javmem.infrastructure.graph.config import GraphSettings
 from javmem.infrastructure.graph.gate import AdmitAll, GateItem, GateResult, Verdict
@@ -98,6 +98,24 @@ def connect_graph(world: World, graph: MemoryGraph | None = None) -> MemoryGraph
     finally:
         conn.close()
     return graph
+
+
+class StopsHalfWay(MemoryGraph):
+    """stop 以后头一次清空，清到一半停了：边都删了，点还剩一半。"""
+
+    stop = False
+
+    def wipe(self, *batch: int) -> None:
+        if not self.stop:
+            return super().wipe(*batch)
+        self.stop = False
+        self.relations.clear()
+        self.involves.clear()
+        self.alias_of.clear()
+        for rows in self.nodes.values():
+            for one in sorted(rows)[::2]:
+                del rows[one]
+        raise neo.GraphUnavailable("ServiceUnavailable")
 
 
 def run_sync(world: World, graph: MemoryGraph, *, mode: str = "incremental", gate=None, embedder=None, chunk: int = 500):
@@ -723,32 +741,6 @@ def test_graph_commands_need_a_password_and_refuse_repo_paths(world: World, caps
     assert "仓库里" in capsys.readouterr().out
     assert main(["graph", "rebuild", "--library", "prod"]) == 2
     assert "--yes" in capsys.readouterr().out
-
-
-# ---------- 主图查不到支线（第 6 步留下的） ----------
-
-
-def test_the_side_line_never_reaches_the_main_graph(world: World) -> None:
-    from test_side import PACKET_ID, FakeGraph, _packet, _ran
-
-    from javmem.application.comparison.store import SideStore
-
-    _packet(world)
-    side_graph = FakeGraph()
-    with SideStore.open(world.data, "prod") as store:
-        _ran(world, store, side_graph)
-    assert side_graph.groups  # 支线跑完了这一包，体检库里有它那一组
-    graph = connect_graph(world)
-    write(world, rich_extract).close()
-    run_sync(world, graph)
-    text = "\n".join(export_lines(graph))
-    labels, types = graph.labels_and_types()
-    assert set(labels) <= neo.OUR_LABELS and set(types) <= neo.OUR_TYPES
-    for group_id, episodes in side_graph.groups.items():
-        assert group_id not in text and PACKET_ID not in text
-        assert all(str(one["uuid"]) not in text for one in episodes)
-    with pytest.raises(ConfigError, match="体检库"):
-        GraphSettings.from_env({"JAVMEM_GRAPH_NEO4J_URI": "bolt://127.0.0.1:7690"})
 
 
 from test_merging import merged_world  # noqa: E402,F401  合并那条测试用它的账本

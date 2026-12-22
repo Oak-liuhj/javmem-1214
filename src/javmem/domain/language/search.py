@@ -14,7 +14,7 @@
   一样的就只存一份。代价是查 `10月` 也会查到“10-15人”这种范围。
 - 别的照原样。中文写的数（五万、三点五）不换，只在日期里换（十月十五日）。
 
-改了写法要换 VERSION，加一个账本迁移重算原文索引里存的那一份（见 javmem.infrastructure.storage.raw_index.fill_norm）。
+改了写法要换 VERSION，加一个账本迁移重算原文索引里存的那一份（见 javmem.raw.index.fill_norm）。
 """
 
 from __future__ import annotations
@@ -24,7 +24,9 @@ import unicodedata
 from decimal import Decimal
 
 from javmem.domain.language.numbers import MAX_DIGITS, cn_number
-from javmem.shared.runtime.timeutil import MAX_DAY, MAX_MONTH
+
+MAX_DAY = 31
+MAX_MONTH = 12
 
 VERSION = "s1"
 OPEN, CLOSE = "⟦", "⟧"

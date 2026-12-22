@@ -45,8 +45,7 @@ from javmem.domain.extraction.normalize import (
     quote_body,
 )
 
-_MIN_QUOTED_CONTEXT_CHARS = 2
-
+MIN_BODY_CHARS = 2
 
 L2_VERSION = "l2-v4"
 
@@ -159,11 +158,12 @@ class Window:
         }
 
 
-def _chars(lines: Iterable[Line]) -> int:
+def window_chars(lines: Iterable[Line]) -> int:
+    """统计窗口实际包含的字符数。"""
     return sum(len(line.text) for line in lines)
 
 
-def _pieces(units: Iterable[Unit], config: WindowConfig) -> list[Unit]:
+def window_pieces(units: Iterable[Unit], config: WindowConfig) -> list[Unit]:
     """去掉不进窗口的句子；一句话（一封邮件）超过 max_chars 的，在句子之间拆成几段。"""
     pieces: list[Unit] = []
     for unit in units:
@@ -171,7 +171,7 @@ def _pieces(units: Iterable[Unit], config: WindowConfig) -> list[Unit]:
         if not lines:
             continue
         kept = replace(unit, lines=lines)
-        if _chars(lines) <= config.max_chars:
+        if window_chars(lines) <= config.max_chars:
             pieces.append(kept)
             continue
         part, current, size = 1, [], 0
@@ -185,12 +185,12 @@ def _pieces(units: Iterable[Unit], config: WindowConfig) -> list[Unit]:
     return pieces
 
 
-def _pack(units: Sequence[Unit], config: WindowConfig) -> list[tuple[int, int]]:
+def pack_windows(units: Sequence[Unit], config: WindowConfig) -> list[tuple[int, int]]:
     """按顺序装，装满就开下一个。返回每个窗口的 [起, 止)。"""
     groups = []
     start, size = 0, 0
     for index, unit in enumerate(units):
-        chars = _chars(unit.lines)
+        chars = window_chars(unit.lines)
         if index > start and (size + chars > config.max_chars or index - start >= config.max_units):
             groups.append((start, index))
             start, size = index, 0
@@ -242,7 +242,7 @@ def _keep_head(lines: Sequence[Line], room: int) -> list[_Shown]:
     return kept
 
 
-def _context(
+def window_context(
     before: Sequence[Unit], end: int, history: Sequence[Unit], start: datetime, config: WindowConfig
 ) -> list[tuple[Unit, list[_Shown]]]:
     """窗口前面带的上文：before[:end] 从后往前取，不够再取 history（上一包）的末尾。"""
@@ -267,22 +267,24 @@ def _context(
     return chosen
 
 
-class _Assembler:
+class WindowAssembler:
     """一个窗口一个：按顺序编号，记住前面放过的原文，引用的旧话已经有了就不再放。"""
 
     def __init__(self) -> None:
+        """初始化当前实例所需的配置和运行状态。"""
         self.targets = 0
         self.contexts = 0
         self.seen = ""
         self.blocks: list[WindowBlock] = []
 
     def add(self, unit: Unit, shown: Iterable[_Shown], *, context: bool, thread_no: int | None = None) -> None:
+        """添加一段可作为证据的原文。"""
         kept = []
         for item in shown:
             line = item.line
             if line.kind == QUOTED:
                 body = quote_body(line.text)
-                if len(body) < _MIN_QUOTED_CONTEXT_CHARS or body in self.seen:
+                if len(body) < MIN_BODY_CHARS or body in self.seen:
                     continue
             if context or not line.target:
                 self.contexts += 1
@@ -330,133 +332,50 @@ class _Assembler:
             )
 
     def add_unit(self, unit: Unit, *, thread_no: int | None = None) -> None:
+        """将规整单元纳入当前窗口。"""
         self.add(unit, (_Shown(line, line.text, "") for line in unit.lines), context=False, thread_no=thread_no)
 
     def add_context(self, chosen: Sequence[tuple[Unit, list[_Shown]]], thread_no: int | None = None) -> None:
+        """加入辅助理解的上下文并保留证据边界。"""
         for unit, shown in chosen:
             self.add(unit, shown, context=True, thread_no=thread_no)
 
     def window(self, window_id: str, source: str, channel: str, scope: Scope) -> Window | None:
+        """生成带来源和上下文的完整窗口。"""
         if not self.targets:
             return None
         return Window(window_id, source, channel, scope, tuple(self.blocks))
 
 
-class _Numbering:
+class WindowNumbering:
     """窗口编号：第一句能当证据的话在哪个包，就叫 包号#w第几个。"""
 
     def __init__(self) -> None:
+        """初始化当前实例所需的配置和运行状态。"""
         self.counts: dict[str, int] = defaultdict(int)
 
     def next(self, packet_id: str) -> str:
+        """为下一个窗口分配包内序号。"""
         self.counts[packet_id] += 1
         return f"{packet_id}#w{self.counts[packet_id]}"
 
 
 def _chat_windows(
-    packet: NormalizedPacket, previous: NormalizedPacket | None, config: WindowConfig, number: _Numbering
+    packet: NormalizedPacket, previous: NormalizedPacket | None, config: WindowConfig, number: WindowNumbering
 ) -> list[Window]:
-    pieces = _pieces(packet.units, config)
-    history = _pieces(previous.units, config) if previous is not None else []
+    pieces = window_pieces(packet.units, config)
+    history = window_pieces(previous.units, config) if previous is not None else []
     windows = []
-    for start, end in _pack(pieces, config):
+    for start, end in pack_windows(pieces, config):
         group = pieces[start:end]
-        assembler = _Assembler()
-        assembler.add_context(_context(pieces, start, history, group[0].said_at, config))
+        assembler = WindowAssembler()
+        assembler.add_context(window_context(pieces, start, history, group[0].said_at, config))
         for unit in group:
             assembler.add_unit(unit)
         if assembler.targets:  # 只有上文的不出窗口，也不占编号
             window = assembler.window(number.next(packet.packet_id), packet.header.source, "chat", packet.scope)
             if window is not None:
                 windows.append(window)
-    return windows
-
-
-def _thread_key(order: dict[str, int], unit: Unit) -> tuple[float, int, str, int, int, str]:
-    message = unit.mail.message_id if unit.mail is not None else ""
-    return (
-        unit.said_at.timestamp(),
-        order.get(unit.packet_id, len(order)),
-        unit.packet_id,
-        unit.section_no,
-        unit.part,
-        message,
-    )
-
-
-def _threads(units: Iterable[Unit], order: dict[str, int]) -> dict[str, list[Unit]]:
-    threads: dict[str, list[Unit]] = defaultdict(list)
-    for unit in units:
-        assert unit.mail is not None
-        threads[unit.mail.thread_id].append(unit)
-    for thread in threads.values():
-        thread.sort(key=lambda unit: _thread_key(order, unit))
-    return threads
-
-
-def _first_target_packet(units: Iterable[Unit]) -> str:
-    return next(unit.packet_id for unit in units if any(line.target for line in unit.lines))
-
-
-def _mail_windows(
-    packets: Sequence[NormalizedPacket],
-    pool: Sequence[NormalizedPacket],
-    config: WindowConfig,
-    number: _Numbering,
-) -> list[Window]:
-    order = {packet.packet_id: index for index, packet in enumerate(packets)}
-    groups: dict[tuple[str, Scope], list[Unit]] = defaultdict(list)
-    for packet in packets:
-        groups[(packet.header.source, packet.scope)].extend(_pieces(packet.units, config))
-    earlier: dict[tuple[str, Scope], list[Unit]] = defaultdict(list)
-    for packet in pool:
-        earlier[(packet.header.source, packet.scope)].extend(_pieces(packet.units, config))
-
-    windows: list[Window] = []
-    for key in sorted(groups):
-        source, scope = key
-        threads = _threads(groups[key], order)
-        before = _threads(earlier.get(key, []), {})
-        ordered = sorted(threads.items(), key=lambda item: (_thread_key(order, item[1][0]), item[0]))
-
-        batch: list[tuple[str, list[Unit]]] = []
-        size = count = 0
-
-        def emit(parts: Sequence[tuple[str, list[Unit], list[Unit]]]) -> None:
-            """parts 是 (往来串, 这个窗口里它的信, 它前面的信)。"""
-            assembler = _Assembler()
-            for thread_no, (_, units, prior) in enumerate(parts, 1):
-                if prior:
-                    assembler.add_context(_context(prior, len(prior), (), units[0].said_at, config), thread_no)
-                for unit in units:
-                    assembler.add_unit(unit, thread_no=thread_no)
-            if assembler.targets:
-                first = _first_target_packet(unit for _, units, _ in parts for unit in units)
-                window = assembler.window(number.next(first), source, "email", scope)
-                if window is not None:
-                    windows.append(window)
-
-        def flush() -> None:
-            nonlocal batch, size, count
-            if batch:
-                emit([(thread_id, units, before.get(thread_id, [])) for thread_id, units in batch])
-            batch, size, count = [], 0, 0
-
-        for thread_id, units in ordered:
-            chars = sum(_chars(unit.lines) for unit in units)
-            if chars > config.max_chars or len(units) > config.max_units:
-                # 一个往来串自己就超了：按封拆开，后面的带前面的当上文
-                flush()
-                for start, end in _pack(units, config):
-                    prior = [*before.get(thread_id, []), *units[:start]]
-                    emit([(thread_id, units[start:end], prior)])
-                continue
-            if batch and (size + chars > config.max_chars or count + len(units) > config.max_units):
-                flush()
-            batch.append((thread_id, units))
-            size += chars
-            count += len(units)
-        flush()
     return windows
 
 
@@ -488,7 +407,7 @@ def build_windows(
     )
     ordered = sorted(batch, key=lambda packet: (packet.header.covers_from.timestamp(), packet.packet_id))
     known = {packet.packet_id: packet for packet in (*pool, *ordered)}
-    number = _Numbering()
+    number = WindowNumbering()
     windows: list[Window] = []
     for packet in ordered:
         if packet.header.channel == "email":
@@ -504,6 +423,9 @@ def build_windows(
             previous = None
         windows.extend(_chat_windows(packet, previous, config, number))
     mail = [packet for packet in ordered if packet.header.channel == "email"]
-    mail_pool = [packet for packet in pool if packet.header.channel == "email"]
-    windows.extend(_mail_windows(mail, mail_pool, config, number))
+    if mail:  # 邮件的切法在额外那一份（javmem.domain.extraction.window_mail，D314 ③）：邮件包只有装了那一半才规整得出来
+        from javmem.domain.extraction.window_mail import mail_windows
+
+        mail_pool = [packet for packet in pool if packet.header.channel == "email"]
+        windows.extend(mail_windows(mail, mail_pool, config, number))
     return windows

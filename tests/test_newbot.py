@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import hashlib
 import io
 import json
 import re
@@ -334,6 +335,104 @@ def test_a_lexicon_without_a_bot_list_gets_none(tmp_path: Path, data_dir: Path, 
     assert "别名表没写 Bot 名单：不加" in capsys.readouterr().out
     assert configs.lexicon.read_text(encoding="utf-8") == no_bots
     writer_options(configs.settings())
+
+
+# ---------- 机器读的输出（--json，D443：工作台“自动建格子”读） ----------
+
+
+def add_json(configs: Configs, capsys: pytest.CaptureFixture[str], *argv: str, code: int = 0) -> dict[str, object]:
+    """跑一回 sources add --json：退出码对上，标准输出整个就是一份 JSON（人看的那几行不打）。"""
+    assert main(["sources", "add", *argv, "--json"]) == code
+    found = json.loads(capsys.readouterr().out)
+    assert isinstance(found, dict)
+    return found
+
+
+def sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def test_json_draft_says_the_stream_the_zone_the_identity_the_fingerprint_and_the_files(
+        configs: Configs, capsys: pytest.CaptureFixture[str]) -> None:
+    newbot.note_pending(configs.data / "logs", "kite-club-a", framework="demo-chat", waiting=3, bot="Kite Club",
+                        convert_config=str(configs.convert))
+    before = configs.snapshot()
+    assert add(configs, "kite-club-a") == 0  # 人看的那一份：照旧，指纹一样
+    human = FINGERPRINT.search(capsys.readouterr().out)
+    draft = add_json(configs, capsys, "kite-club-a", "--convert-config", str(configs.convert))
+    assert human is not None and draft["fingerprint"] == human.group(1)
+    assert draft["format"] == newbot.ADD_FORMAT and draft["written"] is False and draft["can_write"] is True
+    assert (draft["stream"], draft["source_id"], draft["bot"], draft["framework"], draft["waiting"], draft["from_list"]) == (
+        "kite-club-a", "kite-club-a", "Kite Club", "demo-chat", 3, True)
+    assert (draft["zone"], draft["zone_new"]) == ("kite-club", True) and draft["zone_why"] == "照名字开的新区"
+    assert draft["identity"] == {"name": "kite-club", "new": True, "env": "prod", "partitions": ["kite-club", "general"],
+                                 "sensitive": [], "narrow": True}
+    assert draft["warnings"] == [] and draft["missing"] == []
+    files = draft["files"]
+    assert isinstance(files, list)
+    assert [(one["kind"], one["label"], one["path"]) for one in files] == [
+        ("sources", "来源登记", str(configs.sources)), ("convert", "转换规则", str(configs.convert)),
+        ("access", "身份", str(configs.access)), ("lexicon", "别名表", str(configs.lexicon))]
+    assert all(one["auto"] is True and one["why_not"] is None and one["lines"] for one in files)
+    assert all("backup" not in one and "on_disk" not in one for one in files)
+    assert configs.snapshot() == before and not list(configs.sources.parent.glob("*.bak-*"))  # 只拟，什么都没写
+
+    assert main(["sources", "add", "kite-club-a", "--yes", "--confirm", str(draft["fingerprint"]), "--json"]) == 0
+    written = json.loads(capsys.readouterr().out)
+    assert written["written"] is True and written["fingerprint"] == draft["fingerprint"]
+    assert written["pending_dropped"] is True and newbot.read_pending(configs.data / "logs") == []
+    for planned, done in zip(files, written["files"], strict=True):
+        path = Path(done["path"])
+        assert path.read_bytes() != before[path]
+        assert done["sha256"] == planned["sha256"] == sha(path.read_bytes()) and done["on_disk"] is True  # 写完那一刻
+        backup = Path(done["backup"])
+        assert backup.parent == path.parent and backup.name.startswith(f"{path.name}.bak-")
+        assert backup.read_bytes() == before[path]
+
+
+def test_json_for_an_existing_zone_says_the_identity_is_not_added_and_lists_only_the_files_it_writes(
+        configs: Configs, capsys: pytest.CaptureFixture[str]) -> None:
+    draft = add_json(configs, capsys, "garden-new", "--bot", "Garden", "--framework", "demo-chat", "--zone", "garden",
+                     "--convert-config", str(configs.convert))
+    assert (draft["zone"], draft["zone_new"], draft["zone_why"]) == ("garden", False, "你给的")
+    assert draft["identity"] == {"name": "garden", "new": False, "env": "prod", "partitions": ["garden", "general"],
+                                 "sensitive": [], "narrow": True}
+    assert [one["kind"] for one in draft["files"]] == ["sources", "convert", "lexicon"]  # 身份已经有，不动
+
+
+def test_json_draft_of_an_unrecognised_layout_has_no_hash_for_that_file(tmp_path: Path, data_dir: Path,
+                                                                        monkeypatch: pytest.MonkeyPatch,
+                                                                        capsys: pytest.CaptureFixture[str]) -> None:
+    block_style = LEXICON.replace('  - names: ["garden-a", "Garden Keeper", "Keeper"]  # 乙\n',
+                                  "  - names:  # 乙\n      - garden-a\n      - Garden Keeper\n      - Keeper\n")
+    configs = write_configs(tmp_path, monkeypatch, data_dir, lexicon=block_style)
+    draft = add_json(configs, capsys, "garden-b", "--bot", "Garden Keeper", "--framework", "demo-chat",
+                     "--convert-config", str(configs.convert))
+    assert draft["can_write"] is False
+    lexicon = next(one for one in draft["files"] if one["kind"] == "lexicon")
+    assert lexicon["auto"] is False and lexicon["sha256"] is None and lexicon["why_not"]
+    assert lexicon["manual"] == ['names 里加上 "garden-b"']
+    assert all(one["sha256"] and one["manual"] == [] for one in draft["files"] if one["kind"] != "lexicon")
+
+
+def test_json_without_the_identity_config_says_what_is_missing(configs: Configs, monkeypatch: pytest.MonkeyPatch,
+                                                               capsys: pytest.CaptureFixture[str]) -> None:
+    monkeypatch.delenv("JAVMEM_ACCESS_FILE")
+    draft = add_json(configs, capsys, "kite-club-a", "--bot", "Kite Club", "--framework", "demo-chat", "--no-convert")
+    assert draft["identity"] is None and draft["missing"] == ["身份配置（JAVMEM_ACCESS_FILE）"]
+    assert draft["can_write"] is False and [one["kind"] for one in draft["files"]] == ["sources", "lexicon"]
+
+
+def test_json_refusals_print_nothing_on_stdout(configs: Configs, capsys: pytest.CaptureFixture[str]) -> None:
+    before = configs.snapshot()
+    assert main(["sources", "add", "desk-bot", "--bot", "Desk Helper", "--framework", "demo-chat", "--json"]) == 2
+    said = capsys.readouterr()
+    assert said.out == "" and "已经登记了" in said.err  # 出错照旧：标准错误里一句，退出码 2
+    assert main(["sources", "add", "kite-club-a", "--bot", "Kite Club", "--framework", "demo-chat", "--no-convert",
+                 "--yes", "--confirm", "0000000000", "--json"]) == 2
+    said = capsys.readouterr()
+    assert said.out == "" and "指纹对不上" in said.err
+    assert configs.snapshot() == before
 
 
 # ---------- 单子 ----------

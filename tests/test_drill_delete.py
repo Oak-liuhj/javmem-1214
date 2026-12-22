@@ -199,7 +199,7 @@ def test_a_vector_cache_left_behind_is_caught(mini: Path, tmp_path: Path, drill_
     """做法第 2 节验收：故意不清一样（不删向量缓存），演练要报“没过：向量 N 处”。"""
     import javmem.application.governance.withdraw as withdraw_module
 
-    monkeypatch.setattr(withdraw_module, "_clean_vectors", lambda settings, vectors_dir, vacuum=False: 0)
+    monkeypatch.setattr(withdraw_module, "clean_vectors", lambda settings, vectors_dir, vacuum=False: 0)
     code, result, _ = _drill(tmp_path, mini, "--packet", FIRST, "--purge")
     out = capsys.readouterr().out
     assert code == 1
@@ -500,7 +500,8 @@ def test_the_drill_with_the_graph(mini: Path, tmp_path: Path, drill_env: None, m
 @pytest.fixture
 def original_graph(mini: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, object]:
     """小世界一的一份接上“原来那个图”（内存图顶替 Neo4j）、整张同步过：演练的 --from。返回 (数据目录, 那个图)。"""
-    from javmem.evaluation.testing.memory_graph import MemoryGraph
+    from memory_graph import MemoryGraph
+
     from javmem.infrastructure.graph import neo
 
     source = tmp_path / "attached"
@@ -619,8 +620,9 @@ def test_every_loopback_spelling_of_the_shared_port_counts(uri: str) -> None:
 
 def test_a_given_graph_keeps_its_password(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """复审第 4 条：given 的图不去改默认密码（不空、又还是默认密码的图，核出来不演了，密码却被改了）；managed 新起的才改。"""
+    from memory_graph import MemoryGraph
+
     from javmem.evaluation.drill.delete import _require_empty_graph
-    from javmem.evaluation.testing.memory_graph import MemoryGraph
     from javmem.infrastructure.graph import neo
 
     calls: list[str] = []

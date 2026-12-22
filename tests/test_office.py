@@ -11,16 +11,13 @@ import re
 import subprocess
 import time
 from datetime import datetime
-from email.message import EmailMessage
 from pathlib import Path
 
 import pytest
 from officegen import make_docx, make_encrypted_office, make_ole2, make_xls, make_xlsx, rewrite_sheet
 from pdfgen import make_pdf
-from test_attachments import MAIL_FIXTURES, PATTERNS
-from test_pdf_child import imported
+from test_attachments import PATTERNS
 
-from javmem.domain.intake.packet import parse_packet
 from javmem.infrastructure.intake import attachments as reader
 
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
@@ -154,25 +151,3 @@ def test_a_missing_office_library_stops_the_import(tmp_path: Path, monkeypatch: 
     with pytest.raises(reader.PdfUnavailable) as caught:
         read(make_xlsx({"a": [["1"]]}), XLSX, "a.xlsx")
     assert "openpyxl" in str(caught.value)
-
-
-def test_mail_import_writes_the_office_text(tmp_path: Path) -> None:
-    message = EmailMessage()
-    message["From"] = "Tran Mai <tran.mai@example.org>"
-    message["To"] = "李明 <li.ming@example.com>"
-    message["Subject"] = "PI"
-    message["Date"] = "Tue, 03 Nov 2026 09:12:00 +0700"
-    message["Message-ID"] = "<office-0001@example.org>"
-    message.set_content("Hi Ming,\n\nPI attached.\n")
-    message.add_attachment(make_xlsx({"PI": [["Item", "Qty"], ["Table", 2000]]}), maintype="application",
-                           subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet", filename="PI.xlsx")
-    path = tmp_path / "in" / "pi.eml"
-    path.parent.mkdir(parents=True)
-    path.write_bytes(bytes(message))
-    report = imported(tmp_path, path)
-    assert report.attachments == {"full": 1}
-    [packet] = (tmp_path / "out" / "mail-sales-a").glob("*.md")
-    [body] = parse_packet(packet.read_bytes(), filename=packet.name).attachments
-    assert (body.name, body.text) == ("PI.xlsx", "full")
-    assert [line.text for line in body.lines] == ["[工作表 PI]", "Item\tQty", "Table\t2000"]
-    assert MAIL_FIXTURES.is_dir()

@@ -57,31 +57,6 @@ def open_pairs(world: World) -> list[list[str]]:
         " AND json_extract(claims, '$.reason') = 'same_time'")]
 
 
-def test_relation_evidence_failure_rolls_back_the_whole_window_and_allows_retry(world: World) -> None:
-    """证据写到一半报错时，关系、说法、证据和包状态一起回滚。重试不会产生重复记录。"""
-    deliver(world, day_packet("2026-11-01", "我：X1 票据在海港银行。"))
-    (item,) = checked_items(world, bank_extract)
-    done = list(item.window.packets)
-    with closing(world.ledger()) as conn:
-        writer = LedgerWriter(conn, extracted_by="l3-v1 fake", embedding_model="fake")
-        conn.execute(
-            "CREATE TEMP TRIGGER interrupt_evidence AFTER INSERT ON relation_evidence "
-            "BEGIN SELECT RAISE(ABORT, 'evidence interrupted'); END"
-        )
-        with pytest.raises(sqlite3.IntegrityError, match="evidence interrupted"):
-            writer.write_window(item, {}, done=done)
-        assert not conn.in_transaction
-        assert conn.execute("SELECT extraction FROM packets").fetchone()[0] == "queued"
-        for table in ("relations", "relation_claims", "relation_evidence"):
-            assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
-
-        conn.execute("DROP TRIGGER interrupt_evidence")
-        assert writer.write_window(item, {}, done=done)
-        assert conn.execute("SELECT extraction FROM packets").fetchone()[0] == "done"
-        for table in ("relations", "relation_claims", "relation_evidence"):
-            assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 1
-
-
 # ---------- S1：冻结的和同一个位置重发 ----------
 
 
@@ -385,3 +360,28 @@ def test_scoring_takes_the_kinship_of_each_claim(world: World) -> None:
     write(world, extract).close()
     side, _ = side_from_result(world.data, ["2026-11-01_2330_desk-bot", "2026-11-05_2330_desk-bot"], library="prod")
     assert sorted(one.fields["kinship"] for one in side.relations.values()) == ["Cousin", "cousin"]
+
+
+def test_relation_evidence_failure_rolls_back_the_whole_window_and_allows_retry(world: World) -> None:
+    """证据写到一半报错时，关系、说法、证据和包状态一起回滚。重试不会产生重复记录。"""
+    deliver(world, day_packet("2026-11-01", "我：X1 票据在海港银行。"))
+    (item,) = checked_items(world, bank_extract)
+    done = list(item.window.packets)
+    with closing(world.ledger()) as conn:
+        writer = LedgerWriter(conn, extracted_by="l3-v1 fake", embedding_model="fake")
+        conn.execute(
+            "CREATE TEMP TRIGGER interrupt_evidence AFTER INSERT ON relation_evidence "
+            "BEGIN SELECT RAISE(ABORT, 'evidence interrupted'); END"
+        )
+        with pytest.raises(sqlite3.IntegrityError, match="evidence interrupted"):
+            writer.write_window(item, {}, done=done)
+        assert not conn.in_transaction
+        assert conn.execute("SELECT extraction FROM packets").fetchone()[0] == "queued"
+        for table in ("relations", "relation_claims", "relation_evidence"):
+            assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 0
+
+        conn.execute("DROP TRIGGER interrupt_evidence")
+        assert writer.write_window(item, {}, done=done)
+        assert conn.execute("SELECT extraction FROM packets").fetchone()[0] == "done"
+        for table in ("relations", "relation_claims", "relation_evidence"):
+            assert conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0] == 1

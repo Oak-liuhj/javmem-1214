@@ -10,23 +10,19 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import sys
+from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable
-
+from typing import Any
 
 LOCAL_TZ = timezone(timedelta(hours=8))
+MIN_MAX_CHARS = 1000
 SECRET_PATTERNS = (
     re.compile(r"(?i)\bsk-[A-Za-z0-9_-]{12,}"),
     re.compile(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}"),
-    re.compile(
-        r"(?i)(\$?env:[A-Z0-9_]*(?:PASSWORD|API_KEY|TOKEN|SECRET)[A-Z0-9_]*\s*=\s*)([\"']?)([^\s\"']+)\2"
-    ),
-    re.compile(
-        r"(?i)((?:api[_-]?key|password|token|secret)\s*[:=]\s*)([\"']?)([^\s,}\"']+)\2"
-    ),
+    re.compile(r"(?i)(\$?env:[A-Z0-9_]*(?:PASSWORD|API_KEY|TOKEN|SECRET)[A-Z0-9_]*\s*=\s*)([\"']?)([^\s\"']+)\2"),
+    re.compile(r"(?i)((?:api[_-]?key|password|token|secret)\s*[:=]\s*)([\"']?)([^\s,}\"']+)\2"),
 )
 SENSITIVE_LABEL = "[已隐去:敏感值]"
 
@@ -69,7 +65,9 @@ def _redact(text: str) -> tuple[str, int]:
     count = 0
     result = text
     for pattern in SECRET_PATTERNS:
-        result, changed = pattern.subn(lambda match: match.group(1) + SENSITIVE_LABEL if match.lastindex else SENSITIVE_LABEL, result)
+        result, changed = pattern.subn(
+            lambda match: match.group(1) + SENSITIVE_LABEL if match.lastindex else SENSITIVE_LABEL, result
+        )
         count += changed
     return result.replace("\x00", "�"), count
 
@@ -191,8 +189,8 @@ def main() -> int:
     parser.add_argument("--include-file", action="append", default=[])
     parser.add_argument("--max-chars", type=int, default=18000)
     args = parser.parse_args()
-    if args.max_chars < 1000:
-        parser.error("--max-chars 不能小于 1000")
+    if args.max_chars < MIN_MAX_CHARS:
+        parser.error(f"--max-chars 不能小于 {MIN_MAX_CHARS}")
 
     files = _select_files(args.scope, args.cwd_contains, args.include_file)
     if not files:

@@ -13,11 +13,11 @@ from pathlib import Path
 import pytest
 from test_mail_rerun import PALLETS, SENDER, SOURCE, run
 
-from javmem.mailimport import parse_mail, read_head
-from javmem.packet import Rejected, parse_packet
-from javmem.packet.model import MailSection
-from javmem.raw.sentences import iter_sentences
-from javmem.redaction import default_patterns
+from javmem.application.intake.mailimport import parse_mail, read_head
+from javmem.domain.governance.redaction import default_patterns
+from javmem.domain.intake.packet import Rejected, parse_packet
+from javmem.domain.intake.packet.model import MailSection
+from javmem.domain.intake.sentences import iter_sentences
 
 PNG = b"\x89PNG\r\n\x1a\n" + bytes(range(256)) * 2  # 编的字节，图片不读
 JPEG = b"\xff\xd8\xff\xe0" + bytes(range(256)) * 3

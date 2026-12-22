@@ -13,8 +13,8 @@ from pathlib import Path
 import pytest
 import yaml
 
-from javmem import demo
-from javmem.cli import main
+from javmem.evaluation.examples import demo
+from javmem.interfaces.commands.cli import main
 
 REPO = Path(__file__).resolve().parents[1]
 MINI = REPO / "tests" / "fixtures" / "regress-mini"
@@ -67,15 +67,19 @@ def test_the_children_get_no_keys_no_addresses(tmp_path: Path) -> None:
 
 def test_ci_runs_the_demo_on_both_machines() -> None:
     """CI 两种机器都照 README 跑一遍演示（U3 戊）：装好 javmem 以后、跑测试以前，输出放 runner 的临时目录，不带密钥。
-    这样空的 Windows 上 README 那一圈也走一遍（下面那条走一整圈的测试只在 ubuntu 跑）。"""
+    这样空的 Windows 上 README 那一圈也走一遍（下面那条走一整圈的测试只在 ubuntu 跑）。12-14 起 ubuntu、windows 各是一个
+    job（windows 那几份只在 main、ci/ 上跑，D335），每一个里都要有这一步。"""
     workflow = yaml.safe_load((REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
-    steps = workflow["jobs"]["test"]["steps"]
-    names = [str(step.get("name") or step.get("uses")) for step in steps]
-    demo = next((step for step in steps if "javmem demo" in str(step.get("run") or "")), None)
-    assert demo is not None, "ci.yml 里没有跑 javmem demo 的那一步"
-    assert "if" not in demo, "演示那一步要两种机器都跑"
-    assert "RUNNER_TEMP" in demo["run"] and "secrets" not in str(demo)
-    assert names.index("安装") < steps.index(demo) < names.index("测试")
+    machines = {job["runs-on"] for job in workflow["jobs"].values()}
+    assert machines == {"ubuntu-latest", "windows-latest"}
+    for job in workflow["jobs"].values():
+        steps = job["steps"]
+        names = [str(step.get("name") or step.get("uses")) for step in steps]
+        demo = next((step for step in steps if "javmem demo" in str(step.get("run") or "")), None)
+        assert demo is not None, f"ci.yml 里 {job['runs-on']} 那一个没有跑 javmem demo 的那一步"
+        assert "if" not in demo, "演示那一步要两种机器都跑"
+        assert "RUNNER_TEMP" in demo["run"] and "secrets" not in str(demo)
+        assert names.index("安装") < steps.index(demo) < names.index("测试")
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="走一整圈的只在 ubuntu 跑（D205 ①：Windows 那一路一分钟不加）")

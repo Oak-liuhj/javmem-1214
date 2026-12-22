@@ -13,12 +13,12 @@ from test_relations_write import bank_extract, mail_relations, resent
 from test_withdraw_mail import MASK, SENDER, delivered, two_mails
 from test_write import day_packet, deliver, write
 
-from javmem.cli import main
-from javmem.config import Settings
-from javmem.decisions import export_decisions, import_decisions
-from javmem.ledger import open_ledger
-from javmem.review import ReviewError, freeze, open_items
-from javmem.withdraw import export_records, withdraw
+from javmem.application.governance.decisions import export_decisions, import_decisions
+from javmem.application.governance.review import ReviewError, freeze, open_items
+from javmem.application.governance.withdraw import export_records, withdraw
+from javmem.infrastructure.storage.ledger import open_ledger
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.config import Settings
 
 
 def one_relation(world: World) -> str:

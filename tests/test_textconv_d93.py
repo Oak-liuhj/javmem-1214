@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from javmem.textconv import html_to_text
+from javmem.infrastructure.intake.textconv import html_to_text
 
 
 def test_a_data_uri_after_an_attribute_with_a_gt_inside_quotes_is_dropped() -> None:

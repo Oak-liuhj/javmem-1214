@@ -4,8 +4,17 @@ from __future__ import annotations
 
 import pytest
 
-from javmem.pipeline import answers
-from javmem.pipeline.answers import DROP, KEEP_BOTH, KEEP_FROZEN, KEEP_HIDDEN, KEEP_NEW, code_of, find_code, interpret
+from javmem.domain.governance import answers
+from javmem.domain.governance.answers import (
+    DROP,
+    KEEP_BOTH,
+    KEEP_FROZEN,
+    KEEP_HIDDEN,
+    KEEP_NEW,
+    code_of,
+    find_code,
+    interpret,
+)
 
 
 def test_the_code_follows_the_content_not_the_row() -> None:
@@ -65,6 +74,86 @@ def test_finding_the_code_in_a_question(text: str, code: str | None) -> None:
 )
 def test_answers_to_a_frozen_conflict(text: str, decision: str | None) -> None:
     assert interpret("frozen_conflict", text, new_names=["冉北辰"], old_names=["苗一帆"]) == decision
+
+
+# 外部内容说的和主人说的对不上，Bot 问“要不要照来信改？”（D322）：照平常的说法答，认得出是照改还是不改（复核低5）
+@pytest.mark.parametrize(
+    ("text", "decision"),
+    [
+        *((text, KEEP_NEW) for text in (
+            "照邮件改。", "按邮件改吧。", "照来信改。", "就照邮件的改", "以邮件为准。", "以来信为准", "按邮件说的改", "邮件是对的。", "邮件说得对", "邮件没错，改。",
+            "那就按邮件的。", "听他们的。", "改成邮件里的。", "用邮件里的", "邮件没说错", "要。", "要改", "对，以邮件为准。", "照他们说的改", "我记错了，照邮件改。",
+            "按信上的来", "请照邮件改一下", "是邮件说的对")),
+        *((text, KEEP_FROZEN) for text in (
+            "邮件说错了。", "邮件写错了，不改。", "来信不对。", "邮件搞错了", "他们搞错了。", "对方说错了", "邮件是错的", "别照邮件改。", "不用照邮件改", "不用管邮件。",
+            "以我说的为准。", "按我说的来", "听我的。", "我说的对。", "按原来的。", "照原计划。", "维持原样", "别听他们的", "邮件不准", "邮件说错日子了")),
+        *((text, None) for text in (
+            "可能邮件说错了。", "邮件说错了没？", "是不是邮件说错了", "我说错了。", "不以邮件为准", "上次就是照邮件改的。", "我当时就是按邮件说的。", "邮件说的对方改了。",
+            "照我说的改。", "邮件对不对", "邮件错不了", "好像是照邮件改", "先看看邮件。", "邮件我没看。", "邮件说的对不上", "不按我说的", "你说的对不对", "谁说照邮件改了。", "应该是邮件说错了。", "货代的邮件和王总的信说错了。",
+            "按邮件改的话你再看看")),
+    ],
+)
+def test_answers_about_what_a_mail_said(text: str, decision: str | None) -> None:
+    assert interpret("frozen_conflict", text, new_names=["12-09"], old_names=["12-03"], outer=True) == decision
+
+
+@pytest.mark.parametrize("text", ["可能是 12-09。", "估计不用改。", "好像是 12-03", "搞不好要照来信改"])
+def test_not_being_sure_is_not_an_answer(text: str) -> None:
+    assert interpret("frozen_conflict", text, new_names=["12-09"], old_names=["12-03"], outer=True) is None
+
+
+@pytest.mark.parametrize("text", ["按我说的来。", "以我说的为准。", "照邮件改。", "邮件说错了。", "我说的对。"])
+def test_whose_words_they_are_matters(text: str) -> None:
+    """冻结着的原值和主人自己后来说的对不上，问“要不要照新说的改”：“按我说的”多半是说新的，和邮件没关系的也不该认这几样，不定。"""
+    assert interpret("frozen_conflict", text, new_names=["12-09"], old_names=["12-03"]) is None
+    assert interpret("soft_change", text, change="D") is None
+
+
+# 问的是同一条停没停、结束没结束：同一句“没停”，看邮件说的是哪一边。(回答, 主人说在做邮件说先停了, 反过来)
+LOOKS = [("没停。", KEEP_FROZEN, KEEP_NEW), ("没停，还在做。", KEEP_FROZEN, KEEP_NEW), ("停了。", KEEP_NEW, KEEP_FROZEN), ("先停吧。", KEEP_NEW, KEEP_FROZEN),
+         ("对，暂停了", KEEP_NEW, KEEP_FROZEN), ("不用改，没停", KEEP_FROZEN, None), ("还在吗？", None, None), ("可能停了。", None, None),
+         ("还停着呢。", None, None), ("还停着。", KEEP_NEW, KEEP_FROZEN), ("恢复了。", KEEP_FROZEN, KEEP_NEW)]
+# (回答, 主人说在邮件说转走了、离开了, 反过来：主人说转走了邮件又当它还在)
+PLACES = [("还在。", KEEP_FROZEN, KEEP_NEW), ("没转走。", KEEP_FROZEN, KEEP_NEW), ("早就转走了。", KEEP_NEW, KEEP_FROZEN), ("已经离职了", KEEP_NEW, KEEP_FROZEN),
+          ("又回来了。", KEEP_FROZEN, KEEP_NEW), ("他早走了", KEEP_NEW, KEEP_FROZEN), ("不在了。", KEEP_NEW, KEEP_FROZEN), ("下个月就不在那边了。", None, None),
+          ("走了个流程。", None, None), ("没停。", None, None), ("不用改，还在。", KEEP_FROZEN, None), ("没离开，改吧", None, KEEP_NEW),
+          ("李知远还在海港银行。", KEEP_FROZEN, KEEP_NEW), ("他还在那边", KEEP_FROZEN, KEEP_NEW), ("还在东岸证券。", None, None), ("从东岸转走了。", None, None),
+          ("李知远上周从海港银行离职了。", KEEP_NEW, KEEP_FROZEN), ("还在办手续。", None, None), ("没走流程呢。", None, None), ("邮件还在吗", None, None)]
+
+
+@pytest.mark.parametrize(("text", "held", "resumed"), LOOKS, ids=[one[0] for one in LOOKS])
+def test_whether_it_is_on_hold(text: str, held: str | None, resumed: str | None) -> None:
+    assert interpret("frozen_conflict", text, new_state="paused", old_state="active") == held
+    assert interpret("frozen_conflict", text, new_state="active", old_state="paused") == resumed
+
+
+@pytest.mark.parametrize(("text", "gone", "back"), PLACES, ids=[one[0] for one in PLACES])
+def test_whether_it_is_over(text: str, gone: str | None, back: str | None) -> None:
+    mine = ["李知远", "海港银行"]
+    assert interpret("frozen_conflict", text, new_state="ended", old_state="active", own_names=mine) == gone
+    assert interpret("frozen_conflict", text, new_state="active", old_state="ended", own_names=mine) == back
+
+
+# 说得不干脆的（“先停一下”“可能改到哪天”），问的是“这句话是不是要改”。(回答, 那一句说先停, 说结束了, 说换成别的)
+SOFT_ANSWERS = [("不用改。", "A", "A", "A"), ("不用。", "A", "A", "A"), ("邮件说错了。", "A", "A", "A"), ("留原来的", "A", "A", "A"),
+                ("照邮件改。", "B", "C", "D"), ("改吧", "B", "C", "D"), ("要改。", "B", "C", "D"), ("先停着", "B", "B", "B"), ("以邮件为准", "B", "C", "D"), ("没停，还在做。", "A", "A", None),
+                ("停了。", "B", None, None), ("转走了。", None, "C", None), ("没转走，还在", None, "A", None), ("先停吧", "B", "B", "B"),
+                ("先不停。", None, None, None), ("可能停了", None, None, None), ("对。", None, None, None), ("下个月就不在那了", None, None, None),
+                ("照旧，没停", "A", "A", "A"), ("不用改，先停", None, None, None)]
+
+
+@pytest.mark.parametrize(("text", "paused", "ended", "other"), SOFT_ANSWERS, ids=[one[0] for one in SOFT_ANSWERS])
+def test_answers_to_a_line_that_was_not_so_firm(text: str, paused: str | None, ended: str | None, other: str | None) -> None:
+    assert interpret("soft_change", text, new_state="paused", old_state="active", change="B", outer=True) == paused
+    assert interpret("soft_change", text, new_state="ended", old_state="active", change="C", outer=True) == ended
+    assert interpret("soft_change", text, new_state="active", change="D", outer=True) == other
+
+
+def test_the_same_words_mean_nothing_when_the_question_is_about_something_else() -> None:
+    """问的是在哪一家、哪一天的（两边不差在状态）：“没停”“还在”说不上是哪一边，不定。"""
+    for text in ("没停。", "还在。", "转走了。", "停了。"):
+        assert interpret("frozen_conflict", text, new_names=["东岸证券"], old_names=["海港银行"]) is None
+        assert interpret("frozen_conflict", text, new_state="active", old_state="active") is None
 
 
 # 第 2 段审阅第 1 条：否定、条件句、顺口提到的名字不能认成确定的决定。(种类, 回答, 能接受的)：认不出 None，或者意思对的那个

@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from javmem.cli import main
+from javmem.interfaces.commands.cli import main
 
 MINI = Path(__file__).resolve().parent / "fixtures" / "regress-mini"
 

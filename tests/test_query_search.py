@@ -9,11 +9,11 @@ from helpers import ACCESS_YAML, SOURCES_YAML, World, as_json
 from query_world import NEW_ID, build_world
 from test_write import day_packet, deliver, l3_fact, write
 
-from javmem.config import Settings
-from javmem.query import graphhook
-from javmem.query.graphhook import GraphRequest, GraphUnavailable, Hit, merge_default
-from javmem.query.tools import memory_search
-from javmem.query.view import NO_NAME
+from javmem.application.query import graphhook
+from javmem.application.query.graphhook import GraphRequest, GraphUnavailable, Hit, merge_default
+from javmem.application.query.tools import memory_search
+from javmem.application.query.view import NO_NAME
+from javmem.shared.runtime.config import Settings
 
 FOUR = ("content", "status", "valid_time", "evidence")
 
@@ -109,9 +109,9 @@ def test_time_filters_follow_the_valid_range_of_relations(qworld: World) -> None
 
 def test_filters_are_applied_before_the_candidate_cap(qworld: World, monkeypatch: pytest.MonkeyPatch) -> None:
     """审阅第 7 条：先取前 N 条候选、再在 Python 里按时间、对上几个词筛，后面对得上的就悄悄丢了。上限调到 1 来试。"""
-    from javmem.query import tools
+    from javmem.application.query import search as search_module
 
-    monkeypatch.setattr(tools, "MAX_CANDIDATES", 1)
+    monkeypatch.setattr(search_module, "MAX_CANDIDATES", 1)
     october = search(qworld, query="越南那批订单最近怎么样", limit=50, time_from="2026-10-01", time_to="2026-10-31")
     assert contents(october) == ["越南那批订单的定金到账"]  # 最早的那一条，按时间筛时一次多取
     both = search(qworld, query="定金 到账")
@@ -152,10 +152,10 @@ def test_hidden_names_do_not_push_visible_facts_out_of_the_ledger_pool(
     """没认出实体时，账本视图按原样的字对上一半的词、最近有人说的先拿上限那么多条，再换掉看不到的叫法数词。舱位那两条
     更新，原样的字里有“李明”：拿“李明”问，它们先占了名额、换掉以后又对不上，报关那几条就进不来了，和拿一个没有的名字
     问不一样（看不到的改变了看得到的名次和条数）。上限调小来试；按时间筛时的上限是 MAX_SCAN。"""
-    from javmem.query import tools
+    from javmem.application.query import search as search_module
 
     world = customs_world(world)
-    monkeypatch.setattr(tools, "MAX_SCAN" if dated else "MAX_CANDIDATES", cap)
+    monkeypatch.setattr(search_module, "MAX_SCAN" if dated else "MAX_CANDIDATES", cap)
     extra = {"time_from": "2026-10-01"} if dated else {}
 
     def ask(query: str) -> tuple[object, list[str], object]:
@@ -170,15 +170,15 @@ def test_hidden_names_do_not_push_visible_facts_out_of_the_ledger_pool(
 def test_the_ledger_pool_takes_at_most_max_pages(world: World, monkeypatch: pytest.MonkeyPatch, capsys) -> None:
     """往下取有个头（MAX_PAGES 页）：一页一条、最多两页，两页都是带着“李明”的，报关那几条就够不着了（和 J5.4 全文那一路
     一样，取到头还不够的少几条），标准错误记一行，不带问话。"""
-    from javmem.query import tools
+    from javmem.application.query import search as search_module
 
     world = customs_world(world)
-    monkeypatch.setattr(tools, "MAX_CANDIDATES", 1)
-    monkeypatch.setattr(tools, "MAX_PAGES", 2)
+    monkeypatch.setattr(search_module, "MAX_CANDIDATES", 1)
+    monkeypatch.setattr(search_module, "MAX_PAGES", 2)
     assert search(world, query="李明 报关", limit=50)["answered_from"] == "raw"
     err = capsys.readouterr().err
     assert "取到 2 页还不够" in err and "李明" not in err and "报关" not in err
-    monkeypatch.setattr(tools, "MAX_PAGES", 3)
+    monkeypatch.setattr(search_module, "MAX_PAGES", 3)
     assert contents(search(world, query="李明 报关", limit=50)) == ["小李说报关行换了"]
 
 
@@ -186,10 +186,10 @@ def test_the_ledger_pool_takes_at_most_max_pages(world: World, monkeypatch: pyte
 def test_with_a_time_range_facts_out_of_it_still_take_their_places(world: World, monkeypatch: pytest.MonkeyPatch, cap: int) -> None:
     """按时间筛时名额照旧是“要看的条数”：时间段对不上的也占（和以前一样），只靠看不到的叫法对上的不占（审阅低第 3 条：
     原来的测试时间段都对得上）。到 11 月 2 日（只写日期的那一整天都算）只有报关那四条里最早的两条。"""
-    from javmem.query import tools
+    from javmem.application.query import search as search_module
 
     world = customs_world(world)
-    monkeypatch.setattr(tools, "MAX_SCAN", cap)
+    monkeypatch.setattr(search_module, "MAX_SCAN", cap)
 
     def ask(query: str) -> tuple[object, list[str], object]:
         answer = search(world, query=query, limit=50, time_to="2026-11-02")
@@ -374,10 +374,10 @@ def test_first_version_groups_need_visible_evidence_too(world: World, tmp_path) 
 
 def test_the_dictionary_is_one_per_identity(qworld: World) -> None:
     """词典只看身份：入参 partitions 只筛结果，不改词典（一个身份一份，分词器照身份记在进程里）；别名照身份看得到的放。"""
-    from javmem.access import load_identity
-    from javmem.ledger import connect_readonly
-    from javmem.query.tools import _dictionary
-    from javmem.query.view import LedgerView
+    from javmem.application.query.search import search_dictionary as _dictionary
+    from javmem.application.query.view import LedgerView
+    from javmem.domain.governance.access import load_identity
+    from javmem.infrastructure.storage.ledger import connect_readonly
 
     def dictionary(caller: str, partitions: list[str] | None = None) -> list[str]:
         settings = replace(qworld.settings, caller=caller)
@@ -399,7 +399,7 @@ def test_each_identity_keeps_its_own_tokenizer(qworld: World, monkeypatch: pytes
 
     import jieba
 
-    from javmem.zh import segment
+    from javmem.domain.language import segment
 
     built: list[int] = []
     real = jieba.Tokenizer
@@ -581,3 +581,20 @@ def test_merge_default_puts_graph_hits_first() -> None:
 def test_the_hook_is_off_while_the_graph_is_not_set_up(qworld: World) -> None:
     """J5.4 接上以后：这本账没接上图、没设图的密码，照旧回 None（检索器那一边的测试在 test_graph_search.py）。"""
     assert graphhook.open_searcher(qworld.settings, "prod") is None
+
+
+def test_memory_search_drops_a_fact_without_visible_evidence(qworld: World, plugged) -> None:
+    """无原文证据的人工或残留记录不能成为记忆检索结果。"""
+    fact_id = "F999999999999noevidence"
+    qworld.execute(
+        "INSERT INTO facts (fact_id, content, status, scope_partitions, scope_sensitive, created_at, updated_at)"
+        " VALUES (?, ?, 'verified', '[\"business\"]', '[]', '2026-11-01T00:00:00+08:00', '2026-11-01T00:00:00+08:00')",
+        fact_id,
+        "无证据的人工事实",
+    )
+    plugged([Hit("fact", fact_id, 100.0)])
+
+    answer = search(qworld, query="无证据的人工事实")
+
+    assert answer["result"] == "none"
+    assert answer["items"] == []

@@ -41,11 +41,15 @@ MIT，见仓库根目录的 [LICENSE](../LICENSE)。
 | 包 | 许可证 |
 | --- | --- |
 | `colorama`（只在 Windows 上装） | BSD |
+| `execnet` | MIT |
+| `hypothesis` | MPL-2.0（只用、不改） |
 | `iniconfig` | MIT |
 | `packaging` | Apache-2.0 或 BSD-2-Clause |
 | `pluggy` | MIT |
 | `pygments` | BSD-2-Clause |
 | `pytest` | MIT |
+| `pytest-xdist` | MIT |
+| `sortedcontainers` | Apache-2.0 |
 
 ### 用 Claude 判软变化另装的（`requirements/claude.txt`，可选）
 

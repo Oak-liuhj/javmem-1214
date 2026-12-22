@@ -1,5 +1,7 @@
 # 校准：在自己的数据上量准 javmem
 
+校准、演示和打分随 javmem 一起安装，安装方法见 README。
+
 javmem 抽得准不准，要在你自己的数据上量。先后是：**先跑演示看懂打分 → 拿自己的十来个包做一份金标准、打分 → 平时看不用金标准的四个数 → 改提示词、换模型以前和以后，拿金标准和自己的题各量一次。** 这些工具都不调模型（只有抽取本身要调）；只有可选的 `javmem quiz`（让模型照查到的答题、判分）要调模型、花钱。
 
 | 做什么 | 命令 | 说明 |
@@ -91,7 +93,7 @@ javmem selfcheck --library test --runs 原来的数据目录 新的数据目录
 
 ## 4. 改提示词、换模型
 
-抽取的提示词在 `src/javmem/pipeline/prompts/`，带版本号；用哪一版看 `JAVMEM_L3_PROMPT`（不写的用默认的 `l3-v17`），模型看 `JAVMEM_LLM_*`。每一版的指纹钉在 `javmem.pipeline.extract.PROMPTS` 里，旁边的注释写着它从哪一版改来、多了什么。
+抽取的提示词在 `src/javmem/application/extraction/prompts/`，带版本号；用哪一版看 `JAVMEM_L3_PROMPT`（不写的用默认的 `l3-v17`），模型看 `JAVMEM_LLM_*`。每一版的指纹钉在 `javmem.application.extraction.extract.PROMPTS` 里，旁边的注释写着它从哪一版改来、多了什么。
 
 - **换一版现成的：** 先拿你那十来个包另建一个数据目录，用新的那一版抽一遍、写进账本；金标准打一次分、`javmem regress` 量一次题、`javmem selfcheck` 看一次（想看答得对不对的，再用 `javmem quiz` 答一遍、判一遍，花钱），都不比原来的差再换。
 - **自己改提示词：** 拷一份成新的版本号（不在老的上改：老的版本号对着存下来的结果），在 `PROMPTS` 里登记它的指纹，跑一遍测试，再照上面量。

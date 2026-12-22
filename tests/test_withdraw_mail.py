@@ -16,18 +16,18 @@ from helpers import MAIL_ID, World, build_mail_packet, mail_header_block
 from test_withdraw_review import exported, rebuilt_world
 from test_write import l3_fact, write
 
-from javmem.cli import main
-from javmem.decisions import export_decisions, import_decisions
-from javmem.export import facts as export_facts
-from javmem.ledger import connect, connect_readonly, load_migrations, migrate
-from javmem.packet.render import attachment_block, attachment_section
-from javmem.pipeline.batch import load_queued
-from javmem.pipeline.render import render_window
-from javmem.pipeline.window import Window, build_windows
-from javmem.raw import raw_search
-from javmem.redaction import default_patterns
-from javmem.review import freeze
-from javmem.withdraw import export_records, withdraw
+from javmem.application.extraction.batch import load_queued
+from javmem.application.extraction.render import render_window
+from javmem.application.governance.decisions import export_decisions, import_decisions
+from javmem.application.governance.review import freeze
+from javmem.application.governance.withdraw import export_records, withdraw
+from javmem.application.query.export import facts as export_facts
+from javmem.application.query.raw_search import raw_search
+from javmem.domain.extraction.window import Window, build_windows
+from javmem.domain.governance.redaction import default_patterns
+from javmem.domain.intake.packet.render import attachment_block, attachment_section
+from javmem.infrastructure.storage.ledger import connect, connect_readonly, load_migrations, migrate
+from javmem.interfaces.commands.cli import main
 
 PATTERNS = default_patterns()
 SENDER = "Tran Mai <tran.mai@example.org>"
@@ -189,7 +189,7 @@ def test_undoing_a_packet_releases_quotes_mail_by_mail(world: World) -> None:
     delivered(world, two_mails(quoting, quoting))
     report = withdraw(world.settings, "prod", packets=["2026-11-01_2330_desk-bot"])
     assert {f"{MAIL_ID}#1.3.1", f"{MAIL_ID}#2.3.1"} <= set(report.sentences)
-    from javmem.withdraw import unwithdraw
+    from javmem.application.governance.withdraw import unwithdraw
 
     unwithdraw(world.settings, "prod", ["2026-11-01_2330_desk-bot"])
     assert withdrawn(world) == set()
@@ -474,9 +474,10 @@ def test_a_mail_body_line_naming_the_attachment_does_not_take_it_along(world: Wo
 
 
 def test_a_chat_line_naming_the_attachment_still_takes_it_along() -> None:
-    from javmem.packet import parse_packet
-    from javmem.pipeline.normalize import WITHDRAWN, normalize
     from test_attachments import CHAT_ID, FILE_PACKET
+
+    from javmem.domain.extraction.normalize import WITHDRAWN, normalize
+    from javmem.domain.intake.packet import parse_packet
 
     packet = parse_packet(FILE_PACKET.encode("utf-8"), filename=f"{CHAT_ID}.md")
     units = normalize(packet, withdrawn={f"{CHAT_ID}#1.2.1"}).units  # 对话里写着名字的那一句
@@ -525,7 +526,7 @@ def long_mail(lines: int = 380) -> str:
 
 
 def stored_texts(world: World) -> list[str]:
-    from javmem.pipeline.store import ResultStore
+    from javmem.infrastructure.storage.store import ResultStore
 
     with ResultStore(world.data / "l3") as store:
         return [row["input_text"] for row in store.windows()]
@@ -557,7 +558,7 @@ def test_cleaning_the_store_for_a_masked_sender_picks_up_after_an_interruption(
 ) -> None:
     """撤回的账本那个事务提交了、结果库还没删完就断了：不写目标再跑一次，接着把这封信的窗口删掉。再跑以前这个包
     又重发了一版的也一样（第二遍审阅 N2：按那一版找这封信的句子，新版本来了就找不到了）。"""
-    from javmem.pipeline.store import ResultStore
+    from javmem.infrastructure.storage.store import ResultStore
 
     delivered(world, long_mail())
     assert main(["extract", "--library", "prod", "--fake"]) == 0

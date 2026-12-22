@@ -1,4 +1,4 @@
-"""新 Bot（javmem.newbot）主会话核 m33 时复审出来的：每一条先在没修的代码上看它红，再修。
+"""新 Bot（javmem.application.operations.newbot）主会话核 m33 时复审出来的：每一条先在没修的代码上看它红，再修。
 
 中等 A：新规则整包打的只取进这个区的规则整包打的（来源能带的只给新来源）；新 Bot 用的身份看不到新规则整包打的标记的，不拟。
 低 B：--bot 写成已登记的来源编号时，加了 --same-as 那一条照走。
@@ -17,11 +17,11 @@ from pathlib import Path
 import pytest
 from test_newbot import ACCESS, CONVERT, LEXICON, SOURCES, Configs, add, run_cli, write_configs
 
-from javmem import newbot
-from javmem.access import load_identity, sees
-from javmem.convert12 import load_convert_config
-from javmem.sources import load_registry
-from javmem.zh.lexicon import load_lexicon
+from javmem.application.intake.convert12 import load_convert_config
+from javmem.application.operations import newbot
+from javmem.domain.governance.access import load_identity, sees
+from javmem.domain.intake.sources import load_registry
+from javmem.domain.language.lexicon import load_lexicon
 
 
 @pytest.fixture

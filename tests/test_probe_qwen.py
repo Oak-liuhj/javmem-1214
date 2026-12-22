@@ -19,13 +19,13 @@ import pytest
 from helpers import World
 from test_versions_default import base_of, fake_probes, measured, status_of
 
-from javmem import probes, versions
-from javmem.cli import main
-from javmem.embedding import FakeEmbeddings
-from javmem.patrol import patrol_report
-from javmem.pipeline import preb
-from javmem.pipeline.reljudge import FakeLocal
-from javmem.usage import TokenLedger
+from javmem.application.extraction import preb
+from javmem.application.extraction.reljudge import FakeLocal
+from javmem.application.operations import probes, versions
+from javmem.application.operations.patrol import patrol_report
+from javmem.infrastructure.models.embedding import FakeEmbeddings
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.usage import TokenLedger
 
 BUSY = {"busy": "等了 300 秒，一直有别人在用", "waited": 300, "tries": 10}
 

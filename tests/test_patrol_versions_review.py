@@ -21,11 +21,11 @@ from test_backup import backup, restore, stocked  # noqa: F401 - stocked 是 fix
 from test_patrol_versions import MODEL, add_result, add_verdict, read_json, save_baseline, write_json
 from test_versions_default import fake_probes
 
-from javmem import probes, versions
-from javmem.cli import main
-from javmem.patrol import patrol_report
-from javmem.pipeline.reljudge import FakeLocal
-from javmem.usage import TokenLedger
+from javmem.application.extraction.reljudge import FakeLocal
+from javmem.application.operations import probes, versions
+from javmem.application.operations.patrol import patrol_report
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.usage import TokenLedger
 
 
 def served(world: World) -> list:
@@ -193,6 +193,6 @@ def test_probes_missing_on_both_sides_this_time_by_error_are_said(world: World, 
 
 
 def FakeLocal_embed():  # noqa: N802 - 和 FakeLocal 放一起好认
-    from javmem.embedding import FakeEmbeddings
+    from javmem.infrastructure.models.embedding import FakeEmbeddings
 
     return FakeEmbeddings()

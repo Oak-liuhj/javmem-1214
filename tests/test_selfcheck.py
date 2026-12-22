@@ -15,9 +15,9 @@ from pathlib import Path
 
 import pytest
 
-from javmem.cli import main
-from javmem.pipeline.merge import name_key
-from javmem.regress.replies import build_store
+from javmem.domain.extraction.merge import name_key
+from javmem.evaluation.regress.replies import build_store
+from javmem.interfaces.commands.cli import main
 
 MINI = Path(__file__).resolve().parent / "fixtures" / "regress-mini"
 ENV = {

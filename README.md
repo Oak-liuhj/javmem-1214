@@ -37,9 +37,13 @@ python3 -m venv .venv
 .venv/bin/python -m pip install --no-deps --no-build-isolation -e .
 ```
 
-要跑测试的把 `main.txt` 换成 `dev.txt`（多了 pytest）。用 Claude 判软变化、跑 Graphiti 支线的另有两份锁文件，见 [docs/development.md](docs/development.md)。
+本地版一次安装即可使用邮件导入、查询、演示、回归和评测。模型服务和图数据库按需配置。
+
+要跑测试的把 `main.txt` 换成 `dev.txt`（多了 pytest、hypothesis、pytest-xdist）。用 Claude 判软变化、跑 Graphiti 支线的另有两份锁文件，见 [docs/development.md](docs/development.md)。
 
 ## 先看一遍演示（不要密钥）
+
+演示随 javmem 一起安装，使用内置示例和录制的回复。
 
 ```powershell
 .venv\Scripts\javmem demo --to $env:TEMP\javmem-demo
@@ -144,6 +148,9 @@ Bot 的 MCP 客户端起 `javmem serve`（stdio，不开端口），身份写在
 - [docs/definitions.md](docs/definitions.md)：定义卡：事实、关系、变化、别名和七类实体，各算什么、不算什么。
 - [docs/gold-format.md](docs/gold-format.md)：金标准的格式。
 - [docs/questions.md](docs/questions.md)：自己的题怎么写、怎么拿 `javmem regress` 量证据命中率。
+- [架构与开发规范](docs/architecture.md) 包含分层规则、模块迁移对照和本地检查命令。
+- [docs/Codex会话导入与验证操作指南.md](docs/Codex会话导入与验证操作指南.md)：会话脱敏导入和本地验证步骤。
+- [docs/项目优化与本地真实数据验证总结.md](docs/项目优化与本地真实数据验证总结.md)：项目改造内容和真实数据验证结果。
 - [docs/development.md](docs/development.md)：开发说明：配置、命令、处理线每一层怎么做的、测试。
 
 ## 许可证

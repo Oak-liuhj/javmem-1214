@@ -8,9 +8,9 @@ from test_review import by_value, frozen_and_contradicted, reviews
 from test_withdraw import P1
 from test_write import day_packet, deliver, l3_fact, write
 
-from javmem.review import decide
-from javmem.review import freeze as set_frozen
-from javmem.withdraw import withdraw
+from javmem.application.governance.review import decide
+from javmem.application.governance.review import freeze as set_frozen
+from javmem.application.governance.withdraw import withdraw
 
 P2 = "2026-11-02_2330_desk-bot"
 

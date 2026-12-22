@@ -7,8 +7,8 @@ import json
 
 from helpers import CHAT_ID, World, build_packet
 
-from javmem.cli import main
-from javmem.pipeline.store import ResultStore
+from javmem.infrastructure.storage.store import ResultStore
+from javmem.interfaces.commands.cli import main
 
 BODY = "## 原话 · 10:30–10:31\n- [10:30] 我：越南那批订单 11-15 出货。\n- [10:31] desk-bot：好的，记下了 2 件事。\n"
 NORMAL = build_packet(body=BODY)

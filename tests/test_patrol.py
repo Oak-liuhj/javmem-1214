@@ -11,8 +11,8 @@ from pathlib import Path
 import pytest
 from helpers import CHAT_ID, SHANGHAI, World, build_packet
 
-from javmem.cli import main
-from javmem.patrol import PatrolItem, run_patrol
+from javmem.application.operations.patrol import PatrolItem, run_patrol
+from javmem.interfaces.commands.cli import main
 
 NOW = datetime(2026, 11, 9, 8, 30, tzinfo=SHANGHAI)
 
@@ -117,7 +117,7 @@ def test_a_real_withdrawal_counts_as_withdrawn_and_a_new_packet_does_not(world: 
     from test_graph import PACKET_IDS, PACKETS, connect_graph, rich_extract, run_sync
     from test_write import deliver, write
 
-    from javmem.withdraw import withdraw
+    from javmem.application.governance.withdraw import withdraw
 
     clocked = world.at(NOW)
     for packet in PACKETS[:3]:
@@ -266,7 +266,7 @@ def test_unregistered_directory_is_flagged(clocked: World) -> None:
 
 def test_packet_that_stays_in_the_inbox_is_flagged(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     """一个包一直收不进来，不能巡检还说没事。"""
-    from javmem.intake import _LibraryIntake
+    from javmem.application.intake.intake import _LibraryIntake
 
     def explode(self: object, path: object, packet: object) -> None:
         raise OverflowError("写库时溢出")
@@ -283,7 +283,7 @@ def test_packet_that_stays_in_the_inbox_is_flagged(world: World, monkeypatch: py
 
 
 def test_file_in_the_inbox_root_that_stays_is_flagged(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    import javmem.intake as intake
+    import javmem.application.intake.intake as intake
 
     root = world.data / "inbox"
     root.mkdir()
@@ -310,7 +310,7 @@ def test_packet_that_arrived_after_the_last_run_is_not_flagged(world: World) -> 
 
 def test_settled_checks_wait_while_an_intake_is_running(clocked: World) -> None:
     """收件跑到一半时账上和归档本来就对不上，这时巡检不能误报。"""
-    from javmem.intake import intake_lock
+    from javmem.application.intake.intake import intake_lock
 
     clocked.drop("inbox/desk-bot", build_packet())
     clocked.intake()
@@ -389,7 +389,7 @@ def test_skipped_and_kept_versions_are_not_orphans(clocked: World) -> None:
 
 
 def test_unfinished_registration_is_flagged(clocked: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    from javmem.intake import _LibraryIntake
+    from javmem.application.intake.intake import _LibraryIntake
 
     class PowerCut(BaseException):
         pass
@@ -462,7 +462,7 @@ def test_cli_intake_without_registry_says_so(data_dir: object, capsys: pytest.Ca
 
 
 def test_cli_intake_when_busy(world: World, capsys: pytest.CaptureFixture[str]) -> None:
-    from javmem.intake import intake_lock
+    from javmem.application.intake.intake import intake_lock
 
     with intake_lock(world.data):
         assert main(["intake"]) == 3
@@ -470,7 +470,7 @@ def test_cli_intake_when_busy(world: World, capsys: pytest.CaptureFixture[str]) 
 
 def stop_after(rounds: int, monkeypatch: pytest.MonkeyPatch) -> None:
     """让 --watch 跑几轮就停，就像按了 Ctrl+C。"""
-    import javmem.cli as cli
+    import javmem.interfaces.intake.commands as cli
 
     left = {"rounds": rounds}
 
@@ -525,3 +525,14 @@ def test_cli_init_makes_source_directories(world: World, capsys: pytest.CaptureF
     assert (data / "inbox-test" / "trial-bot" / ".tmp").is_dir()
     assert not (data / "inbox" / "trial-bot").exists()
     assert (data / "failed" / "trial-bot").is_dir()
+
+
+def test_status_files_nested_too_deep_are_reported_unreadable_not_raised(world: World) -> None:
+    """提速七审阅 低 4：备份、推第二份的记录（logs/backup-status.json、offsite-status.json）套得太深，原来抛 RecursionError，整个巡检
+    起不来、别的几十样一起没看。现在跟写坏了的一样，各报一条读不了。"""
+    logs = world.settings.logs_dir
+    logs.mkdir(parents=True, exist_ok=True)
+    for name in ("backup-status.json", "offsite-status.json"):
+        (logs / name).write_text("[" * 5000 + "]" * 5000, encoding="utf-8")
+    found = [item for item in run_patrol(world.settings) if item.kind in ("backup_stale", "offsite_stale")]
+    assert sorted((item.kind, "读不了" in item.message) for item in found) == [("backup_stale", True), ("offsite_stale", True)]

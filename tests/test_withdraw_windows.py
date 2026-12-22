@@ -18,15 +18,15 @@ from test_preb import FakeLocal, chat_packet, learn_entry, lexicon, save_notes, 
 from test_withdraw import P1, P2, TWO_DAYS, extract_and_write, facts, stocked, store_rows
 from test_write import day_packet
 
-from javmem.cli import main
-from javmem.ledger import transaction
-from javmem.llm import FakeModel
-from javmem.pipeline.extract import window_row
-from javmem.pipeline.preb import PRE_B_VERSION, PreB
-from javmem.pipeline.render import render_window
-from javmem.pipeline.store import ResultStore
-from javmem.redaction import default_patterns
-from javmem.withdraw import withdraw
+from javmem.application.extraction.extract import window_row
+from javmem.application.extraction.preb import PRE_B_VERSION, PreB
+from javmem.application.extraction.render import render_window
+from javmem.application.governance.withdraw import withdraw
+from javmem.domain.governance.redaction import default_patterns
+from javmem.infrastructure.models.llm import FakeModel
+from javmem.infrastructure.storage.ledger import transaction
+from javmem.infrastructure.storage.store import ResultStore
+from javmem.interfaces.commands.cli import main
 
 PATTERNS = default_patterns()
 FIRST = day_packet("2026-11-01", "我：越南那批订单 11-15 出货。")

@@ -27,14 +27,16 @@ from test_graph_up import COMPOSE, TEST_COMPOSE
 from test_m29_graph_up import OTHER_COMPOSE, SIDE_COMPOSE
 from test_schedule import FakeScheduler, files, fixed, install, other_task, plan_text, write_plan  # noqa: F401
 
-from javmem import cycle
-from javmem.config import ConfigError
-from javmem.graph import up as graph_up
-from javmem.schedule import cli as schedule_cli
-from javmem.schedule import proc, windows
-from javmem.schedule.plan import parse_plan
-from javmem.schedule.status import gather
-from javmem.schedule.windows import Done, WindowsScheduler
+from javmem.application.operations import cycle
+from javmem.application.operations import graph_up as graph_up
+from javmem.application.operations.release import RECORD_FORMAT, WATCH_BEFORE_DAYS, watch_items
+from javmem.application.operations.schedule import windows
+from javmem.application.operations.schedule.plan import parse_plan
+from javmem.application.operations.schedule.status import gather
+from javmem.application.operations.schedule.windows import Done, WindowsScheduler
+from javmem.infrastructure.operations import proc
+from javmem.interfaces.operations import schedule_cli as schedule_cli
+from javmem.shared.runtime.config import ConfigError
 
 TWO = "\n  round: {at: '06:30', budget: 300000}\n  patrol: {at: '08:45'}\n"
 QUOTES = "'\u2018\u2019\u201a\u201b"  # PowerShell 都当单引号读：ASCII 那一个，加 U+2018 到 U+201B
@@ -234,15 +236,6 @@ def test_low4_pythonw_path_with_percent_is_refused(world: World, tmp_path: Path,
         install(world.settings, write_plan(tmp_path, plan_text(files, tasks=TWO)), fake, "--yes")
     assert "pythonw" in str(caught.value) and str(pythonw) in str(caught.value)
     assert fake.created == []
-
-
-def test_low4_crontab_keeps_escaping_percent_instead(world: World, tmp_path: Path, files: dict[str, Path]) -> None:
-    """Linux、macOS 那边照旧转义 %（crontab 认得），不拒。"""
-    launcher = _percent_dir(tmp_path, "bin%x") / "run.sh"
-    launcher.write_bytes(b"#!/bin/sh\n")
-    text = plan_text(files, tasks=TWO).replace(str(files["run.ps1"]), str(launcher))
-    code, said = install(world.settings, write_plan(tmp_path, text), None, platform="posix")
-    assert code == 0 and any("bin\\%x" in line for line in said)
 
 
 # ---------- 低 5：起程序写全路径 ----------
@@ -480,3 +473,21 @@ def test_yields_do_not_push_out_the_rounds_that_ran(world: World) -> None:
     assert len(recent) == cycle.RECENT  # type: ignore[arg-type]
     assert sum(one["exit"] == 0 for one in recent) == cycle.RECENT - 1  # type: ignore[union-attr, index]
     assert recent[-1]["exit"] == 3 and recent[-1]["yields"] == 5  # type: ignore[index]
+
+
+def test_the_rounds_before_a_switch_are_kept_as_long_as_it_is_watched(world: World) -> None:
+    """换版本以后盯 7 天，一轮的退出码拿换上以前 7 天的比（release.watch_items），前后一共 14 天。原来只留 20 回，一天两轮是 10 天：从第 4 天起，换上以前的
+    一天天挤掉，以前就出过的退出码 5 说成“换上以前 7 天没有”，白报一条“建议看要不要退回去”。隔两天让开过一回的，也都留得住。"""
+    first = _at(4, 6, 30)
+    switched, rounds = first + timedelta(days=WATCH_BEFORE_DAYS), 4 * WATCH_BEFORE_DAYS  # 一天两轮；头一轮正好在“换上以前 7 天”里
+    for index in range(rounds):
+        at = first + timedelta(hours=12 * index)
+        if index % 4 == 1:
+            assert run(world.at(at - timedelta(minutes=9)).settings, _yielded())[0] == 3
+        code = run(world.at(at).settings, Stages(extract=5) if index in (0, rounds - 1) else _normal())[0]
+        assert code == {0: 5, 1: 1, rounds - 1: 5}.get(index, 0)  # 第二轮的 1：说一句上一轮没收尾
+    (world.data / "logs" / "release.json").write_text(json.dumps({
+        "format": RECORD_FORMAT, "id": "r1", "commit": "a" * 40, "switched_at": switched.isoformat(),
+        "watch_until": (switched + timedelta(days=7)).isoformat()}), encoding="utf-8")
+    found, skipped = watch_items(world.at(at + timedelta(hours=1)).settings)
+    assert [(item.kind, item.stats["day"]) for item in found] == [("release_watch", 7)] and skipped == []

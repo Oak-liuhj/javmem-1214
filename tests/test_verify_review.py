@@ -9,9 +9,9 @@ import pytest
 from helpers import SHANGHAI, World, build_packet
 from test_verify import check, codes, fact, window_of
 
-from javmem.cli import main
-from javmem.pipeline.extract import map_output
-from javmem.pipeline.verify import L4_VERSION, cn_number, fold_quote, sentence_times, verify_window
+from javmem.application.extraction.extract import map_output
+from javmem.application.extraction.verify import L4_VERSION, cn_number, fold_quote, sentence_times, verify_window
+from javmem.interfaces.commands.cli import main
 
 SAID = datetime(2026, 11, 8, 10, 30, tzinfo=SHANGHAI)
 
@@ -520,7 +520,7 @@ def test_kuai_as_a_measure_word_is_not_money() -> None:
 
 
 def test_framing_bot_is_a_whole_word() -> None:
-    from javmem.pipeline.verify import _units
+    from javmem.application.extraction.verify import _units
 
     assert "both" in _units("both sides agreed")
     assert "bot" not in _units("the bot said both sides agreed")

@@ -1,4 +1,4 @@
-"""J2.14 中文规则的单测：javmem.zh 的几个模块、L5 拆名字，以及审阅时抓到过的几种误拦（句子和名字都是编的，从头写的）。"""
+"""J2.14 中文规则的单测：javmem.domain.language 的几个模块、L5 拆名字，以及审阅时抓到过的几种误拦（句子和名字都是编的，从头写的）。"""
 
 from __future__ import annotations
 
@@ -8,17 +8,17 @@ from pathlib import Path
 
 import pytest
 
-from javmem.config import ConfigError
-from javmem.ledger import connect, load_migrations, migrate
-from javmem.pipeline.extract import ENTITY_TYPES
-from javmem.pipeline.merge import merge_key, name_key, name_parts, name_variants, value_text
-from javmem.pipeline.normalize import Scope
-from javmem.zh import query_words
-from javmem.zh.clock import clocks
-from javmem.zh.lexicon import ENTITY_TYPES as LEXICON_TYPES
-from javmem.zh.lexicon import EMPTY, load_lexicon
-from javmem.zh.numbers import cn_number, cn_values, value_key
-from javmem.zh.search import LANE, search_key, searchable
+from javmem.application.extraction.extract import ENTITY_TYPES
+from javmem.domain.extraction.merge import merge_key, name_key, name_parts, name_variants, value_text
+from javmem.domain.extraction.normalize import Scope
+from javmem.domain.language import query_words
+from javmem.domain.language.clock import clocks
+from javmem.domain.language.lexicon import EMPTY, load_lexicon
+from javmem.domain.language.lexicon import ENTITY_TYPES as LEXICON_TYPES
+from javmem.domain.language.numbers import cn_number, cn_values, value_key
+from javmem.domain.language.search import LANE, search_key, searchable
+from javmem.infrastructure.storage.ledger import connect, load_migrations, migrate
+from javmem.shared.runtime.config import ConfigError
 
 # ---------- 中文的数 ----------
 
@@ -253,7 +253,7 @@ def test_tokenizers_are_kept_one_per_slot(tmp_path: Path, monkeypatch: pytest.Mo
 
     import jieba
 
-    from javmem.zh import segment
+    from javmem.domain.language import segment
 
     built: list[int] = []
     real = jieba.Tokenizer

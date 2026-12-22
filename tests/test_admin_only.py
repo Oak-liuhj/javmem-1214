@@ -13,7 +13,7 @@ import pytest
 from helpers import World
 from query_world import build_world, rows
 
-from javmem.query.mcp import MODERN, Server
+from javmem.interfaces.query.mcp import MODERN, Server
 
 META = {"io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientInfo": {"name": "t", "version": "1"},
         "io.modelcontextprotocol/clientCapabilities": {}}

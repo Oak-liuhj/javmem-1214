@@ -6,26 +6,28 @@ import json
 import re
 import shutil
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
 from helpers import World
-from test_relcheck import BANK, BROKER, NOTE, relation
 from test_relations_newold import by_bank
 from test_relations_soft import DAICHUAN, apply, case_of, judged, paused_later
 from test_relations_write import resent
+from test_relcheck import BANK, BROKER, NOTE, relation
 from test_write import day_packet, deliver, l3_fact, write
 
-from javmem.cli import main
-from javmem.config import Settings
-from javmem.decisions import export_decisions, import_decisions
-from javmem.ledger import open_ledger
-from javmem.pipeline.window import Window
-from javmem.review import freeze
-from javmem.soft.claude import SoftSettings
-from javmem.soft.judge import PROMPT_VERSION, SoftStore
-from javmem.timeutil import parse_aware
-from javmem.withdraw import withdraw
+from javmem.application.extraction.soft.find import find_cases
+from javmem.application.extraction.soft.verdicts import PROMPT_VERSION, SoftStore
+from javmem.application.governance.decisions import export_decisions, import_decisions
+from javmem.application.governance.review import freeze
+from javmem.application.governance.withdraw import withdraw
+from javmem.domain.extraction.window import Window
+from javmem.infrastructure.models.soft_settings import SoftSettings
+from javmem.infrastructure.storage.ledger import connect_readonly, open_ledger
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.config import Settings
+from javmem.shared.runtime.timeutil import parse_aware
 
 DAYS = {"11 月 9 日起": "2026-11-09", "10 月 1 日起": "2026-10-01", "11 月 5 日起": "2026-11-05"}
 
@@ -128,6 +130,28 @@ def test_importing_a_keep_decision_closes_the_new_open_one(world: World, tmp_pat
     import_decisions(rebuilt.settings, "prod", exported)
     assert open_soft(rebuilt) == []  # 导回来的定过的盖过它，不再问主人
     assert [row["decision"] for row in rebuilt.rows("SELECT decision FROM review_queue WHERE kind = 'soft_change'")] == ["keep"]
+
+
+def test_two_packets_with_the_same_words_both_keep_their_verdict(world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """两个包里一字不差的两句，各判过一回（都只是犹豫，不改）：整本重建导回，两回都在，不再问。以前只比说话人和原句，后导的一回把先导的那
+    一回当成新账本自己认的删掉了，那一句又问一遍。"""
+    packets = [day_packet("2026-11-01", "我：X1 票据在海港银行。"), day_packet("2026-11-03", "我：X1 票据在海港银行那边先停一下。"),
+               day_packet("2026-11-10", "我：X1 票据在海港银行那边先停一下。")]
+    for packet in packets:
+        deliver(world, packet)
+        write(world, lines).close()
+        if open_soft(world):
+            with closing(connect_readonly(world.settings.library("prod").db_path)) as conn:
+                judged(world, max(find_cases(conn).cases, key=lambda one: one.said_at), "E")  # 刚来的这一包里的
+            apply(world)
+    exported = export_decisions(world.settings, "prod")
+    rebuilt = rebuilt_world(tmp_path, monkeypatch)
+    deliver(rebuilt, *packets)
+    write(rebuilt, lines).close()
+    assert len(open_soft(rebuilt)) == 2
+    import_decisions(rebuilt.settings, "prod", exported)
+    assert open_soft(rebuilt) == []
+    assert [row["decision"] for row in rebuilt.rows("SELECT decision FROM review_queue WHERE kind = 'soft_change'")] == ["keep", "keep"]
 
 
 def test_a_rebuild_with_soft_db_still_imports_the_owner_decisions(world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -310,7 +334,7 @@ def test_a_directive_against_a_frozen_one_is_recorded_as_not_done(world: World) 
 
 
 def test_the_last_step_does_not_search_again_while_soft_db_is_unchanged(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    import javmem.soft.find as find
+    import javmem.application.extraction.soft.find as find
 
     paused_later(world)
     with SoftStore(world.data / "soft"):
@@ -335,7 +359,7 @@ def test_the_last_step_does_not_search_again_while_soft_db_is_unchanged(world: W
 
 def test_a_ledger_opened_with_the_first_j44_migration_upgrades(tmp_path: Path) -> None:
     """用 c26a05d 那一份 0022（只有 identity_key）建到第 22 版的账本，这一版代码接着跑 0023（第三轮审阅小的第 4 条）。"""
-    from javmem.ledger import connect, load_migrations, migrate, schema_version
+    from javmem.infrastructure.storage.ledger import connect, load_migrations, migrate, schema_version
 
     migrations = load_migrations()
     assert "paused_at" not in migrations[21].sql  # 0022 照交过第一轮审阅的那一份
@@ -355,7 +379,7 @@ def test_a_ledger_opened_with_the_first_j44_migration_upgrades(tmp_path: Path) -
 
 
 def test_the_reminder_says_soft_changes_were_kept_as_they_are(world: World) -> None:
-    from javmem.review import remind
+    from javmem.application.governance.review import remind
 
     paused_later(world)
     world.execute("UPDATE review_queue SET created_at = '2026-01-01T00:00:00+08:00'")

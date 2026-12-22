@@ -16,12 +16,9 @@ import pytest
 from helpers import World, build_packet, file_name
 from test_preb import LEXICON_YAML, FakeLocal, learn_entry, lexicon_from, save_notes
 
-from javmem.cli import main
-from javmem.llm import FakeModel
-from javmem.packet import parse_packet
-from javmem.packet.model import ORIGIN_EXTERNAL, ORIGIN_RELAYED
-from javmem.pipeline import preb
-from javmem.pipeline.extract import (
+import javmem
+from javmem.application.extraction import preb
+from javmem.application.extraction.extract import (
     DONE,
     PRE_A_PROMPTS,
     ExtractOptions,
@@ -30,8 +27,7 @@ from javmem.pipeline.extract import (
     run_extraction,
     window_row,
 )
-from javmem.pipeline.normalize import ATTACHMENT, FORWARDED, HEADER, NEW, normalize
-from javmem.pipeline.prea import (
+from javmem.application.extraction.prea import (
     L4_UNSURE,
     NIGHT_END,
     PRE_A_VERSION,
@@ -43,12 +39,17 @@ from javmem.pipeline.prea import (
     line_reason,
     window_notes,
 )
-from javmem.pipeline.preb import PRE_B_VERSION, PreB, window_context
-from javmem.pipeline.render import RenderedWindow, render_window
-from javmem.pipeline.store import ResultStore, strip_pre_notes
-from javmem.pipeline.verify import verify_windows
-from javmem.pipeline.window import Window, build_windows
-from javmem.redaction import default_patterns
+from javmem.application.extraction.preb import PRE_B_VERSION, PreB, window_context
+from javmem.application.extraction.render import RenderedWindow, render_window
+from javmem.application.extraction.verify import verify_windows
+from javmem.domain.extraction.normalize import ATTACHMENT, FORWARDED, HEADER, NEW, normalize
+from javmem.domain.extraction.window import Window, build_windows
+from javmem.domain.governance.redaction import default_patterns
+from javmem.domain.intake.packet import parse_packet
+from javmem.domain.intake.packet.model import ORIGIN_EXTERNAL, ORIGIN_RELAYED
+from javmem.infrastructure.models.llm import FakeModel
+from javmem.infrastructure.storage.store import ResultStore, strip_pre_notes
+from javmem.interfaces.commands.cli import main
 
 PATTERNS = default_patterns()
 OPTIONS = ExtractOptions(sleep=lambda seconds: None, concurrency=1)
@@ -330,7 +331,8 @@ def test_quotes_lose_stacked_labels() -> None:
 def test_only_the_a_prompts_do_a() -> None:
     """l3-v20、v21 加了 A；l3-v22、v23 是它们再加放进现有关系的那一句（J4.2 后一半），l3-v24、v25 是它们加隶属于（D210），
     照旧带 A。"""
-    assert PRE_A_PROMPTS == frozenset({SOL, LUNA, "l3-v22", "l3-v23", "l3-v24", "l3-v25"})
+    relations = {"l3-v22", "l3-v23"}
+    assert PRE_A_PROMPTS == frozenset({SOL, LUNA, "l3-v24", "l3-v25"} | relations)
 
 
 def test_prepare_replays_saved_notes(store: ResultStore) -> None:

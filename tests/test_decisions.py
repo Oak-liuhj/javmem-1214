@@ -14,10 +14,10 @@ from test_review import by_value, reviews
 from test_withdraw_review import rebuilt_world
 from test_write import day_packet, deliver, l3_fact, ship_extract, write
 
-from javmem.cli import main
-from javmem.decisions import export_decisions, import_decisions
-from javmem.review import ReviewError, decide, freeze
-from javmem.withdraw import withdraw
+from javmem.application.governance.decisions import export_decisions, import_decisions
+from javmem.application.governance.review import ReviewError, decide, freeze
+from javmem.application.governance.withdraw import withdraw
+from javmem.interfaces.commands.cli import main
 
 P1 = "2026-11-01_2330_desk-bot"
 DAYS = [
@@ -127,7 +127,7 @@ def test_records_of_another_library_are_refused(world: World, tmp_path: Path) ->
     deliver(world, *DAYS[:1])
     write(world, ship_extract).close()
     data = export_decisions(world.settings, "prod")
-    from javmem.config import ConfigError
+    from javmem.shared.runtime.config import ConfigError
 
     with pytest.raises(ConfigError):
         import_decisions(world.settings, "test", data)
@@ -231,7 +231,7 @@ def test_owner_choices_on_hidden_frozen_facts_come_back(world: World, tmp_path: 
 
 def test_a_brought_back_fact_stores_its_scope_like_the_writer(world: World) -> None:
     """真实数据的演练里查出来的：补回来的事实，可见范围里的中文写成了 \\uXXXX 这样的转义，和写账时写的不一样。"""
-    from javmem.decisions import SCHEMA
+    from javmem.application.governance.decisions import SCHEMA
 
     fact = {
         "fact_id": "F0000000000000001", "content": "库存 300 件", "attribute": None, "value": None, "frozen": True,

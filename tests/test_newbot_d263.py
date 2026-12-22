@@ -1,4 +1,4 @@
-"""新 Bot（javmem.newbot）部署复审剩下的低的，定了改的三处（D263、D284 ③）：每一条先在没改的代码上看它红，再改。
+"""新 Bot（javmem.application.operations.newbot）部署复审剩下的低的，定了改的三处（D263、D284 ③）：每一条先在没改的代码上看它红，再改。
 
 1. 换回原样倒着换，哪一份换不回去就停：剩下的是写的先后里的一截前缀，照样读得通。原来一份不行接着换下一份，剩下的
    可能正好是“来源登记了、Bot 名单里没有”那种读不通的组合；内容本来就是原样的（没换上的）不用换。
@@ -16,9 +16,9 @@ import pytest
 from test_newbot import FINGERPRINT, Configs, add, write_configs
 from test_newbot_review import _draft
 
-from javmem import newbot
-from javmem.config import ConfigError
-from javmem.pipeline.write import writer_options
+from javmem.application.extraction.write import writer_options
+from javmem.application.operations import newbot
+from javmem.shared.runtime.config import ConfigError
 
 EDIT = "# 别人这时候加的一行\n".encode("utf-8")
 

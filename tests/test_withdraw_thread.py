@@ -13,8 +13,8 @@ from __future__ import annotations
 import pytest
 from helpers import MAIL_ID, MAIL_PACKET, World, build_packet, mail_header_block
 
-from javmem.cli import main
-from javmem.withdraw import withdraw
+from javmem.application.governance.withdraw import withdraw
+from javmem.interfaces.commands.cli import main
 
 LATER = "2026-11-04_1800_mail-sales-a"
 SECTION, MAIL = "原话", "邮件"  # 包里小节的标题用变量拼：整段写死的固定字样，片段检查会当成新加的共有片段

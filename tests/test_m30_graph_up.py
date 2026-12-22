@@ -13,8 +13,8 @@ import pytest
 from test_graph_up import COMPOSE, TEST_COMPOSE, graph_dir, up  # noqa: F401
 from test_m29_graph_up import ComposeDocker
 
-from javmem.config import ConfigError
-from javmem.graph import up as graph_up
+from javmem.application.operations import graph_up as graph_up
+from javmem.shared.runtime.config import ConfigError
 
 
 def crafted(tmp_path: Path, which: str) -> Path:
@@ -62,7 +62,7 @@ def test_n2_anchors_and_extension_fields_are_still_fine(tmp_path: Path) -> None:
 @pytest.mark.parametrize("which", ["include", "extends"])
 def test_n2_plan_refuses_it_too(which: str, tmp_path: Path) -> None:
     """读单子时调的也是 read_prod_compose：装的时候就报设置错误。"""
-    from javmem.schedule.plan import parse_plan
+    from javmem.application.operations.schedule.plan import parse_plan
 
     launcher = tmp_path / "javmem-run.ps1"
     launcher.write_bytes(b"# made-up launcher\n")

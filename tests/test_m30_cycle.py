@@ -27,12 +27,12 @@ from helpers import SHANGHAI, World
 from test_cycle import NOW, Stages, make_args, ok_extract, ok_write, run, status
 from test_m29_cycle import EVENING, NIGHT, Killed, budget_of, killed_after, normal, opened
 
-from javmem import cycle
-from javmem.cli import main
-from javmem.config import ConfigError
-from javmem.cycle import run_cycle
-from javmem.schedule import runlog
-from javmem.usage import TokenLedger
+from javmem.application.operations import cycle
+from javmem.application.operations.cycle import run_cycle
+from javmem.application.operations.schedule import runlog
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.config import ConfigError
+from javmem.shared.runtime.usage import TokenLedger
 
 MORNING_AFTER = datetime(2031, 3, 5, 6, 30, tzinfo=SHANGHAI)
 SKIPPED = "上一回刚跑过前面的程序（让开了），这回不再跑"
@@ -172,7 +172,7 @@ def test_n1_cut_still_counts_every_day_it_touched(world: World) -> None:
 def test_n1_not_cut_while_an_extract_holds_the_result_store(world: World) -> None:
     """结果库的锁被占着（一轮被单独停掉、它起的抽取还开着，或者手动跑的抽取、备份拿着）：那一回的抽取可能还在花钱，先不截；
     结果库空了的那一轮再截。"""
-    from javmem.backup import store_lock
+    from javmem.application.operations.backup import store_lock
 
     with pytest.raises(Killed):
         run(world.at(EVENING).settings, Stages(extract=killed_after(world, 61)), budget=300000, max_minutes=720.0)

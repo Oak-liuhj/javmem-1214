@@ -15,16 +15,16 @@ from helpers import ACCESS_YAML, CHAT_PACKET, MAIL_PACKET, SHANGHAI, SOURCES_YAM
 from test_relcheck import relation
 from test_write import checked_items, l3_fact
 
-from javmem.config import Settings
-from javmem.embedding import FakeEmbeddings
-from javmem.ledger import open_ledger
-from javmem.pipeline.batch import load_queued
-from javmem.pipeline.store import ResultStore
-from javmem.pipeline.vectors import VectorCache
-from javmem.pipeline.window import Window
-from javmem.pipeline.write import LedgerWriter, run_write
-from javmem.review import freeze
-from javmem.zh.lexicon import load_lexicon
+from javmem.application.extraction.batch import load_queued
+from javmem.application.extraction.write import LedgerWriter, run_write
+from javmem.application.governance.review import freeze
+from javmem.domain.extraction.window import Window
+from javmem.domain.language.lexicon import load_lexicon
+from javmem.infrastructure.models.embedding import FakeEmbeddings
+from javmem.infrastructure.storage.ledger import open_ledger
+from javmem.infrastructure.storage.store import ResultStore
+from javmem.infrastructure.storage.vectors import VectorCache
+from javmem.shared.runtime.config import Settings
 
 AS_OF = datetime(2026, 11, 10, 9, 30, tzinfo=SHANGHAI)
 AS_OF_TEXT = "2026-11-10T09:30:00+08:00"

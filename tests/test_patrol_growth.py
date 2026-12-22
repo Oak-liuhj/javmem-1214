@@ -16,15 +16,24 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fake_embedding_server import FakeEmbeddingServer
 from helpers import CHAT_PACKET, MAIL_PACKET, World, build_packet
 from test_speed import full_scans
 
-from javmem import cli, patrol
-from javmem.cli import main
-from javmem.config import ConfigError, PatrolLimits, Settings
-from javmem.embedding import Embedder, EmbeddingError, EmbeddingReply, FakeEmbeddings, FakeEmbeddingServer
-from javmem.ledger import connect, latest_version, load_migrations, migrate, schema_version, transaction
-from javmem.patrol import PatrolItem, WriteTimer, record_write_run, run_patrol
+import javmem.interfaces.extraction.write as cli
+from javmem.application.operations import patrol
+from javmem.application.operations.patrol import PatrolItem, WriteTimer, record_write_run, run_patrol
+from javmem.infrastructure.models.embedding import Embedder, EmbeddingError, EmbeddingReply, FakeEmbeddings
+from javmem.infrastructure.storage.ledger import (
+    connect,
+    latest_version,
+    load_migrations,
+    migrate,
+    schema_version,
+    transaction,
+)
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.config import ConfigError, PatrolLimits, Settings
 
 SECRET = "槐荫渡口第七号木箱贴了蓝签"  # 编的：待确认、事实、实体里都放它，巡检的输出里不该出现
 STAMP = "2026-11-16T09:00:00+08:00"
@@ -86,6 +95,9 @@ def test_limits_are_read_from_the_environment() -> None:
         }
     )
     assert settings.patrol == PatrolLimits(300, 40, 5000, 1.5, 3.0, 10, 3)
+    assert not settings.patrol.recounted  # 点名撤回过的话重新算数了（4b）：默认不报
+    assert Settings.from_env({"JAVMEM_PATROL_RECOUNTED": "1"}).patrol.recounted
+    assert not Settings.from_env({"JAVMEM_PATROL_RECOUNTED": " 0 "}).patrol.recounted
 
 
 @pytest.mark.parametrize(
@@ -109,6 +121,8 @@ def test_limits_are_read_from_the_environment() -> None:
         ("JAVMEM_PATROL_WRITE_RUNS", "0"),
         ("JAVMEM_PATROL_WRITE_RUNS", "5000"),
         ("JAVMEM_PATROL_WRITE_MIN_RUNS", "1"),
+        ("JAVMEM_PATROL_RECOUNTED", "2"),
+        ("JAVMEM_PATROL_RECOUNTED", "yes"),
     ],
 )
 def test_bad_limits_are_refused(name: str, text: str) -> None:

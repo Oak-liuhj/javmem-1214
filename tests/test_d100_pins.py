@@ -9,8 +9,8 @@ from helpers import World
 from spotter import SpotModel, extract_into_store
 from test_write import day_packet
 
-from javmem.cli import main
-from javmem.pipeline.merge import entity_id_of, name_key
+from javmem.domain.extraction.merge import entity_id_of, name_key
+from javmem.interfaces.commands.cli import main
 
 LEXICON = """format: javmem-lexicon/2
 aliases:

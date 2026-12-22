@@ -1,4 +1,4 @@
-"""在写过账的账本上找软变化的候选（J4.5，javmem.soft.find）：哪些句子算候选、配上哪条旧的、可见范围不同的不配。
+"""在写过账的账本上找软变化的候选（J4.5，javmem.application.extraction.soft.find）：哪些句子算候选、配上哪条旧的、可见范围不同的不配。
 包和 L3 的结果都是编的，向量用假的。"""
 
 from __future__ import annotations
@@ -10,18 +10,18 @@ from typing import Any
 
 from helpers import World, build_packet
 
-from javmem.embedding import FakeEmbeddings
-from javmem.ledger import open_ledger
-from javmem.llm import FakeModel
-from javmem.pipeline.batch import load_queued
-from javmem.pipeline.extract import map_output, prepare
-from javmem.pipeline.store import ResultStore
-from javmem.pipeline.vectors import VectorCache
-from javmem.pipeline.verify import NO_RESULT, Checked, verify_window
-from javmem.pipeline.window import Window, build_windows
-from javmem.pipeline.write import LedgerWriter, run_write
-from javmem.redaction import default_patterns
-from javmem.soft.find import find_cases
+from javmem.application.extraction.batch import load_queued
+from javmem.application.extraction.extract import map_output, prepare
+from javmem.application.extraction.soft.find import find_cases
+from javmem.application.extraction.verify import NO_RESULT, Checked, verify_window
+from javmem.application.extraction.write import LedgerWriter, run_write
+from javmem.domain.extraction.window import Window, build_windows
+from javmem.domain.governance.redaction import default_patterns
+from javmem.infrastructure.models.embedding import FakeEmbeddings
+from javmem.infrastructure.models.llm import FakeModel
+from javmem.infrastructure.storage.ledger import open_ledger
+from javmem.infrastructure.storage.store import ResultStore
+from javmem.infrastructure.storage.vectors import VectorCache
 
 Extract = Callable[[Window], Mapping[str, object] | None]
 EAST = {"key": "e1", "mention": "东湖那批订单", "name": "东湖那批订单", "type": "订单或合同"}
@@ -196,8 +196,8 @@ def test_withdrawn_mail_senders_are_masked(world: World) -> None:
     """按事实撤回了发件人那一句（D73 第 16 条），信里别的句子还在：说话人照 L1 写成“[已撤回]”，不发给模型。"""
     from helpers import build_mail_packet, mail_header_block
 
-    from javmem.ledger import connect_readonly
-    from javmem.soft.judge import render_case
+    from javmem.application.extraction.soft.verdicts import render_case
+    from javmem.infrastructure.storage.ledger import connect_readonly
 
     first = mail_header_block(message_id='"<m1@example.org>"', thread_id='"<m1@example.org>"',
                               **{"from": '{name: "Tran Mai", addr: "tran.mai@example.org"}'},
@@ -251,7 +251,7 @@ def test_case_ids_do_not_depend_on_the_hash_seed(world: World) -> None:
     deliver(world, day_packet("2026-11-01", "我：林工负责东湖那批订单的跟单。", "我：东湖那批订单那边要先放样。"),
             day_packet("2026-11-05", "我：林工那边东湖那批订单先放放。"))
     write(world, two_entities).close()
-    script = ("import json, sys\nfrom javmem.ledger import connect_readonly\nfrom javmem.soft.find import find_cases\n"
+    script = ("import json, sys\nfrom javmem.infrastructure.storage.ledger import connect_readonly\nfrom javmem.application.extraction.soft.find import find_cases\n"
               "conn = connect_readonly(__import__('pathlib').Path(sys.argv[1]))\n"
               "print(json.dumps([[c.id, [o.id for o in c.old]] for c in find_cases(conn).cases]))\n")
     ledger = str(world.settings.library("prod").db_path)
@@ -264,7 +264,7 @@ def test_case_ids_do_not_depend_on_the_hash_seed(world: World) -> None:
 
 def test_latin_names_with_spaces_are_found() -> None:
     """英文名字中间有空格（“Owen Lee”）：句子里照样认得；两个字母的整词认，不算进长词里。"""
-    from javmem.soft.find import _Names
+    from javmem.application.extraction.soft.find import _Names
 
     names = _Names([("Owen Lee", "E1"), ("AQ", "E2"), ("南港那张合同", "E3")])
     assert names.find("Owen Lee 那边的报价先放放。") == {"E1"}
@@ -274,7 +274,7 @@ def test_latin_names_with_spaces_are_found() -> None:
 
 
 def test_a_ledger_copy_opened_read_only(world: World, tmp_path: Path) -> None:
-    from javmem.ledger import connect_readonly
+    from javmem.infrastructure.storage.ledger import connect_readonly
 
     conn = build(world)
     conn.close()

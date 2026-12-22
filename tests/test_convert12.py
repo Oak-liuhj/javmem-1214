@@ -10,9 +10,7 @@ from pathlib import Path
 import pytest
 from helpers import SHANGHAI, SOURCES_YAML, World
 
-from javmem.cli import main
-from javmem.config import ConfigError
-from javmem.convert12 import (
+from javmem.application.intake.convert12 import (
     BAD_JSON,
     BAD_SCHEMA,
     DUPLICATE,
@@ -33,8 +31,10 @@ from javmem.convert12 import (
     convert_directory,
     load_convert_config,
 )
-from javmem.packet import parse_packet, validate_packet
-from javmem.packet.model import (
+from javmem.application.query.raw_search import raw_search
+from javmem.domain.governance.redaction import default_patterns
+from javmem.domain.intake.packet import parse_packet, validate_packet
+from javmem.domain.intake.packet.model import (
     ORIGIN_EXTERNAL,
     ORIGIN_SAID,
     ROLE_BOT,
@@ -44,9 +44,10 @@ from javmem.packet.model import (
     TIME_BACKWARDS,
     ChatSection,
 )
-from javmem.raw import iter_sentences, raw_search
-from javmem.redaction import default_patterns
-from javmem.sources import Registry, load_registry
+from javmem.domain.intake.sentences import iter_sentences
+from javmem.domain.intake.sources import Registry, load_registry
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.config import ConfigError
 
 FIXTURES = Path(__file__).parent / "fixtures" / "v12"
 GOOD = ("desk-daily-001.json", "desk-daily-002.json", "desk-history-003.json", "books-daily-001.json")
@@ -711,3 +712,78 @@ def test_report_directory_is_created(tmp_path: Path, monkeypatch: pytest.MonkeyP
     args = ["convert-1.2", str(good), "--config", str(FIXTURES / "convert.yaml"), "--out", str(tmp_path / "out")]
     assert main([*args, "--report", str(report)]) == 0
     assert json.loads(report.read_text(encoding="utf-8"))["ok"] is True
+
+
+# ---------- 照会话分小节（D387 乙）：包顶层写了 section_by: native_session 的 ----------
+
+
+def marked(tmp_path: Path, records: list[dict], value: object = "native_session") -> Path:
+    """一个编的 1.2 包，顶层加上分小节的标记。"""
+    directory = one_package(tmp_path, records)
+    path = directory / "desk-review-001.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["section_by"] = value
+    path.write_text(json.dumps(data), encoding="utf-8")
+    return directory
+
+
+def section_texts(out: Path) -> list[list[str]]:
+    found = []
+    for path in sorted(out.rglob("*.md")):
+        packet = parse_packet(path.read_bytes(), filename=path.name)
+        found += [[line.text for u in section.utterances for line in u.lines] for section in packet.sections]
+    return found
+
+
+INTERLEAVED = [
+    said("甲：放租金那句。", "2026-11-08T10:00:00+08:00", native_session_id="s-a"),
+    said("乙：问个事。", "2026-11-08T10:01:00+08:00", native_session_id="s-b"),
+    said("甲：确认。", "2026-11-08T10:02:00+08:00", native_session_id="s-a"),
+    said("乙：好的。", "2026-11-08T10:03:00+08:00", native_session_id="s-b"),
+]
+
+
+def test_marked_package_gets_one_section_per_session(tmp_path: Path, registry: Registry) -> None:
+    (tmp_path / "m").mkdir()
+    (tmp_path / "p").mkdir()
+    report = run(marked(tmp_path / "m", INTERLEAVED), tmp_path / "out-m", registry)
+    assert not [one for one in report.packages if one.error]
+    assert section_texts(tmp_path / "out-m") == [["甲：放租金那句。", "甲：确认。"], ["乙：问个事。", "乙：好的。"]]
+    run(one_package(tmp_path / "p", INTERLEAVED), tmp_path / "out-p", registry)  # 不带标记的照旧按时间一个小节
+    assert section_texts(tmp_path / "out-p") == [["甲：放租金那句。", "乙：问个事。", "甲：确认。", "乙：好的。"]]
+
+
+def test_a_session_with_a_long_pause_still_splits(tmp_path: Path, registry: Registry) -> None:
+    records = [*INTERLEAVED, said("甲：又来了。", "2026-11-08T10:45:00+08:00", native_session_id="s-a")]
+    run(marked(tmp_path, records), tmp_path / "out", registry)
+    assert section_texts(tmp_path / "out") == [["甲：放租金那句。", "甲：确认。"], ["甲：又来了。"], ["乙：问个事。", "乙：好的。"]]
+
+
+def test_marked_package_with_a_record_missing_its_session_is_not_converted(tmp_path: Path, registry: Registry) -> None:
+    records = [*INTERLEAVED, said("丙：没有会话号。", "2026-11-08T10:04:00+08:00")]
+    report = run(marked(tmp_path, records), tmp_path / "out", registry)
+    assert [one.error for one in report.packages] == ["session_missing"]
+    assert not list((tmp_path / "out").rglob("*.md"))
+
+
+def test_records_left_out_need_no_session(tmp_path: Path, registry: Registry) -> None:
+    records = [*INTERLEAVED, said("草稿。", "2026-11-08T10:04:00+08:00", finality="draft")]
+    report = run(marked(tmp_path, records), tmp_path / "out", registry)
+    assert not [one for one in report.packages if one.error]
+
+
+@pytest.mark.parametrize("value", ["by_time", 1, ["native_session"]])
+def test_an_unknown_section_rule_is_refused(tmp_path: Path, registry: Registry, value: object) -> None:
+    report = run(marked(tmp_path, INTERLEAVED, value), tmp_path / "out", registry)
+    assert [one.error for one in report.packages] == ["unsupported_schema"]
+
+
+def test_marked_package_says_so_in_the_header_and_interleaving_does_not_warn(tmp_path: Path, registry: Registry) -> None:
+    run(marked(tmp_path, INTERLEAVED), tmp_path / "out", registry)
+    (path,) = list((tmp_path / "out").rglob("*.md"))
+    packet = parse_packet(path.read_bytes(), filename=path.name)
+    assert packet.header.section_by == "session" and packet.warnings == []
+    (tmp_path / "p").mkdir()
+    run(one_package(tmp_path / "p", INTERLEAVED), tmp_path / "out-p", registry)
+    (plain,) = list((tmp_path / "out-p").rglob("*.md"))
+    assert "section_by" not in plain.read_text(encoding="utf-8")

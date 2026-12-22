@@ -16,7 +16,7 @@ from test_side import PACKET_ID, FakeGraph, _packet
 from test_side_compare import _side
 from test_side_witness import _group_with_witness_item
 
-from javmem.side.store import SideStore
+from javmem.application.comparison.store import SideStore
 
 WITHDRAW_PACKET = "UPDATE packets SET withdrawn_at = '2026-11-09T00:00:00+08:00'"
 PASSWORD = "made-up-test-pw-1"
@@ -44,7 +44,7 @@ def _with_revision(side: object, revision: int = 1) -> object:
 
 
 class _OnlineGraph:
-    """换掉 javmem.side.graph.SideGraph（“真的体检库”那条路）：连得上，删组都成；fail_on 那一步出错。"""
+    """换掉 javmem.application.comparison.graph.SideGraph（“真的体检库”那条路）：连得上，删组都成；fail_on 那一步出错。"""
 
     fail_on = ""
 
@@ -70,7 +70,7 @@ class _OnlineGraph:
 
 
 def _online(monkeypatch: pytest.MonkeyPatch, graph_class: type = _OnlineGraph, fail_on: str = "") -> None:
-    import javmem.side.graph as graph_module
+    import javmem.application.comparison.graph as graph_module
 
     monkeypatch.setenv("JAVMEM_SIDE_NEO4J_PASSWORD", PASSWORD)
     monkeypatch.setattr(graph_class, "fail_on", fail_on)
@@ -81,7 +81,7 @@ def _online(monkeypatch: pytest.MonkeyPatch, graph_class: type = _OnlineGraph, f
 
 
 def test_drop_stale_goes_by_the_ledger_not_by_what_was_swept(world: World) -> None:
-    from javmem.side.witness import drop_stale
+    from javmem.application.comparison.witness import drop_stale
 
     _packet(world)
     first, second = _sentence_ids(world)[:2]
@@ -101,8 +101,8 @@ def test_drop_stale_goes_by_the_ledger_not_by_what_was_swept(world: World) -> No
 
 
 def test_withdraw_while_the_side_branch_runs_still_drops_its_witness_items(world: World) -> None:
-    from javmem.side.hook import after_withdraw
-    from javmem.side.store import side_dir, side_lock
+    from javmem.application.comparison.hook import after_withdraw
+    from javmem.application.comparison.store import side_dir, side_lock
 
     _group_with_witness_item(world)
     world.execute(WITHDRAW_PACKET)
@@ -116,7 +116,7 @@ def test_withdraw_while_the_side_branch_runs_still_drops_its_witness_items(world
 @pytest.mark.parametrize("fail_on", ["group_ids", "close"])
 def test_a_failure_after_the_group_was_deleted_still_reports_and_drops(world: World, monkeypatch: pytest.MonkeyPatch,
                                                                       fail_on: str) -> None:
-    from javmem.side.hook import after_withdraw
+    from javmem.application.comparison.hook import after_withdraw
 
     _group_with_witness_item(world)
     world.execute(WITHDRAW_PACKET)
@@ -131,7 +131,7 @@ def test_a_failure_after_the_group_was_deleted_still_reports_and_drops(world: Wo
 
 @pytest.mark.parametrize("online", [True, False])
 def test_side_sweep_commands_drop_stale_witness_items(world: World, online: bool) -> None:
-    from javmem.side import cli as side_cli
+    from javmem.interfaces.comparison import side_cli as side_cli
 
     _group_with_witness_item(world)
     _witness_row(world, key="k2")
@@ -149,7 +149,7 @@ def test_side_sweep_commands_drop_stale_witness_items(world: World, online: bool
 def test_other_packets_keep_their_witness_items(world: World) -> None:
     from test_write import day_packet, deliver
 
-    from javmem.side.hook import after_withdraw
+    from javmem.application.comparison.hook import after_withdraw
 
     _group_with_witness_item(world)
     deliver(world, day_packet("2026-11-02", "我：X3 也在海港银行。"))
@@ -165,8 +165,8 @@ def test_other_packets_keep_their_witness_items(world: World) -> None:
 def test_a_locked_ledger_does_not_hold_up_the_withdraw(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     import time
 
-    import javmem.side.witness as witness
-    from javmem.side.hook import after_withdraw
+    import javmem.application.comparison.witness as witness
+    from javmem.application.comparison.hook import after_withdraw
 
     _group_with_witness_item(world)
     world.execute(WITHDRAW_PACKET)
@@ -189,8 +189,8 @@ def test_a_locked_ledger_does_not_hold_up_the_withdraw(world: World, monkeypatch
 
 
 def test_the_hook_takes_the_ledger_write_locks_like_review(world: World) -> None:
-    from javmem.pipeline.write import WriteLock
-    from javmem.side.hook import after_withdraw
+    from javmem.application.comparison.hook import after_withdraw
+    from javmem.application.extraction.write import WriteLock
 
     _group_with_witness_item(world)
     world.execute(WITHDRAW_PACKET)
@@ -207,7 +207,7 @@ def test_a_silent_checkup_db_does_not_hold_up_the_withdraw(world: World, monkeyp
     import threading
     import time
 
-    import javmem.side.hook as hook
+    import javmem.application.comparison.hook as hook
 
     _group_with_witness_item(world)
     world.execute(WITHDRAW_PACKET)
@@ -247,8 +247,8 @@ def test_a_silent_checkup_db_does_not_hold_up_the_withdraw(world: World, monkeyp
 
 
 def test_queue_skips_packets_that_are_not_current_any_more(world: World) -> None:
-    from javmem.side.compare import compare
-    from javmem.side.witness import queue_contradictions
+    from javmem.application.comparison.compare import compare
+    from javmem.application.comparison.witness import queue_contradictions
 
     _packet(world)
     world.execute(WITHDRAW_PACKET)
@@ -263,8 +263,8 @@ def test_queue_skips_packets_that_are_not_current_any_more(world: World) -> None
 @pytest.mark.parametrize("change, expected", [("", (1, 0)), ("revision", (0, 1)), ("no-revision", (0, 1)),
                                               ("sentence", (0, 1))])
 def test_queue_checks_the_export_against_the_ledger(world: World, change: str, expected: tuple[int, int]) -> None:
-    from javmem.side.compare import compare
-    from javmem.side.witness import queue_contradictions
+    from javmem.application.comparison.compare import compare
+    from javmem.application.comparison.witness import queue_contradictions
 
     _packet(world)
     main = _side("main", [("m1", "X1 FCN", "托管于", "东岸证券", "生效")])
@@ -284,7 +284,7 @@ def test_queue_checks_the_export_against_the_ledger(world: World, change: str, e
 
 
 def test_purge_hint_only_for_revisions_that_were_in_the_checkup_db(world: World) -> None:
-    from javmem.side.hook import after_withdraw
+    from javmem.application.comparison.hook import after_withdraw
 
     _group_with_witness_item(world)  # 第 1 版有一组，包是现行的
     graph = FakeGraph()
@@ -296,7 +296,7 @@ def test_purge_hint_only_for_revisions_that_were_in_the_checkup_db(world: World)
 
 
 def test_purge_hint_says_pending_when_the_checkup_db_is_down(world: World) -> None:
-    from javmem.side.hook import after_withdraw
+    from javmem.application.comparison.hook import after_withdraw
 
     _group_with_witness_item(world)
     world.execute(WITHDRAW_PACKET)
@@ -307,8 +307,8 @@ def test_purge_hint_says_pending_when_the_checkup_db_is_down(world: World) -> No
 
 
 def test_purge_hint_while_the_side_branch_runs(world: World) -> None:
-    from javmem.side.hook import after_withdraw
-    from javmem.side.store import side_dir, side_lock
+    from javmem.application.comparison.hook import after_withdraw
+    from javmem.application.comparison.store import side_dir, side_lock
 
     _group_with_witness_item(world)
     world.execute(WITHDRAW_PACKET)
@@ -319,7 +319,7 @@ def test_purge_hint_while_the_side_branch_runs(world: World) -> None:
 
 
 def test_purge_after_withdraw_says_the_group_was_deleted(world: World) -> None:
-    from javmem.side.hook import after_withdraw
+    from javmem.application.comparison.hook import after_withdraw
 
     _group_with_witness_item(world)
     world.execute(WITHDRAW_PACKET)
@@ -333,7 +333,7 @@ def test_purge_after_withdraw_says_the_group_was_deleted(world: World) -> None:
 
 
 def test_cli_purge_runs_the_side_sweep(world: World, capsys: pytest.CaptureFixture[str]) -> None:
-    from javmem.cli import main
+    from javmem.interfaces.commands.cli import main
 
     _group_with_witness_item(world)
     assert main(["withdraw", "--library", "prod", "--packet", PACKET_ID]) == 0
@@ -345,7 +345,7 @@ def test_cli_purge_runs_the_side_sweep(world: World, capsys: pytest.CaptureFixtu
 
 
 def test_cli_withdraw_json_keeps_stdout_clean(world: World, capsys: pytest.CaptureFixture[str]) -> None:
-    from javmem.cli import main
+    from javmem.interfaces.commands.cli import main
 
     _group_with_witness_item(world)
     assert main(["withdraw", "--library", "prod", "--packet", PACKET_ID, "--json"]) == 0
@@ -358,8 +358,8 @@ def test_cli_withdraw_json_keeps_stdout_clean(world: World, capsys: pytest.Captu
 
 
 def test_queue_writes_relation_ids_for_the_main_line(world: World) -> None:
-    from javmem.side.compare import compare
-    from javmem.side.witness import queue_contradictions
+    from javmem.application.comparison.compare import compare
+    from javmem.application.comparison.witness import queue_contradictions
 
     _packet(world)
     main = _side("main", [("R1#0", "X1 FCN", "托管于", "东岸证券", "生效")])
@@ -377,7 +377,7 @@ def _ledger_world(world: World, tmp_path: Path) -> tuple[str, Path]:
     from test_relations_write import bank_extract
     from test_write import day_packet, deliver, write
 
-    from javmem.scoring.common import Entity, Relation, Side, dump_side
+    from javmem.domain.comparison.common import Entity, Relation, Side, dump_side
 
     deliver(world, day_packet("2026-11-01", "我：X1 票据在海港银行。"))
     write(world, bank_extract).close()
@@ -401,7 +401,7 @@ def _compare_args(path: Path, tmp_path: Path, *, queue: bool) -> object:
 
 
 def test_compare_queue_reads_the_main_line_from_the_ledger(world: World, tmp_path: Path) -> None:
-    from javmem.side.cli import EXIT_OK, run
+    from javmem.interfaces.comparison.side_cli import EXIT_OK, run
 
     _, path = _ledger_world(world, tmp_path)
     lines: list[str] = []
@@ -416,9 +416,9 @@ def test_compare_queue_reads_the_main_line_from_the_ledger(world: World, tmp_pat
 
 def test_compare_reads_the_main_line_under_the_ledger_locks(world: World, tmp_path: Path,
                                                             monkeypatch: pytest.MonkeyPatch) -> None:
-    import javmem.side.mainline as mainline
-    from javmem.pipeline.write import WriteBusy, WriteLock
-    from javmem.side.cli import EXIT_BUSY, EXIT_OK, run
+    import javmem.evaluation.comparison.mainline as mainline
+    from javmem.application.extraction.write import WriteBusy, WriteLock
+    from javmem.interfaces.comparison.side_cli import EXIT_BUSY, EXIT_OK, run
 
     _, path = _ledger_world(world, tmp_path)
     real = mainline.side_from_ledger
@@ -442,8 +442,8 @@ def test_compare_reads_the_main_line_under_the_ledger_locks(world: World, tmp_pa
 
 
 def test_compare_queue_needs_a_ledger_with_relations(world: World, tmp_path: Path) -> None:
-    from javmem.scoring.common import dump_side
-    from javmem.side.cli import EXIT_INPUT, EXIT_OK, run
+    from javmem.domain.comparison.common import dump_side
+    from javmem.interfaces.comparison.side_cli import EXIT_INPUT, EXIT_OK, run
 
     _packet(world)  # 没写过关系（J4.4 以前那种账本：关系只在结果库里）
     path = tmp_path / "side.json"
@@ -478,7 +478,7 @@ def test_the_hook_quiets_the_driver_and_records_blocked_connections(world: World
                                                                    caplog: pytest.LogCaptureFixture) -> None:
     import logging
 
-    from javmem.side.hook import after_withdraw
+    from javmem.application.comparison.hook import after_withdraw
 
     _group_with_witness_item(world)
     world.execute(WITHDRAW_PACKET)
@@ -493,7 +493,7 @@ def test_the_hook_quiets_the_driver_and_records_blocked_connections(world: World
 
 
 def test_ctrl_c_during_the_hook_does_not_burst_out(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    from javmem.side.hook import after_withdraw
+    from javmem.application.comparison.hook import after_withdraw
 
     _group_with_witness_item(world)
     world.execute(WITHDRAW_PACKET)
@@ -548,7 +548,7 @@ def _file_bytes(path: Path) -> bytes:
 
 
 def test_rows_of_a_replaced_revision_or_without_a_revision_are_stale(world: World) -> None:
-    from javmem.side.witness import drop_stale
+    from javmem.application.comparison.witness import drop_stale
 
     _packet(world)
     first = _sentence_ids(world)[0]
@@ -562,7 +562,7 @@ def test_rows_of_a_replaced_revision_or_without_a_revision_are_stale(world: Worl
 
 
 def test_rows_of_a_packet_with_a_sentence_withdrawn_after_them_are_stale(world: World) -> None:
-    from javmem.side.witness import drop_stale
+    from javmem.application.comparison.witness import drop_stale
 
     _packet(world)
     ids = _sentence_ids(world)
@@ -577,7 +577,7 @@ def test_rows_of_a_packet_with_a_sentence_withdrawn_after_them_are_stale(world: 
 def test_rows_survive_a_renumbering_of_the_main_relation(world: World, tmp_path: Path) -> None:
     """主线的关系照常会换编号（分段重算：最早那一处撤回了、补进来一个更早的包），write.py 改别的几种待确认，不改这一种
     里写的关系编号：编号对不上不算不算数了（主人定过的也不能因此删掉、再问一遍）。撤回了的关系，证据句撤回了，按句子就清了。"""
-    from javmem.side.witness import drop_stale
+    from javmem.application.comparison.witness import drop_stale
 
     _ledger_world(world, tmp_path)
     packet = "2026-11-01_2330_desk-bot"
@@ -592,9 +592,9 @@ def test_rows_survive_a_renumbering_of_the_main_relation(world: World, tmp_path:
 
 
 def test_a_busy_first_clean_is_caught_up_by_the_next_side_sweep(world: World) -> None:
-    from javmem.pipeline.write import WriteLock
-    from javmem.side import cli as side_cli
-    from javmem.side.hook import after_withdraw
+    from javmem.application.comparison.hook import after_withdraw
+    from javmem.application.extraction.write import WriteLock
+    from javmem.interfaces.comparison import side_cli as side_cli
 
     _packet(world)
     _ran_group(world)
@@ -615,8 +615,8 @@ def test_a_busy_first_clean_is_caught_up_by_the_next_side_sweep(world: World) ->
 
 
 def test_purge_leaves_no_window_text_in_the_side_db_file(world: World) -> None:
-    from javmem.cli import main
-    from javmem.side.store import side_dir
+    from javmem.application.comparison.store import side_dir
+    from javmem.interfaces.commands.cli import main
 
     _packet(world)
     _ran_group(world)
@@ -629,7 +629,7 @@ def test_purge_leaves_no_window_text_in_the_side_db_file(world: World) -> None:
 
 
 def test_purge_leaves_no_witness_names_in_the_ledger_file(world: World) -> None:
-    from javmem.cli import main
+    from javmem.interfaces.commands.cli import main
 
     _packet(world)
     _ran_group(world)
@@ -644,9 +644,9 @@ def test_purge_leaves_no_witness_names_in_the_ledger_file(world: World) -> None:
 
 
 def test_withdraw_cleans_witness_items_even_without_a_side_db(world: World, tmp_path: Path) -> None:
-    from javmem.cli import main
-    from javmem.side.cli import EXIT_OK, run
-    from javmem.side.store import side_dir
+    from javmem.application.comparison.store import side_dir
+    from javmem.interfaces.commands.cli import main
+    from javmem.interfaces.comparison.side_cli import EXIT_OK, run
 
     packet, path = _ledger_world(world, tmp_path)
     assert run(_compare_args(path, tmp_path, queue=True), world.settings, out=lambda _: None) == EXIT_OK  # type: ignore[arg-type]
@@ -662,8 +662,8 @@ def test_queue_rejects_an_export_made_before_a_sentence_withdrawal(world: World,
                                                                    expected: tuple[int, int]) -> None:
     import dataclasses
 
-    from javmem.side.compare import compare
-    from javmem.side.witness import queue_contradictions
+    from javmem.application.comparison.compare import compare
+    from javmem.application.comparison.witness import queue_contradictions
 
     _packet(world)
     world.execute("UPDATE raw_sentences SET withdrawn_at = '2026-11-11T12:00:00+08:00' WHERE sentence_id = ?",
@@ -686,7 +686,7 @@ class _SlowGraph(_OnlineGraph):
 def test_the_whole_online_sweep_has_a_deadline(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     import time
 
-    import javmem.side.hook as hook
+    import javmem.application.comparison.hook as hook
 
     _group_with_witness_item(world)
     world.execute(WITHDRAW_PACKET)
@@ -705,8 +705,8 @@ def test_the_whole_online_sweep_has_a_deadline(world: World, monkeypatch: pytest
 
 
 def test_a_stale_row_with_the_same_key_does_not_block_a_valid_one(world: World) -> None:
-    from javmem.side.compare import compare
-    from javmem.side.witness import key_of, queue_contradictions
+    from javmem.application.comparison.compare import compare
+    from javmem.application.comparison.witness import key_of, queue_contradictions
 
     _packet(world)
     main_line = _side("main", [("m1", "X1 FCN", "托管于", "东岸证券", "生效")])
@@ -720,8 +720,8 @@ def test_a_stale_row_with_the_same_key_does_not_block_a_valid_one(world: World) 
 
 def test_other_database_errors_in_the_cleanup_do_not_fail_the_withdraw(world: World,
                                                                        monkeypatch: pytest.MonkeyPatch) -> None:
-    import javmem.side.witness as witness
-    from javmem.cli import main
+    import javmem.application.comparison.witness as witness
+    from javmem.interfaces.commands.cli import main
 
     _group_with_witness_item(world)
 
@@ -737,9 +737,9 @@ def test_other_database_errors_in_the_cleanup_do_not_fail_the_withdraw(world: Wo
 
 def test_report_only_compare_reads_once_more_instead_of_waiting_for_the_locks(world: World, tmp_path: Path,
                                                                               monkeypatch: pytest.MonkeyPatch) -> None:
-    import javmem.side.mainline as mainline
-    from javmem.pipeline.write import WriteLock
-    from javmem.side.cli import EXIT_OK, run
+    import javmem.evaluation.comparison.mainline as mainline
+    from javmem.application.extraction.write import WriteLock
+    from javmem.interfaces.comparison.side_cli import EXIT_OK, run
 
     _, path = _ledger_world(world, tmp_path)
     real = mainline.side_from_ledger
@@ -763,7 +763,7 @@ class _InterruptedWhileDeleting(_OnlineGraph):
 
 
 def test_ctrl_c_while_deleting_still_drops_the_text(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    from javmem.side.hook import after_withdraw
+    from javmem.application.comparison.hook import after_withdraw
 
     _group_with_witness_item(world)
     world.execute(WITHDRAW_PACKET)
@@ -777,7 +777,7 @@ def test_ctrl_c_while_deleting_still_drops_the_text(world: World, monkeypatch: p
 
 
 def test_ctrl_c_before_the_sweep_does_not_claim_the_text_is_gone(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    import javmem.side.hook as hook
+    import javmem.application.comparison.hook as hook
 
     _group_with_witness_item(world)
     world.execute(WITHDRAW_PACKET)
@@ -795,8 +795,8 @@ def test_ctrl_c_before_the_sweep_does_not_claim_the_text_is_gone(world: World, m
 
 
 def test_no_purge_hint_for_a_packet_that_was_purged_before(world: World) -> None:
-    from javmem.side.hook import after_withdraw
-    from javmem.side.store import side_dir, side_lock
+    from javmem.application.comparison.hook import after_withdraw
+    from javmem.application.comparison.store import side_dir, side_lock
 
     _group_with_witness_item(world)
     lines: list[str] = []

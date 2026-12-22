@@ -16,10 +16,10 @@ import pytest
 from helpers import SHANGHAI, World
 from test_write import day_packet
 
-from javmem import cycle
-from javmem.config import ConfigError, Settings
-from javmem.cycle import cycle_lock, day_used, new_tag, run_cycle
-from javmem.usage import TokenLedger
+from javmem.application.operations import cycle
+from javmem.application.operations.cycle import cycle_lock, day_used, new_tag, run_cycle
+from javmem.shared.runtime.config import ConfigError, Settings
+from javmem.shared.runtime.usage import TokenLedger
 
 NOW = datetime(2031, 3, 4, 6, 30, 2, tzinfo=SHANGHAI)
 
@@ -251,7 +251,7 @@ def test_second_round_waits_out(world: World, at_now: Settings) -> None:
 def test_backup_copes_with_a_round_holding_its_lock(world: World, tmp_path: Path) -> None:
     """一轮正跑着（拿着 .cycle.lock）的时候备份照样做得完：锁的是远处的一个字节，读这个空文件不受影响
     （Windows 上锁住第 0 个字节，别的进程、别的句柄连读这个空文件都不行）。"""
-    from javmem.cli import main
+    from javmem.interfaces.commands.cli import main
 
     world.drop("inbox/desk-bot", day_packet("2031-03-05", "我：编号七的样品架擦干净了。"))
     world.intake()
@@ -264,7 +264,7 @@ def test_lock_works_across_processes(world: World, tmp_path: Path) -> None:
     script = tmp_path / "hold.py"
     ready = tmp_path / "ready"
     script.write_text(
-        "import sys, time, pathlib\nfrom javmem.cycle import cycle_lock\n"
+        "import sys, time, pathlib\nfrom javmem.application.operations.cycle import cycle_lock\n"
         "with cycle_lock(pathlib.Path(sys.argv[1])):\n    pathlib.Path(sys.argv[2]).write_text('x')\n    time.sleep(30)\n",
         encoding="utf-8")
     holder = subprocess.Popen([sys.executable, str(script), str(world.data), str(ready)])
@@ -330,8 +330,17 @@ def test_bad_arguments_change_nothing(world: World, at_now: Settings, changes: d
     assert not (world.data / ".cycle.lock").exists()
 
 
+def one_at_a_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """提示词是一次只抽一个包的那种（extract.PRE_R_PROMPTS）。真有的两版（l3-v22、v23）在额外那一份里（D314 ③）：拿 l3-v20 顶上，
+    只测一轮的循环，不靠那一半。"""
+    from javmem.application.extraction import extract
+
+    monkeypatch.setenv("JAVMEM_L3_PROMPT", "l3-v20")
+    monkeypatch.setattr(extract, "PRE_R_PROMPTS", frozenset({"l3-v20"}))
+
+
 def test_one_packet_at_a_time_prompt_loops(at_now: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("JAVMEM_L3_PROMPT", "l3-v22")
+    one_at_a_time(monkeypatch)
     left = iter([(3, 0), (2, 0), (1, 0), (0, 0), (0, 0)])
     monkeypatch.setattr(cycle, "backlog_packets", lambda settings, library: next(left, (0, 0)))
     stages = Stages(extract=(0, ok_extract()), write=(0, ok_write()))
@@ -340,7 +349,7 @@ def test_one_packet_at_a_time_prompt_loops(at_now: Settings, monkeypatch: pytest
 
 
 def test_one_packet_loop_stops_when_nothing_moves(at_now: Settings, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("JAVMEM_L3_PROMPT", "l3-v22")
+    one_at_a_time(monkeypatch)
     monkeypatch.setattr(cycle, "backlog_packets", lambda settings, library: (2, 0))
     stages = Stages(extract=(0, ok_extract()), write=(0, ok_write()))
     assert run(at_now, stages)[0] == 0

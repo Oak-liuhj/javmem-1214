@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from javmem.ledger import (
+from javmem.infrastructure.storage.ledger import (
     LEDGER_TABLES,
     LedgerError,
     Migration,

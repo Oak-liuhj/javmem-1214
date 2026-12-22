@@ -9,9 +9,9 @@ from pathlib import Path
 import pytest
 from helpers import REPO_ROOT, World
 
-from javmem.cli import main
-from javmem.graph.config import GraphTarget
-from javmem.graph.up import DockerResult, read_compose, run_up
+from javmem.application.operations.graph_up import DockerResult, read_compose, run_up
+from javmem.infrastructure.graph.config import GraphTarget
+from javmem.interfaces.commands.cli import main
 
 COMPOSE = REPO_ROOT / "deploy" / "graph-neo4j" / "compose.yaml"
 TEST_COMPOSE = REPO_ROOT / "deploy" / "graph-test-neo4j" / "compose.yaml"
@@ -191,9 +191,9 @@ def test_neo4j_still_starting_is_waited_for(world: World) -> None:
     """端口通了、库还没好（TransientError 这一类）：当连不上（4），到点之前接着等；不抛出来。
     假的图用 make_graph 传进去：不传就是真连，pytest 正跑着一概不跑（m29 审阅低 6）。"""
     neo4j_errors = pytest.importorskip("neo4j.exceptions")
-    from javmem.graph.sync import enable
-    from javmem.graph.up import check_graph
-    from javmem.ledger import open_ledger
+    from javmem.application.graph.sync import enable
+    from javmem.application.operations.graph_up import check_graph
+    from javmem.infrastructure.storage.ledger import open_ledger
 
     conn = open_ledger(world.settings.library("prod"))
     try:

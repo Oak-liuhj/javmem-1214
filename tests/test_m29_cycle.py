@@ -17,14 +17,14 @@ from pathlib import Path
 
 import pytest
 from helpers import SHANGHAI, World
-from test_cycle import NOW, Stages, make_args, ok_extract, ok_write, run, status
+from test_cycle import NOW, Stages, make_args, ok_extract, ok_write, one_at_a_time, run, status
 from test_cycle_review import summary, waiting_write
 
-from javmem import cycle
-from javmem.cli import main
-from javmem.config import ConfigError
-from javmem.cycle import run_cycle
-from javmem.usage import TokenLedger
+from javmem.application.operations import cycle
+from javmem.application.operations.cycle import run_cycle
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.config import ConfigError
+from javmem.shared.runtime.usage import TokenLedger
 
 EVENING = datetime(2031, 3, 4, 18, 30, tzinfo=SHANGHAI)
 NIGHT = datetime(2031, 3, 4, 20, 0, tzinfo=SHANGHAI)
@@ -127,7 +127,7 @@ def test_extract_busy_is_closed(world: World) -> None:
 
 
 def test_one_packet_loop_busy_in_the_second_pass_counts_the_ledger(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("JAVMEM_L3_PROMPT", "l3-v22")
+    one_at_a_time(monkeypatch)
     monkeypatch.setattr(cycle, "pause", lambda seconds: None)  # 忙了隔一会儿再试时等的那一下，不真等
     left = iter([(3, 0), (2, 0)])
     monkeypatch.setattr(cycle, "backlog_packets", lambda settings, library: next(left, (2, 0)))
@@ -188,7 +188,7 @@ def test_closed_round_counts_only_its_ledger_rows(world: World) -> None:
 
 
 def test_one_packet_loop_killed_in_the_second_pass(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("JAVMEM_L3_PROMPT", "l3-v22")
+    one_at_a_time(monkeypatch)
     left = iter([(3, 0), (2, 0)])
     monkeypatch.setattr(cycle, "backlog_packets", lambda settings, library: next(left, (2, 0)))
     passes: list[str] = []

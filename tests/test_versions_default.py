@@ -9,12 +9,12 @@ import json
 from pathlib import Path
 
 import pytest
-
-from javmem import probes, versions
-from javmem.cli import main
-from javmem.embedding import FakeEmbeddings
-from javmem.pipeline.reljudge import FakeLocal
 from test_versions import Shifted
+
+from javmem.application.extraction.reljudge import FakeLocal
+from javmem.application.operations import probes, versions
+from javmem.infrastructure.models.embedding import FakeEmbeddings
+from javmem.interfaces.commands.cli import main
 
 
 def base_of(data: Path) -> Path:

@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from helpers import ACCESS_YAML, World
 
-from javmem.access import UnknownIdentity, load_identity
+from javmem.domain.governance.access import UnknownIdentity, load_identity
 
 
 def identity_for(world: World, caller: str | None, text: str | None = None):

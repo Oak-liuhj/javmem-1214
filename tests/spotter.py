@@ -13,12 +13,12 @@ from collections.abc import Sequence
 
 from helpers import World
 
-from javmem.llm import FakeModel, ModelReply, Usage
-from javmem.pipeline.batch import load_queued
-from javmem.pipeline.extract import run_extraction
-from javmem.pipeline.store import ResultStore
-from javmem.pipeline.window import build_windows
-from javmem.redaction import default_patterns
+from javmem.application.extraction.batch import load_queued
+from javmem.application.extraction.extract import run_extraction
+from javmem.domain.extraction.window import build_windows
+from javmem.domain.governance.redaction import default_patterns
+from javmem.infrastructure.models.llm import FakeModel, ModelReply, Usage
+from javmem.infrastructure.storage.store import ResultStore
 
 _TARGET_LINE = re.compile(r"^(T\d+) (?:〔[^〕]*〕)?(.*)$", re.MULTILINE)
 Spot = tuple[str, list[tuple[str, str, str]]]

@@ -12,8 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from javmem.config import ConfigError
-from javmem.llm import (
+from javmem.infrastructure.models.llm import (
     AUTH,
     BAD_REQUEST,
     DEFAULT_MODEL,
@@ -30,6 +29,7 @@ from javmem.llm import (
     OpenAIChat,
     _retry_after,
 )
+from javmem.shared.runtime.config import ConfigError
 
 KEY = "test-key-not-real-0000"
 SCHEMA = {"type": "object", "additionalProperties": False, "required": [], "properties": {}}

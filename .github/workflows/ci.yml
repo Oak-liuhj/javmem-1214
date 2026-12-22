@@ -3,6 +3,8 @@ name: CI
 # 在两条长期分支上跑；合进 dev 之前想先看 CI 的（改了 ci.yml、锁文件、要真 Neo4j 的测试这类），
 # 把分支另推一份到 ci/ 开头的名字（比如 ci/u2-a），也跑（U2 甲）。别的分支推上去不跑，省 CI 的分钟
 on:
+  pull_request:
+    branches: [main, dev]
   push:
     branches: [main, dev, "ci/**"]
 
@@ -10,21 +12,15 @@ permissions:
   contents: read
 
 jobs:
+  # ubuntu：一台串着跑整套，起一个真 Neo4j（那几个文件共用一个库，不能并行）
   test:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    # Windows 那边 11-16 跑到 14 分 23 秒（上限原来 15 分钟），调大，免得测试一多就白白变红；
-    # 11-18 J5.4 合进来以后跑到 27 分 42 秒（上限 30 分钟），再调到 45 分钟；
-    # 11-20 机器慢的一回跑到 41 分 45 秒（同样的测试快的时候 28 分钟），公开以前调到 60 分钟
-    timeout-minutes: 60
+    runs-on: ubuntu-latest
+    timeout-minutes: 90  # 12-16 跑了 47 分钟
     env:
       PYTHONUTF8: "1"
     steps:
       # Actions 钉提交号（U2 甲，D205 ⑩）：标签能被人改（2025 年 tj-actions 那次），提交号改不了。后面的注释是哪一版
-      # （11-19 时标签 v5、v6 指的就是这两个提交）。升级：换提交号和注释，推一份到 ci/ 开头的分支看 CI
+      # （11-19 时标签 v5、v6 指的就是这两个提交）。升级：换提交号和注释（下面 windows 那一个里也有一份），推一份到 ci/ 开头的分支看 CI
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
         with:
@@ -37,24 +33,35 @@ jobs:
         run: |
           python -m pip install --require-hashes --no-deps -r requirements/dev.txt
           python -m pip install --no-deps --no-build-isolation -e .
-      # 照 README 跑一遍不要密钥的演示（U3 戊，11-20）：两种机器都跑，空的 Windows 上 README 那一圈也走一遍；
+          python -c "from javmem.interfaces.commands.cli import main; from javmem.evaluation.examples.demo import default_source; assert default_source().is_dir()"
+      # 照 README 跑一遍不要密钥的演示（U3 戊，11-20）：两种机器都跑（windows 那三份各跑一遍），空的 Windows 上 README 那一圈也走一遍；
       # 以后 Windows 上的演示坏了也有东西拦着。输出放 runner 的临时目录；不给任何密钥（演示自己也去掉所有 JAVMEM_*）
       - name: 演示
         shell: bash
         run: javmem demo --to "$RUNNER_TEMP/javmem-demo"
-      # 主图要真 Neo4j 的测试（tests/test_graph_neo4j.py）：只在 ubuntu 那一路起一个，Windows 那一路照旧跳过。
-      # 设置照 deploy/graph-neo4j/compose.yaml（往外报的关掉、全文索引默认 cjk），内存给小一点；
+      # 主图要真 Neo4j 的测试（tests/test_graph_neo4j.py）：只在 ubuntu 这一个里起一个，windows 那几份照旧跳过。
+      # 设置照 deploy/graph-neo4j/compose.yaml（往外报的关掉、全文索引默认 cjk，事务内存也是 256M：清空带向量的大图那一条要它），内存给小一点；
       # 不给 NEO4J_AUTH，测试开头改默认密码，密码每次随机生成，日志里遮住。
       # 镜像钉指纹（U2 甲，D205 ⑩），和三份 compose 一字不差（tests/test_pins.py 钉着）：5.26.32，10-21 的那一个，本机用的就是它。
       # 原来写 neo4j:5.26-community 跟着标签走，11-12 起拉的是 5.26.33，和本机对不上。升级：四处一起换，主图整张重建、跑一遍回归
+      - name: 代码规范、分层和历史问题基线
+        shell: bash
+        run: |
+          python -m pip install --require-hashes --no-deps -r requirements/quality.txt
+          python -m ruff format --check src tools
+          python -m ruff check src tools
+          python -m ruff check tests --select I
+          python -m mypy --strict tools/check_quality.py tools/check_architecture.py
+          python tools/check_architecture.py
+          lint-imports --no-cache
+          python tools/check_quality.py
       - name: 起一个 Neo4j（只 ubuntu）
-        if: runner.os == 'Linux'
         run: |
           docker run -d --name neo4j -p 127.0.0.1:7687:7687 -p 127.0.0.1:7474:7474 \
             -e NEO4J_dbms_usage__report_enabled=false -e NEO4J_client_allow__telemetry=false \
             -e NEO4J_db_index_fulltext_default__analyzer=cjk \
             -e NEO4J_server_memory_heap_initial__size=512M -e NEO4J_server_memory_heap_max__size=512M \
-            -e NEO4J_server_memory_pagecache_size=256M \
+            -e NEO4J_server_memory_pagecache_size=256M -e NEO4J_dbms_memory_transaction_total_max=256M \
             public.ecr.aws/docker/library/neo4j:5.26-community@sha256:eaee4488d580749ce332bd028f5be3917edf91f562d76c5443a51c08ec347b1f
           PASSWORD=$(python -c 'import secrets; print(secrets.token_hex(24))')
           echo "::add-mask::$PASSWORD"
@@ -63,3 +70,52 @@ jobs:
           for i in $(seq 1 90); do curl -sf http://127.0.0.1:7474 > /dev/null && break; sleep 2; done
       - name: 测试
         run: python -m pytest
+
+  # windows：只在 main 和 ci/ 开头的分支上跑（D335，见最上面）。分三份，三台同时跑，每份里再开两个进程（12-14：私有仓库的
+  # Windows 机器只有 2 个 CPU，整套一台串着跑要 90 到 120 分钟）。按文件分（tests/ci_parts.py，每个文件估的秒数在
+  # tests/ci_part_seconds.json），三份合起来正好是全部
+  windows:
+    if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/ci/')
+    strategy:
+      fail-fast: false
+      matrix:
+        part: ["1/3", "2/3", "3/3"]
+    runs-on: windows-latest
+    # Windows 那边 11-16 跑到 14 分 23 秒（上限原来 15 分钟），调大，免得测试一多就白白变红；
+    # 11-18 J5.4 合进来以后跑到 27 分 42 秒（上限 30 分钟），再调到 45 分钟；
+    # 11-20 机器慢的一回跑到 41 分 45 秒（同样的测试快的时候 28 分钟），公开以前调到 60 分钟；
+    # 12-14 一台跑满 60 分钟才到一半多（c4bc781），没再调大，改成分三份，估每份 20 到 35 分钟
+    # 12-16 整套多了三千来条（规矩的属性测试、不变量），三份里最慢的跑了 52 分钟，调到 90
+    timeout-minutes: 90
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      # 前四步跟上面 ubuntu 那一个一样（钉的提交号、照锁文件装、演示），说明见那边
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09  # v5.1.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6.3.0
+        with:
+          python-version: "3.12"
+      - name: 安装
+        shell: bash
+        run: |
+          python -m pip install --require-hashes --no-deps -r requirements/dev.txt
+          python -m pip install --no-deps --no-build-isolation -e .
+          python -c "from javmem.interfaces.commands.cli import main; from javmem.evaluation.examples.demo import default_source; assert default_source().is_dir()"
+      - name: 演示
+        shell: bash
+        run: javmem demo --to "$RUNNER_TEMP/javmem-demo"
+      # 这三份（JAVMEM_TEST_PART，tests/ci_parts.py）一份一台，每份两个进程。--basetemp 指系统临时目录底下一个短的 jt：并行时 pytest
+      # 在临时目录里多套一层 popen-gwN，Grok 打包那几条带附件的测试路径会过 260 个字符；又得在系统临时目录（tempfile.gettempdir()）
+      # 底下，假模型（--fake）跑一轮只认那底下的数据目录（javmem.cycle）。这个目录让 python 自己说，bash 会把 $TEMP 换成 /tmp 那种写法。
+      # --junitxml 记每条的计时，跑完打一行 CI_PART_SECONDS（这一份每个文件几秒），分得不匀了拿三份的这一行更新
+      # tests/ci_part_seconds.json；打这一行出了错不算测试红。用 bash：退出码照 pytest 的
+      - name: 测试
+        shell: bash
+        env:
+          JAVMEM_TEST_PART: ${{ matrix.part }}
+        run: |
+          base="$(python -c 'import os, tempfile; print(os.path.join(tempfile.gettempdir(), "jt"))')"
+          status=0
+          python -m pytest -n 2 --basetemp="$base" --junitxml="$RUNNER_TEMP/part.xml" || status=$?
+          python tests/ci_parts.py totals "$RUNNER_TEMP/part.xml" || true
+          exit $status

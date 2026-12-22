@@ -16,10 +16,10 @@ from helpers import SHANGHAI, World
 from test_cycle import NOW, Stages, make_args, ok_extract, ok_write, run, status
 from test_write import day_packet
 
-from javmem.cli import main
-from javmem.cycle import day_used, new_tag
-from javmem.schedule.runlog import write_json_beside
-from javmem.usage import TokenLedger
+from javmem.application.operations.cycle import day_used, new_tag
+from javmem.application.operations.schedule.runlog import write_json_beside
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.usage import TokenLedger
 
 
 def summary(stopped: object = None, missing: int = 0, **failed_by: int) -> dict[str, object]:

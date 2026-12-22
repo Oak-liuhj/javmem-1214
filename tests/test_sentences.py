@@ -18,8 +18,8 @@ from helpers import (
     mail_header_block,
 )
 
-from javmem.packet import parse_packet
-from javmem.raw import iter_sentences, split_sentences
+from javmem.domain.intake.packet import parse_packet
+from javmem.domain.intake.sentences import iter_sentences, split_sentences
 
 
 @pytest.mark.parametrize(

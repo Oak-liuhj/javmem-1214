@@ -1,7 +1,7 @@
 """javmem regress（U2 甲，D205 ①）里不要真数据、不要 Neo4j、不要 docker 的那几块：套件写错了怎么报、证据命中率的算法
 （照 J2.15）、和基准比的规矩、记账核一遍、测试图那几道保险。两个系统都跑，很快。
 
-GitHub 那一层（编的小套件整个跑一遍）在 tests/test_regress_mini.py，只在 ubuntu 跑。
+GitHub 那一层（编的小套件整个跑一遍）在 tests/extra/test_regress_mini.py，只在 ubuntu 跑。
 """
 
 from __future__ import annotations
@@ -12,10 +12,12 @@ from pathlib import Path
 import pytest
 from helpers import CHAT_ID, CHAT_PACKET, World
 
-from javmem.config import ConfigError
-from javmem.regress import evidence, graph as regress_graph, run as regress
-from javmem.regress.suite import load_suite
-from javmem.usage import TokenLedger
+from javmem.evaluation.regress import evidence
+from javmem.evaluation.regress import graph as regress_graph
+from javmem.evaluation.regress import run as regress
+from javmem.evaluation.regress.suite import load_suite
+from javmem.shared.runtime.config import ConfigError
+from javmem.shared.runtime.usage import TokenLedger
 
 
 def suite_file(tmp_path: Path, text: str) -> Path:
@@ -118,9 +120,9 @@ def test_window_cuts_long_sentences_around_the_word() -> None:
 
 
 def test_sources_resolve_to_the_sentences_this_caller_can_see(world: World) -> None:
-    from javmem.access import load_identity
-    from javmem.config import Settings
-    from javmem.ledger import connect_readonly
+    from javmem.domain.governance.access import load_identity
+    from javmem.infrastructure.storage.ledger import connect_readonly
+    from javmem.shared.runtime.config import Settings
 
     world.drop("inbox/desk-bot", CHAT_PACKET)
     world.intake()
@@ -231,7 +233,7 @@ def test_children_never_get_the_paid_keys(tmp_path: Path, monkeypatch: pytest.Mo
 
 
 def test_the_work_dir_must_be_new_and_outside_the_repo(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    from javmem.cli import main
+    from javmem.interfaces.commands.cli import main
 
     path = suite_file(tmp_path, GOOD)
     (tmp_path / "busy").mkdir()
@@ -275,12 +277,12 @@ def test_never_wipes_a_directory_that_is_not_its_own(tmp_path: Path) -> None:
 
 
 def test_docker_desktop_mount_paths() -> None:
-    assert regress_graph._same_dir("/run/desktop/mnt/host/q/demo/regress/graph/data",
+    assert regress_graph.same_dir("/run/desktop/mnt/host/q/demo/regress/graph/data",
                                    Path("Q:/demo/regress/graph/data"))
-    assert not regress_graph._same_dir("/run/desktop/mnt/host/q/demo/graph-test-neo4j/data",
+    assert not regress_graph.same_dir("/run/desktop/mnt/host/q/demo/graph-test-neo4j/data",
                                        Path("Q:/demo/regress/graph/data"))
-    assert regress_graph._host_dir("/run/desktop/mnt/host/q/x/y/data") == Path("Q:/x/y/data")
-    assert regress_graph._same_dir("/home/runner/graph/data/", Path("/home/runner/graph/data"))
+    assert regress_graph.host_dir("/run/desktop/mnt/host/q/x/y/data") == Path("Q:/x/y/data")
+    assert regress_graph.same_dir("/home/runner/graph/data/", Path("/home/runner/graph/data"))
 
 
 # ---------- 录好的回复 ----------
@@ -290,9 +292,9 @@ def test_replies_round_trip(tmp_path: Path) -> None:
     """结果库 → JSON → 新的结果库：每张表每一行都一样（编的小套件靠它在 CI 上不调模型）。"""
     import sqlite3
 
-    from javmem.llm import Usage
-    from javmem.pipeline.store import ResultStore
-    from javmem.regress.replies import build_store, dump_store
+    from javmem.evaluation.regress.replies import build_store, dump_store
+    from javmem.infrastructure.models.llm import Usage
+    from javmem.infrastructure.storage.store import ResultStore
 
     with ResultStore(tmp_path / "l3") as store:
         store.save_result(cache_key="k1", window_sha="s1", prompt_version="l3-v20", model="m@auto/json_schema",
@@ -320,10 +322,10 @@ def test_replies_round_trip(tmp_path: Path) -> None:
 
 
 def test_replies_dump_from_the_command_line(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    """重录以后照开发说明导出：python -m javmem.regress.replies dump <结果库> <输出.json> --note …。"""
-    from javmem.llm import Usage
-    from javmem.pipeline.store import ResultStore
-    from javmem.regress import replies
+    """重录以后照开发说明导出：python -m javmem.evaluation.regress.replies dump <结果库> <输出.json> --note …。"""
+    from javmem.evaluation.regress import replies
+    from javmem.infrastructure.models.llm import Usage
+    from javmem.infrastructure.storage.store import ResultStore
 
     with ResultStore(tmp_path / "l3") as store:
         store.save_result(cache_key="k1", window_sha="s1", prompt_version="l3-v20", model="m@auto/json_schema",

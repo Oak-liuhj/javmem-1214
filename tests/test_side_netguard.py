@@ -1,4 +1,4 @@
-"""支线的闸（javmem.side.netguard）：只许连本机那几个端口，同步、asyncio 两种事件循环、查域名都拦。不连外网：
+"""支线的闸（javmem.application.comparison.netguard）：只许连本机那几个端口，同步、asyncio 两种事件循环、查域名都拦。不连外网：
 拦下的地址都是编的（文档用的 192.0.2.x、example.invalid），放过的是测试自己在本机起的端口。"""
 
 from __future__ import annotations
@@ -10,7 +10,7 @@ import threading
 
 import pytest
 
-from javmem.side.netguard import NetBlocked, NetGuard
+from javmem.application.comparison.netguard import NetBlocked, NetGuard
 
 
 def _server() -> tuple[socket.socket, int]:

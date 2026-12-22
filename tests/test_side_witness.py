@@ -1,5 +1,5 @@
-"""J6.2、J6.4 的后一半：撤回、彻底删除接上支线（javmem.side.hook），第二证人的矛盾进待确认（javmem.side.witness），
-主线那一边从账本读（javmem.side.mainline）。体检库是假的，样例都是编的。"""
+"""J6.2、J6.4 的后一半：撤回、彻底删除接上支线（javmem.application.comparison.hook），第二证人的矛盾进待确认（javmem.application.comparison.witness），
+主线那一边从账本读（javmem.evaluation.comparison.mainline）。体检库是假的，样例都是编的。"""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from helpers import World
 from test_side import PACKET_ID, FakeGraph, _packet, _ran
 from test_side_compare import _side
 
-from javmem.side.store import SideStore
+from javmem.application.comparison.store import SideStore
 
 
 def _group_with_witness_item(world: World) -> None:
@@ -27,7 +27,7 @@ def _group_with_witness_item(world: World) -> None:
 
 
 def test_withdraw_hook_sweeps_the_group_and_drops_witness_items(world: World) -> None:
-    from javmem.side.hook import after_withdraw
+    from javmem.application.comparison.hook import after_withdraw
 
     _group_with_witness_item(world)
     world.execute("UPDATE packets SET withdrawn_at = '2026-11-09T00:00:00+08:00'")
@@ -43,7 +43,7 @@ def test_withdraw_hook_sweeps_the_group_and_drops_witness_items(world: World) ->
 
 
 def test_withdraw_hook_does_nothing_without_the_side_branch(world: World) -> None:
-    from javmem.side.hook import after_withdraw
+    from javmem.application.comparison.hook import after_withdraw
 
     lines: list[str] = []
     after_withdraw(world.settings, "prod", out=lines.append)
@@ -51,7 +51,7 @@ def test_withdraw_hook_does_nothing_without_the_side_branch(world: World) -> Non
 
 
 def test_withdraw_hook_offline_drops_text_and_records_pending(world: World) -> None:
-    from javmem.side.hook import after_withdraw
+    from javmem.application.comparison.hook import after_withdraw
 
     _group_with_witness_item(world)
     world.execute("UPDATE packets SET withdrawn_at = '2026-11-09T00:00:00+08:00'")
@@ -64,7 +64,7 @@ def test_withdraw_hook_offline_drops_text_and_records_pending(world: World) -> N
 
 
 def test_purge_hint_for_packets_that_were_in_the_checkup_db(world: World) -> None:
-    from javmem.side.hook import after_withdraw
+    from javmem.application.comparison.hook import after_withdraw
 
     _group_with_witness_item(world)
     world.execute("UPDATE packets SET withdrawn_at = '2026-11-09T00:00:00+08:00'")
@@ -74,7 +74,7 @@ def test_purge_hint_for_packets_that_were_in_the_checkup_db(world: World) -> Non
 
 
 def test_cli_withdraw_runs_the_side_sweep(world: World, capsys: pytest.CaptureFixture[str]) -> None:
-    from javmem.cli import main
+    from javmem.interfaces.commands.cli import main
 
     _group_with_witness_item(world)
     assert main(["withdraw", "--library", "prod", "--packet", PACKET_ID]) == 0
@@ -84,7 +84,7 @@ def test_cli_withdraw_runs_the_side_sweep(world: World, capsys: pytest.CaptureFi
 
 
 def test_current_relations_condition() -> None:
-    from javmem.side.mainline import eligible_ids
+    from javmem.evaluation.comparison.mainline import eligible_ids
 
     conn = sqlite3.connect(":memory:")
     conn.row_factory = sqlite3.Row
@@ -104,10 +104,10 @@ def test_contradictions_go_into_the_review_queue_once(world: World) -> None:
     from test_relcheck import BANK, NOTE, OWNER, STOCK, relation
     from test_write import day_packet, deliver, write
 
-    from javmem.scoring.common import Entity, Relation, Side
-    from javmem.side.compare import compare
-    from javmem.side.mainline import read_main_line
-    from javmem.side.witness import queue_contradictions
+    from javmem.application.comparison.compare import compare
+    from javmem.application.comparison.witness import queue_contradictions
+    from javmem.domain.comparison.common import Entity, Relation, Side
+    from javmem.evaluation.comparison.mainline import read_main_line
 
     def extract(window: object) -> dict[str, object]:
         found = []
@@ -147,8 +147,8 @@ def test_contradictions_go_into_the_review_queue_once(world: World) -> None:
 def test_compare_queue_flag_needs_the_ledger_main_line(tmp_path: Path) -> None:
     import argparse
 
-    from javmem.config import Settings
-    from javmem.side.cli import EXIT_INPUT, run
+    from javmem.interfaces.comparison.side_cli import EXIT_INPUT, run
+    from javmem.shared.runtime.config import Settings
 
     args = argparse.Namespace(side_command="compare", library="prod", main=str(tmp_path / "m.json"),
                               side=str(tmp_path / "s.json"), packet=None, out=str(tmp_path / "o.json"), queue=True)
@@ -160,7 +160,7 @@ def test_compare_queue_flag_needs_the_ledger_main_line(tmp_path: Path) -> None:
 
 def test_sweep_result_reports_packets(world: World) -> None:
     """扫一遍给出删了哪几个包（撤回那边要按包删第二证人的待确认）。"""
-    from javmem.side.sweep import sweep
+    from javmem.application.comparison.sweep import sweep
 
     _packet(world)
     with SideStore.open(world.data, "prod") as store:

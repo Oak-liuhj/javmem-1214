@@ -8,10 +8,10 @@ from pathlib import Path
 import pytest
 from helpers import REPO_ROOT
 
-from javmem.cli import main
-from javmem.soft.cases import Case, Line, OldItem, dump_cases
-from javmem.soft.judge import PROMPT_VERSION
-from javmem.soft.score import ANSWERS_FORMAT
+from javmem.application.extraction.soft.judge import PROMPT_VERSION
+from javmem.domain.extraction.soft.cases import Case, Line, OldItem, dump_cases
+from javmem.evaluation.extraction.score import ANSWERS_FORMAT
+from javmem.interfaces.commands.cli import main
 
 
 def write_cases(path: Path) -> Path:
@@ -95,8 +95,8 @@ def test_a_store_inside_the_repo_is_refused(data_dir: Path, tmp_path: Path) -> N
 @pytest.mark.parametrize("command", [["judge", "--fake", "--limit", "0"], ["judge", "--fake", "--limit", "-1"],
                                      ["find", "--limit", "0"]])
 def test_limits_must_be_positive(command: list[str], data_dir: Path, tmp_path: Path) -> None:
-    from javmem.config import Settings
-    from javmem.ledger import open_ledger
+    from javmem.infrastructure.storage.ledger import open_ledger
+    from javmem.shared.runtime.config import Settings
 
     open_ledger(Settings.from_env().library("prod")).close()  # 一本空账本：找得到才算数，不是因为文件不在
     cases = write_cases(tmp_path / "cases.json")

@@ -1,6 +1,6 @@
 """附件的正文进记忆（D72，packet-spec 第 3 节“附件小节”）。
 
-读哪些类型、怎么转成文字、太大了怎么办（javmem.attachments）；包里怎么写、怎么解析；原文层、L1、L2、
+读哪些类型、怎么转成文字、太大了怎么办（javmem.infrastructure.intake.attachments）；包里怎么写、怎么解析；原文层、L1、L2、
 写给模型的文字；1.2 转换器和邮件导入；撤回、彻底删除连附件一起清。样例都是编的，模型和向量用假的。
 PDF 现拼（tests/pdfgen.py），不在仓库里放二进制文件。
 """
@@ -10,16 +10,14 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-from email.message import EmailMessage
 from pathlib import Path
 
 import pytest
 from helpers import CHAT_PACKET, MAIL_ID, MAIL_PACKET, SOURCES_YAML, World, build_packet, warnings_of
 from pdfgen import NO_EXTRACT, make_pdf
 
-from javmem import attachments as reader
-from javmem.cli import main
-from javmem.convert12 import (
+from javmem.application.extraction.render import render_window
+from javmem.application.intake.convert12 import (
     NOTE_ATTACHMENT_BAD_PATH,
     NOTE_ATTACHMENT_MISMATCH,
     NOTE_ATTACHMENT_NOT_FOUND,
@@ -27,16 +25,17 @@ from javmem.convert12 import (
     convert_directory,
     load_convert_config,
 )
-from javmem.mailimport import import_mail, load_mail_config
-from javmem.packet import parse_packet, validate_packet
-from javmem.packet.model import BAD_ATTACHMENT, UNRECOGNIZED_LINE
-from javmem.packet.render import attachment_block, attachment_section
-from javmem.pipeline.normalize import ATTACHMENT, WITHDRAWN, normalize
-from javmem.pipeline.render import render_window
-from javmem.pipeline.window import build_windows
-from javmem.raw import iter_sentences, raw_search
-from javmem.redaction import default_patterns
-from javmem.sources import load_registry
+from javmem.application.query.raw_search import raw_search
+from javmem.domain.extraction.normalize import ATTACHMENT, WITHDRAWN, normalize
+from javmem.domain.extraction.window import build_windows
+from javmem.domain.governance.redaction import default_patterns
+from javmem.domain.intake.packet import parse_packet, validate_packet
+from javmem.domain.intake.packet.model import BAD_ATTACHMENT, UNRECOGNIZED_LINE
+from javmem.domain.intake.packet.render import attachment_block, attachment_section
+from javmem.domain.intake.sentences import iter_sentences
+from javmem.domain.intake.sources import load_registry
+from javmem.infrastructure.intake import attachments as reader
+from javmem.interfaces.commands.cli import main
 
 PATTERNS = default_patterns()
 V12_FIXTURES = Path(__file__).parent / "fixtures" / "v12"
@@ -92,7 +91,7 @@ def ids(result: dict) -> list[str]:
     return [item["id"] for item in result["items"]]
 
 
-# ---------- 读正文（javmem.attachments） ----------
+# ---------- 读正文（javmem.infrastructure.intake.attachments） ----------
 
 
 @pytest.mark.parametrize(
@@ -441,7 +440,7 @@ def test_attachment_lines_join_the_unit_of_their_line() -> None:
 
 
 def windows_of(raw: str, **config: object):
-    from javmem.pipeline.window import WindowConfig
+    from javmem.domain.extraction.window import WindowConfig
 
     return build_windows([normalize(parsed(raw))], config=WindowConfig(**config))
 
@@ -555,7 +554,7 @@ def test_facts_from_an_attachment_point_back_at_it_and_are_secondhand(world: Wor
 
 def everything(world: World) -> str:
     """账本、L3 结果库里存着原文的地方拼起来。"""
-    from javmem.pipeline.store import ResultStore
+    from javmem.infrastructure.storage.store import ResultStore
 
     rows = world.rows("SELECT text FROM raw_sentences WHERE withdrawn_at IS NULL")
     rows += world.rows("SELECT content AS text FROM facts WHERE withdrawn_at IS NULL")
@@ -763,7 +762,7 @@ def test_converter_does_not_follow_a_symlink_out_of_the_package(tmp_path: Path) 
 
 
 def test_converter_does_not_open_files_that_are_too_large(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    import javmem.convert12 as convert12
+    import javmem.application.intake.convert12 as convert12
 
     data = b"0123456789abc"
     source = v12_package(tmp_path / "in", [v12_attachment("大.txt", "text/plain", data)])
@@ -795,59 +794,3 @@ def test_cli_convert_takes_an_attachments_dir(tmp_path: Path, world: World) -> N
     assert main([*args, "--attachments", str(missing)]) == 2
     (tmp_path / "files").mkdir()
     assert main([*args, "--attachments", str(tmp_path / "files")]) == 0
-
-
-# ---------- 邮件导入 ----------
-
-
-def mail_with_attachments(tmp_path: Path) -> Path:
-    message = EmailMessage()
-    message["From"] = "Tran Mai <tran.mai@example.org>"
-    message["To"] = "李明 <li.ming@example.com>"
-    message["Subject"] = "Order documents"
-    message["Date"] = "Tue, 03 Nov 2026 09:12:00 +0700"
-    message["Message-ID"] = "<docs-0001@example.org>"
-    message.set_content("Hi Ming,\n\nDocuments attached.\n")
-    message.add_attachment("交货 2000 件。\n验证码是482913".encode("gb18030"), maintype="text", subtype="plain", filename="清单.txt")
-    message.add_attachment("<p>付款条件：30 天</p>".encode("utf-8"), maintype="text", subtype="html", filename="条件.html")
-    message.add_attachment(make_pdf(["Unit price 9.8 USD."]), maintype="application", subtype="pdf", filename="quote.pdf")
-    message.add_attachment(b"\x89PNG", maintype="image", subtype="png", filename="logo.png")
-    path = tmp_path / "docs.eml"
-    path.write_bytes(bytes(message))
-    return path
-
-
-def test_mail_import_reads_attachment_text(tmp_path: Path) -> None:
-    registry = load_registry(MAIL_FIXTURES / "sources.yaml")
-    from datetime import datetime, timedelta, timezone
-
-    zone = timezone(timedelta(hours=8))
-    report = import_mail(
-        [mail_with_attachments(tmp_path)],
-        source="mail-sales-a",
-        registry=registry,
-        config=load_mail_config(None, registry, "mail-sales-a"),
-        patterns=PATTERNS,
-        out_dir=tmp_path / "out",
-        work_dir=tmp_path / "work",
-        zone=zone,
-        now=datetime(2026, 11, 10, 9, 0, tzinfo=zone),
-    )
-    assert report.ok and report.rejected == []
-    assert report.attachments == {"full": 3, "none:image": 1}
-    assert report.redactions == {"验证码": 1}
-    [path] = (tmp_path / "out" / "mail-sales-a").glob("*.md")
-    packet = parse_packet(path.read_bytes(), filename=path.name)
-    assert packet.warnings == []
-    found = {body.name: body for body in packet.attachments}
-    assert {name: (body.of_section, body.of_line) for name, body in found.items()} == dict.fromkeys(
-        ("清单.txt", "条件.html", "quote.pdf", "logo.png"), (1, None)
-    )
-    assert [line.text for line in found["清单.txt"].lines] == ["交货 2000 件。", "验证码是[已隐去:验证码]"]
-    assert [line.text for line in found["条件.html"].lines] == ["付款条件：30 天"]
-    assert [line.text for line in found["quote.pdf"].lines] == ["Unit price 9.8 USD."]
-    assert (found["logo.png"].text, found["logo.png"].reason) == ("none", "image")
-    assert "482913" not in path.read_text(encoding="utf-8")
-    sentences = [s for s in iter_sentences(packet) if s.section_kind == "attachment"]
-    assert {s.speaker for s in sentences} == {"Tran Mai <tran.mai@example.org>"}
-    assert {s.message_id for s in sentences} == {"<docs-0001@example.org>"}

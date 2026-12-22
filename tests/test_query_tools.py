@@ -8,7 +8,7 @@ import pytest
 from helpers import World, as_json
 from query_world import AS_OF_TEXT, build_world
 
-from javmem.query.tools import entity_card, relation_at, timeline
+from javmem.application.query.tools import entity_card, relation_at, timeline
 
 FOUR = ("content", "status", "valid_time", "evidence")
 TOOLS = {"entity_card": entity_card, "timeline": timeline, "relation_at": relation_at}

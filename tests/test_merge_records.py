@@ -8,9 +8,9 @@ from pathlib import Path
 
 import pytest
 
-from javmem.config import ConfigError
-from javmem.pipeline.merge import name_key
-from javmem.zh import lexicon as lex
+from javmem.domain.extraction.merge import name_key
+from javmem.domain.language import lexicon as lex
+from javmem.shared.runtime.config import ConfigError
 
 HUMAN = """format: javmem-lexicon/2
 default_where: [investment, personal]

@@ -8,15 +8,15 @@ from pathlib import Path
 
 import pytest
 
-from javmem import probes, versions
-from javmem.cli import main
-from javmem.embedding import EmbeddingError, FakeEmbeddings
-from javmem.llm import Usage
-from javmem.pipeline.extract import PROMPTS
-from javmem.pipeline.merge import L5_VERSION
-from javmem.pipeline.reljudge import FakeLocal
-from javmem.pipeline.store import ResultStore
-from javmem.usage import TokenLedger
+from javmem.application.extraction.extract import PROMPTS
+from javmem.application.extraction.reljudge import FakeLocal
+from javmem.application.operations import probes, versions
+from javmem.domain.extraction.merge import L5_VERSION
+from javmem.infrastructure.models.embedding import EmbeddingError, FakeEmbeddings
+from javmem.infrastructure.models.llm import Usage
+from javmem.infrastructure.storage.store import ResultStore
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.usage import TokenLedger
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -31,12 +31,22 @@ def test_lists_rules_prompts_and_ledger_version() -> None:
     assert found["rules"]["L5"] == L5_VERSION  # type: ignore[index]
     for version, digest in PROMPTS.items():  # 照现在的文件算的指纹，和代码里钉着的一样
         assert found["prompts"][f"l3:{version}"] == digest  # type: ignore[index]
-    from javmem.ledger import latest_version
+    from javmem.infrastructure.storage.ledger import latest_version
 
     assert found["ledger"] == {"code": latest_version(), "prod": None, "test": None}
     assert found["code"]["javmem"]  # type: ignore[index]
     assert "pytest" in found["packages"] and "javmem" not in found["packages"]  # type: ignore[operator]
     assert found["probes"] == {"skipped": "--no-probe"} and found["neo4j"] == {"skipped": "没加 --graph"}
+
+
+def test_opening_a_missing_file_read_only_does_not_create_it(tmp_path: Path) -> None:
+    """只读打开（open_readonly，巡检、认支线的空壳也用它）：文件不在的报错，不许在那里建出一个 0 字节的。"""
+    import sqlite3
+
+    missing = tmp_path / "no.db"
+    with pytest.raises(sqlite3.OperationalError):
+        versions.open_readonly(missing).execute("SELECT 1 FROM sqlite_master")
+    assert not missing.exists()
 
 
 def test_models_say_what_is_wanted_and_flag_relays() -> None:
@@ -84,7 +94,7 @@ class Shifted(FakeEmbeddings):
         self.shift = shift
 
     def embed(self, texts):  # noqa: ANN001
-        from javmem.embedding import EmbeddingReply, pack_vector, unpack_vector
+        from javmem.infrastructure.models.embedding import EmbeddingReply, pack_vector, unpack_vector
 
         reply = super().embed(texts)
         moved = []
@@ -116,7 +126,7 @@ def test_qwen_probe_same_and_moved() -> None:
 
 def test_probe_questions_use_the_judge_c_question() -> None:
     """探针照判断 C 本机那一档的问法问：同一句问话，最后一个字要回“是”或“否”。"""
-    from javmem.pipeline.reljudge import LOCAL_ASK, load_judge_prompt
+    from javmem.application.extraction.reljudge import LOCAL_ASK, load_judge_prompt
 
     local = FakeLocal()
     probes.qwen_probe(local)

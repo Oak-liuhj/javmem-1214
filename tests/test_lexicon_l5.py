@@ -13,17 +13,17 @@ import pytest
 from helpers import World
 from test_write import Extract, checked_items, day_packet, deliver, l3_fact
 
-from javmem.config import ConfigError
-from javmem.embedding import FakeEmbeddings
-from javmem.ledger import open_ledger
-from javmem.patrol import run_patrol
-from javmem.pipeline.batch import load_queued
-from javmem.pipeline.merge import entity_id_of, name_key
-from javmem.pipeline.store import ResultStore
-from javmem.pipeline.vectors import VectorCache
-from javmem.pipeline import write as write_module
-from javmem.pipeline.write import LedgerWriter, run_write, writer_options
-from javmem.zh.lexicon import load_lexicon
+from javmem.application.extraction import write as write_module
+from javmem.application.extraction.batch import load_queued
+from javmem.application.extraction.write import LedgerWriter, run_write, writer_options
+from javmem.application.operations.patrol import run_patrol
+from javmem.domain.extraction.merge import entity_id_of, name_key
+from javmem.domain.language.lexicon import load_lexicon
+from javmem.infrastructure.models.embedding import FakeEmbeddings
+from javmem.infrastructure.storage.ledger import open_ledger
+from javmem.infrastructure.storage.store import ResultStore
+from javmem.infrastructure.storage.vectors import VectorCache
+from javmem.shared.runtime.config import ConfigError
 
 LEXICON = """format: javmem-lexicon/2
 default_where: [investment, personal]

@@ -6,7 +6,7 @@
 - merge：同一个主体、同一个属性，值换了写法，是不是同一条事实，same / different；
 - owner：L3 给的主体写进账本以后是不是“主人”，owner / not_owner；
 - search：raw_search 只查这一组的包，hit / miss；
-- words：问话按 javmem.zh.query_words 切词、任一词命中（query-api 5.1 回退原文层的办法），hit / miss。
+- words：问话按 javmem.domain.language.query_words 切词、任一词命中（query-api 5.1 回退原文层的办法），hit / miss。
 
 按设计这一段不管的标 bucket: beyond，断言它还是错的：哪天修好了这里会红，提醒把标记去掉。
 仓库外有一份用真实句子的（组号和要测的现象一样，句子各写各的，这里的不是拿那份换名字换数），跑法一样，数在 J2.14 的报告里。
@@ -22,24 +22,24 @@ import pytest
 import yaml
 from helpers import World, build_packet, file_name
 
-from javmem.embedding import FakeEmbeddings
-from javmem.ledger import open_ledger
-from javmem.llm import FakeModel
-from javmem.packet import parse_packet
-from javmem.pipeline import write as write_module
-from javmem.pipeline.batch import load_queued
-from javmem.pipeline.extract import map_output, prepare
-from javmem.pipeline.merge import OWNER_NAME, entity_id_of
-from javmem.pipeline.normalize import normalize
-from javmem.pipeline.render import render_window
-from javmem.pipeline.store import ResultStore
-from javmem.pipeline.vectors import VectorCache
-from javmem.pipeline.verify import Checked, fold, verify_window
-from javmem.pipeline.window import build_windows
-from javmem.raw.search import raw_search
-from javmem.redaction import default_patterns
-from javmem.zh import query_words
-from javmem.zh.lexicon import load_lexicon
+from javmem.application.extraction import write as write_module
+from javmem.application.extraction.batch import load_queued
+from javmem.application.extraction.extract import map_output, prepare
+from javmem.application.extraction.render import render_window
+from javmem.application.extraction.verify import Checked, fold, verify_window
+from javmem.application.query.raw_search import raw_search
+from javmem.domain.extraction.merge import OWNER_NAME, entity_id_of
+from javmem.domain.extraction.normalize import normalize
+from javmem.domain.extraction.window import build_windows
+from javmem.domain.governance.redaction import default_patterns
+from javmem.domain.intake.packet import parse_packet
+from javmem.domain.language import query_words
+from javmem.domain.language.lexicon import load_lexicon
+from javmem.infrastructure.models.embedding import FakeEmbeddings
+from javmem.infrastructure.models.llm import FakeModel
+from javmem.infrastructure.storage.ledger import open_ledger
+from javmem.infrastructure.storage.store import ResultStore
+from javmem.infrastructure.storage.vectors import VectorCache
 
 PATTERNS = default_patterns()
 FIXTURES = Path(__file__).parent / "fixtures" / "zh_pairs"

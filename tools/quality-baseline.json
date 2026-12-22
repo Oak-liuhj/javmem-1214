@@ -1,0 +1,761 @@
+{
+  "src/javmem/application/comparison/checkup.py": {
+    "D101": 1,
+    "D102": 1,
+    "D103": 1
+  },
+  "src/javmem/application/comparison/compare.py": {
+    "C901": 1,
+    "D101": 3,
+    "D102": 2,
+    "D103": 2,
+    "D107": 1
+  },
+  "src/javmem/application/comparison/config.py": {
+    "D101": 1,
+    "D102": 2
+  },
+  "src/javmem/application/comparison/episodes.py": {
+    "D101": 2,
+    "D102": 1
+  },
+  "src/javmem/application/comparison/export.py": {
+    "C901": 1,
+    "D103": 4,
+    "arg-type": 1
+  },
+  "src/javmem/application/comparison/graph.py": {
+    "C901": 3,
+    "D102": 11,
+    "D103": 6,
+    "D107": 1,
+    "arg-type": 11
+  },
+  "src/javmem/application/comparison/hook.py": {
+    "C901": 1
+  },
+  "src/javmem/application/comparison/netguard.py": {
+    "C901": 1,
+    "D101": 1,
+    "D102": 4,
+    "D107": 2,
+    "misc": 1
+  },
+  "src/javmem/application/comparison/run.py": {
+    "C901": 1,
+    "D101": 3,
+    "D102": 3,
+    "D103": 2,
+    "arg-type": 1,
+    "assignment": 1
+  },
+  "src/javmem/application/comparison/store.py": {
+    "D101": 4,
+    "D102": 15,
+    "D103": 2,
+    "attr-defined": 4
+  },
+  "src/javmem/application/comparison/sweep.py": {
+    "D101": 2,
+    "D102": 2
+  },
+  "src/javmem/application/comparison/witness.py": {
+    "D101": 1,
+    "D103": 1
+  },
+  "src/javmem/application/extraction/batch.py": {
+    "C901": 1,
+    "D101": 1
+  },
+  "src/javmem/application/extraction/extract.py": {
+    "C901": 5,
+    "D102": 3,
+    "arg-type": 1
+  },
+  "src/javmem/application/extraction/prea.py": {
+    "C901": 1,
+    "D102": 1,
+    "D107": 1
+  },
+  "src/javmem/application/extraction/preb.py": {
+    "C901": 4,
+    "D101": 2,
+    "D102": 12,
+    "D103": 1,
+    "D107": 4,
+    "attr-defined": 2,
+    "union-attr": 2
+  },
+  "src/javmem/application/extraction/preb_pick.py": {
+    "C901": 1,
+    "D102": 2,
+    "D103": 3,
+    "D107": 2
+  },
+  "src/javmem/application/extraction/precheck.py": {
+    "D101": 1,
+    "D102": 1,
+    "D103": 2
+  },
+  "src/javmem/application/extraction/precheck_run.py": {
+    "C901": 2
+  },
+  "src/javmem/application/extraction/prer.py": {
+    "C901": 1,
+    "D102": 2,
+    "D107": 2,
+    "assignment": 1
+  },
+  "src/javmem/application/extraction/quotes.py": {
+    "C901": 1
+  },
+  "src/javmem/application/extraction/recheck.py": {
+    "D103": 1
+  },
+  "src/javmem/application/extraction/recheck_run.py": {
+    "C901": 1
+  },
+  "src/javmem/application/extraction/relcheck.py": {
+    "C901": 1,
+    "D101": 1,
+    "D102": 1,
+    "D103": 1,
+    "attr-defined": 1
+  },
+  "src/javmem/application/extraction/reljudge.py": {
+    "C901": 4,
+    "D101": 2,
+    "D102": 7,
+    "D103": 1,
+    "D107": 1,
+    "arg-type": 1,
+    "return-value": 1
+  },
+  "src/javmem/application/extraction/render.py": {
+    "C901": 1,
+    "D101": 1,
+    "D103": 1
+  },
+  "src/javmem/application/extraction/samecheck.py": {
+    "D101": 1,
+    "D103": 1
+  },
+  "src/javmem/application/extraction/soft/find.py": {
+    "D101": 1
+  },
+  "src/javmem/application/extraction/soft/judge.py": {
+    "C901": 1,
+    "D101": 1,
+    "D102": 2,
+    "D103": 1,
+    "attr-defined": 1,
+    "return-value": 1
+  },
+  "src/javmem/application/extraction/verify.py": {
+    "C901": 1
+  },
+  "src/javmem/application/extraction/write.py": {
+    "C901": 26,
+    "D101": 1,
+    "D102": 1
+  },
+  "src/javmem/application/governance/audit.py": {
+    "C901": 1
+  },
+  "src/javmem/application/governance/decisions.py": {
+    "C901": 2,
+    "D102": 1,
+    "attr-defined": 3,
+    "call-overload": 4
+  },
+  "src/javmem/application/governance/entities.py": {
+    "C901": 2,
+    "D101": 1,
+    "D102": 2,
+    "D103": 4,
+    "assignment": 1
+  },
+  "src/javmem/application/governance/merging.py": {
+    "C901": 3,
+    "D102": 1,
+    "D103": 1,
+    "attr-defined": 2
+  },
+  "src/javmem/application/governance/outward.py": {
+    "C901": 4
+  },
+  "src/javmem/application/governance/repeats.py": {
+    "C901": 2
+  },
+  "src/javmem/application/governance/retract.py": {
+    "C901": 3
+  },
+  "src/javmem/application/governance/review.py": {
+    "C901": 1,
+    "D101": 1,
+    "D102": 3,
+    "D103": 1,
+    "attr-defined": 2,
+    "union-attr": 1
+  },
+  "src/javmem/application/governance/share.py": {
+    "C901": 4
+  },
+  "src/javmem/application/governance/withdraw.py": {
+    "C901": 4,
+    "D101": 2,
+    "D102": 2,
+    "D103": 1,
+    "attr-defined": 3
+  },
+  "src/javmem/application/graph/hook.py": {
+    "C901": 1
+  },
+  "src/javmem/application/graph/search.py": {
+    "C901": 1,
+    "D102": 9,
+    "D103": 1,
+    "D107": 4,
+    "arg-type": 17,
+    "return-value": 4,
+    "var-annotated": 2
+  },
+  "src/javmem/application/graph/sync.py": {
+    "C901": 4,
+    "D102": 15,
+    "assignment": 1
+  },
+  "src/javmem/application/intake/convert12.py": {
+    "C901": 6,
+    "D101": 4,
+    "D102": 5,
+    "arg-type": 3,
+    "func-returns-value": 5,
+    "union-attr": 3,
+    "var-annotated": 1
+  },
+  "src/javmem/application/intake/intake.py": {
+    "C901": 1,
+    "D101": 2,
+    "D102": 1,
+    "D103": 1,
+    "arg-type": 2
+  },
+  "src/javmem/application/intake/mailimport.py": {
+    "C901": 3,
+    "D101": 7,
+    "D102": 8,
+    "D103": 2,
+    "D107": 1,
+    "arg-type": 1,
+    "attr-defined": 4,
+    "call-overload": 2,
+    "return-value": 1,
+    "union-attr": 1
+  },
+  "src/javmem/application/operations/backup.py": {
+    "C901": 5,
+    "arg-type": 10,
+    "assignment": 2,
+    "attr-defined": 7,
+    "call-overload": 2,
+    "operator": 1,
+    "union-attr": 2
+  },
+  "src/javmem/application/operations/cycle.py": {
+    "C901": 4,
+    "D102": 3,
+    "D103": 2,
+    "arg-type": 2,
+    "attr-defined": 1
+  },
+  "src/javmem/application/operations/graph_up.py": {
+    "C901": 1,
+    "D101": 1,
+    "D103": 1
+  },
+  "src/javmem/application/operations/newbot.py": {
+    "C901": 5,
+    "D101": 2,
+    "D102": 1,
+    "D103": 3,
+    "attr-defined": 3,
+    "union-attr": 1
+  },
+  "src/javmem/application/operations/patrol.py": {
+    "C901": 3,
+    "D101": 1,
+    "D102": 4,
+    "D107": 1,
+    "arg-type": 3
+  },
+  "src/javmem/application/operations/probes.py": {
+    "D103": 1
+  },
+  "src/javmem/application/operations/rebuild.py": {
+    "C901": 5
+  },
+  "src/javmem/application/operations/release.py": {
+    "C901": 3
+  },
+  "src/javmem/application/operations/schedule/plan.py": {
+    "C901": 2,
+    "D101": 3,
+    "D102": 4
+  },
+  "src/javmem/application/operations/schedule/runlog.py": {
+    "D101": 1,
+    "D103": 3
+  },
+  "src/javmem/application/operations/schedule/status.py": {
+    "C901": 2,
+    "D103": 1,
+    "attr-defined": 3
+  },
+  "src/javmem/application/operations/schedule/windows.py": {
+    "D101": 1,
+    "D102": 3,
+    "D103": 1,
+    "D107": 1
+  },
+  "src/javmem/application/operations/versions.py": {
+    "C901": 3,
+    "attr-defined": 7
+  },
+  "src/javmem/application/query/common.py": {
+    "D103": 6,
+    "D107": 1
+  },
+  "src/javmem/application/query/export.py": {
+    "D103": 1
+  },
+  "src/javmem/application/query/graphhook.py": {
+    "D101": 3
+  },
+  "src/javmem/application/query/pending.py": {
+    "C901": 1,
+    "arg-type": 2,
+    "attr-defined": 2
+  },
+  "src/javmem/application/query/qalog.py": {
+    "C901": 1,
+    "D101": 1,
+    "D102": 1,
+    "D107": 1
+  },
+  "src/javmem/application/query/relation_at.py": {
+    "C901": 1
+  },
+  "src/javmem/application/query/search.py": {
+    "C901": 2
+  },
+  "src/javmem/application/query/service.py": {
+    "C901": 4
+  },
+  "src/javmem/application/query/view.py": {
+    "D101": 1,
+    "D102": 5,
+    "D103": 1,
+    "D107": 1
+  },
+  "src/javmem/domain/comparison/common.py": {
+    "C901": 1,
+    "D101": 7,
+    "D102": 4,
+    "D103": 2,
+    "arg-type": 4,
+    "call-arg": 1,
+    "var-annotated": 1
+  },
+  "src/javmem/domain/comparison/dates.py": {
+    "C901": 1,
+    "D103": 1
+  },
+  "src/javmem/domain/extraction/merge.py": {
+    "C901": 2,
+    "D102": 2,
+    "D103": 5
+  },
+  "src/javmem/domain/extraction/normalize.py": {
+    "C901": 1,
+    "D101": 2,
+    "D102": 6,
+    "D103": 1
+  },
+  "src/javmem/domain/extraction/normalize_mail.py": {
+    "C901": 4
+  },
+  "src/javmem/domain/extraction/soft/cases.py": {
+    "C901": 1,
+    "D101": 3,
+    "D102": 4,
+    "D103": 4
+  },
+  "src/javmem/domain/extraction/soft/rules.py": {
+    "C901": 1,
+    "D101": 1,
+    "D102": 1
+  },
+  "src/javmem/domain/extraction/time_evidence.py": {
+    "C901": 2
+  },
+  "src/javmem/domain/extraction/timeline.py": {
+    "C901": 1
+  },
+  "src/javmem/domain/extraction/window.py": {
+    "D101": 2,
+    "D102": 6,
+    "var-annotated": 1
+  },
+  "src/javmem/domain/extraction/window_mail.py": {
+    "C901": 1
+  },
+  "src/javmem/domain/governance/access.py": {
+    "D101": 1,
+    "D103": 1
+  },
+  "src/javmem/domain/governance/answers.py": {
+    "C901": 1,
+    "D102": 2
+  },
+  "src/javmem/domain/governance/correct.py": {
+    "C901": 1,
+    "D103": 1
+  },
+  "src/javmem/domain/governance/redaction.py": {
+    "D101": 1,
+    "D103": 2
+  },
+  "src/javmem/domain/intake/packet/body.py": {
+    "C901": 4,
+    "D103": 3,
+    "arg-type": 1,
+    "has-type": 2
+  },
+  "src/javmem/domain/intake/packet/errors.py": {
+    "D101": 1,
+    "D107": 1
+  },
+  "src/javmem/domain/intake/packet/header.py": {
+    "C901": 1,
+    "D103": 1
+  },
+  "src/javmem/domain/intake/said.py": {
+    "C901": 1
+  },
+  "src/javmem/domain/intake/sentences.py": {
+    "arg-type": 9
+  },
+  "src/javmem/domain/intake/sources.py": {
+    "C901": 2,
+    "D101": 2,
+    "D103": 1
+  },
+  "src/javmem/domain/language/clock.py": {
+    "C901": 1,
+    "assignment": 2,
+    "no-redef": 1
+  },
+  "src/javmem/domain/language/lexicon.py": {
+    "C901": 2,
+    "D102": 3,
+    "D103": 2,
+    "arg-type": 4,
+    "attr-defined": 1,
+    "call-overload": 1,
+    "var-annotated": 4
+  },
+  "src/javmem/domain/language/names.py": {
+    "C901": 1
+  },
+  "src/javmem/domain/language/numbers.py": {
+    "C901": 2,
+    "assignment": 1
+  },
+  "src/javmem/domain/language/search.py": {
+    "C901": 1
+  },
+  "src/javmem/evaluation/calib/gold_check.py": {
+    "C901": 1,
+    "D102": 2
+  },
+  "src/javmem/evaluation/calib/prelabel.py": {
+    "C901": 1,
+    "assignment": 1,
+    "attr-defined": 2,
+    "index": 2,
+    "return-value": 1
+  },
+  "src/javmem/evaluation/calib/quiz.py": {
+    "C901": 1,
+    "D101": 2,
+    "D102": 5,
+    "D103": 7,
+    "D107": 1,
+    "assignment": 1,
+    "attr-defined": 7,
+    "call-overload": 1,
+    "dict-item": 1
+  },
+  "src/javmem/evaluation/calib/review.py": {
+    "D103": 1,
+    "attr-defined": 1,
+    "misc": 1,
+    "return-value": 1
+  },
+  "src/javmem/evaluation/calib/selfcheck.py": {
+    "D101": 1,
+    "D102": 1,
+    "D103": 10,
+    "arg-type": 1,
+    "attr-defined": 6
+  },
+  "src/javmem/evaluation/comparison/mainline.py": {
+    "D101": 1
+  },
+  "src/javmem/evaluation/drill/common.py": {
+    "D101": 1,
+    "D102": 2,
+    "D103": 3,
+    "attr-defined": 4
+  },
+  "src/javmem/evaluation/drill/delete.py": {
+    "C901": 5,
+    "D101": 3,
+    "D102": 3,
+    "D103": 8,
+    "D107": 1,
+    "arg-type": 1
+  },
+  "src/javmem/evaluation/drill/poison.py": {
+    "C901": 4,
+    "D101": 6,
+    "D102": 7,
+    "D103": 5,
+    "assignment": 1,
+    "attr-defined": 2,
+    "var-annotated": 2
+  },
+  "src/javmem/evaluation/examples/demo.py": {
+    "C901": 1,
+    "D103": 2,
+    "arg-type": 3,
+    "attr-defined": 1
+  },
+  "src/javmem/evaluation/extraction/score.py": {
+    "D103": 2,
+    "attr-defined": 1
+  },
+  "src/javmem/evaluation/regress/evidence.py": {
+    "C901": 2,
+    "D102": 2,
+    "D103": 1,
+    "D107": 2,
+    "assignment": 1,
+    "attr-defined": 2,
+    "index": 1,
+    "misc": 1
+  },
+  "src/javmem/evaluation/regress/graph.py": {
+    "D101": 1,
+    "D102": 3
+  },
+  "src/javmem/evaluation/regress/replies.py": {
+    "arg-type": 1
+  },
+  "src/javmem/evaluation/regress/run.py": {
+    "C901": 3,
+    "D101": 1,
+    "D103": 7,
+    "arg-type": 1,
+    "assignment": 1,
+    "attr-defined": 12,
+    "call-overload": 1,
+    "return-value": 1
+  },
+  "src/javmem/evaluation/regress/suite.py": {
+    "C901": 1,
+    "D101": 5,
+    "D103": 1,
+    "attr-defined": 5
+  },
+  "src/javmem/evaluation/scoring/align.py": {
+    "C901": 1,
+    "D101": 3,
+    "D102": 3,
+    "D103": 2
+  },
+  "src/javmem/evaluation/scoring/gold.py": {
+    "C901": 1,
+    "D101": 7,
+    "D102": 10,
+    "D103": 9,
+    "dict-item": 1
+  },
+  "src/javmem/evaluation/scoring/ledger.py": {
+    "C901": 3,
+    "assignment": 1,
+    "call-arg": 2
+  },
+  "src/javmem/evaluation/scoring/match.py": {
+    "C901": 3,
+    "D101": 6,
+    "D102": 5,
+    "D103": 5,
+    "arg-type": 1,
+    "index": 1
+  },
+  "src/javmem/evaluation/scoring/report.py": {
+    "C901": 4,
+    "D101": 2,
+    "D103": 7,
+    "arg-type": 2,
+    "assignment": 12,
+    "attr-defined": 23,
+    "index": 21,
+    "operator": 6,
+    "return-value": 1,
+    "type-var": 1
+  },
+  "src/javmem/evaluation/scoring/results.py": {
+    "C901": 2,
+    "D103": 1,
+    "attr-defined": 5
+  },
+  "src/javmem/evaluation/scoring/run.py": {
+    "C901": 1,
+    "D103": 2,
+    "attr-defined": 1
+  },
+  "src/javmem/evaluation/testing/memory_graph.py": {
+    "C901": 1,
+    "D101": 1,
+    "D102": 25,
+    "D107": 1,
+    "assignment": 1,
+    "no-redef": 1
+  },
+  "src/javmem/infrastructure/graph/config.py": {
+    "C901": 1
+  },
+  "src/javmem/infrastructure/graph/dirty.py": {
+    "D103": 3
+  },
+  "src/javmem/infrastructure/graph/gate.py": {
+    "D101": 4,
+    "D102": 4,
+    "D103": 1
+  },
+  "src/javmem/infrastructure/graph/neo.py": {
+    "arg-type": 39
+  },
+  "src/javmem/infrastructure/intake/attachments.py": {
+    "C901": 2,
+    "assignment": 2,
+    "attr-defined": 2,
+    "str-unpack": 1
+  },
+  "src/javmem/infrastructure/intake/textconv.py": {
+    "C901": 1,
+    "D103": 2
+  },
+  "src/javmem/infrastructure/models/claude.py": {
+    "C901": 1,
+    "D101": 1,
+    "D102": 9,
+    "D107": 2
+  },
+  "src/javmem/infrastructure/models/embedding.py": {
+    "C901": 3,
+    "str-bytes-safe": 1
+  },
+  "src/javmem/infrastructure/models/llm.py": {
+    "C901": 1,
+    "union-attr": 1
+  },
+  "src/javmem/infrastructure/operations/proc.py": {
+    "attr-defined": 1
+  },
+  "src/javmem/infrastructure/storage/ledger/__init__.py": {
+    "D101": 1,
+    "D103": 1
+  },
+  "src/javmem/infrastructure/storage/raw_index.py": {
+    "C901": 1
+  },
+  "src/javmem/infrastructure/storage/vectors.py": {
+    "D101": 1,
+    "D102": 4,
+    "D103": 2,
+    "D107": 1,
+    "arg-type": 1
+  },
+  "src/javmem/interfaces/comparison/side_cli.py": {
+    "C901": 3,
+    "D103": 2
+  },
+  "src/javmem/interfaces/evaluation/calib_cli.py": {
+    "D103": 2,
+    "arg-type": 1,
+    "attr-defined": 1
+  },
+  "src/javmem/interfaces/extraction/extract.py": {
+    "C901": 1
+  },
+  "src/javmem/interfaces/extraction/soft_cli.py": {
+    "C901": 1,
+    "D103": 2
+  },
+  "src/javmem/interfaces/extraction/verify.py": {
+    "C901": 1
+  },
+  "src/javmem/interfaces/extraction/write.py": {
+    "C901": 1
+  },
+  "src/javmem/interfaces/governance/entities.py": {
+    "C901": 1
+  },
+  "src/javmem/interfaces/governance/review.py": {
+    "C901": 4
+  },
+  "src/javmem/interfaces/governance/sharing.py": {
+    "C901": 2
+  },
+  "src/javmem/interfaces/governance/withdrawal.py": {
+    "C901": 2
+  },
+  "src/javmem/interfaces/graph/graph_cli.py": {
+    "C901": 1,
+    "D103": 2
+  },
+  "src/javmem/interfaces/operations/drill_cli.py": {
+    "D103": 2
+  },
+  "src/javmem/interfaces/operations/quiet.py": {
+    "D103": 1
+  },
+  "src/javmem/interfaces/operations/schedule_cli.py": {
+    "C901": 2,
+    "D103": 2,
+    "arg-type": 1,
+    "attr-defined": 1
+  },
+  "src/javmem/interfaces/query/mcp.py": {
+    "D107": 1
+  },
+  "src/javmem/shared/runtime/config.py": {
+    "arg-type": 1
+  },
+  "src/javmem/shared/runtime/timeutil.py": {
+    "D103": 2
+  },
+  "src/javmem/shared/runtime/usage.py": {
+    "D101": 1,
+    "D102": 1,
+    "D107": 1
+  },
+  "src/javmem/shared/runtime/yamlio.py": {
+    "D102": 1,
+    "arg-type": 1
+  }
+}

@@ -10,10 +10,8 @@ from pathlib import Path
 
 import pytest
 
-from javmem.cli import main
-from javmem.config import ConfigError, Settings
-from javmem.intake import run_intake
-from javmem.mailimport import (
+from javmem.application.intake.intake import run_intake
+from javmem.application.intake.mailimport import (
     BAD_NO_DATE,
     BAD_NO_FROM,
     BAD_NOT_A_MAIL,
@@ -26,19 +24,20 @@ from javmem.mailimport import (
     ImportBusy,
     ImportReport,
     _decode_words,
-    _html_to_text,
     _lock,
-    html_to_text,
     import_mail,
     load_mail_config,
     parse_mail,
     split_mbox,
 )
-from javmem.packet import parse_packet, validate_packet
-from javmem.packet.model import MailSection
-from javmem.raw import raw_search
-from javmem.redaction import default_patterns
-from javmem.sources import Registry, load_registry
+from javmem.application.query.raw_search import raw_search
+from javmem.domain.governance.redaction import default_patterns
+from javmem.domain.intake.packet import parse_packet, validate_packet
+from javmem.domain.intake.packet.model import MailSection
+from javmem.domain.intake.sources import Registry, load_registry
+from javmem.infrastructure.intake.textconv import convert_html, html_to_text
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.config import ConfigError, Settings
 
 FIXTURES = Path(__file__).parent / "fixtures" / "mail"
 SOURCE = "mail-sales-a"
@@ -528,7 +527,7 @@ def test_a_broken_state_file_is_a_config_error(tmp_path: Path, registry: Registr
 def test_a_failure_in_the_middle_still_leaves_a_report_and_the_state(
     tmp_path: Path, registry: Registry, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    import javmem.mailimport as mailimport
+    import javmem.application.intake.mailimport as mailimport
 
     real = mailimport.deliver
     calls = []
@@ -953,7 +952,7 @@ def test_only_later_replies_inherit_a_tag(tmp_path: Path, registry: Registry) ->
     ],
 )
 def test_self_closing_skip_tags_do_not_swallow_the_body(markup: str, fallback_expected: bool) -> None:
-    text, fallback = _html_to_text(markup)
+    text, fallback = convert_html(markup)
     assert text == "Hello there."
     assert fallback is fallback_expected
 
@@ -963,7 +962,7 @@ def test_the_html_fallback_drops_comments_attributes_and_unclosed_scripts() -> N
         "<p>Visible one.</p><!-- a > b then hide --><a title='a>b' href='https://t.example/u?id=42'>link</a>"
         "<![foo[x]]><script>var hidden = 1;<p>Visible two.</p>"
     )
-    text, fallback = _html_to_text(markup)
+    text, fallback = convert_html(markup)
     assert fallback
     assert "Visible one." in text and "Visible two." in text and "link" in text
     for leak in ("hide", "href", "t.example", "hidden"):
@@ -1025,7 +1024,7 @@ def test_the_html_fallback_takes_linear_time(markup: str) -> None:
     import time
 
     started = time.perf_counter()
-    _html_to_text(markup)
+    convert_html(markup)
     assert time.perf_counter() - started < 5
 
 
@@ -1035,7 +1034,7 @@ def test_outlook_html_still_goes_through_the_parser() -> None:
         "<p><![if !supportLists]>- <![endif]>First point</p>"
         "<blockquote><p>Quoted line.</p></blockquote></body></html>"
     )
-    text, fallback = _html_to_text(markup)
+    text, fallback = convert_html(markup)
     assert not fallback
     assert "First point" in text and "> Quoted line." in text
 
@@ -1070,7 +1069,7 @@ def test_an_attached_message_that_cannot_be_written_back_does_not_lose_the_mail(
 
 
 def test_reading_an_mbox_file_streams_the_same_messages(tmp_path: Path) -> None:
-    from javmem.mailimport import iter_mbox
+    from javmem.application.intake.mailimport import iter_mbox
 
     data = (FIXTURES / "14-inbox.mbox").read_bytes() * 3
     path = tmp_path / "big.mbox"
@@ -1093,9 +1092,9 @@ def _env(data: Path, access: Path) -> dict[str, str]:
 def test_inline_images_do_not_end_up_in_the_text() -> None:
     """内嵌图片的 base64 不进正文；以前它比解析器能吃下的属性长，整封走兜底，标签和 base64 都留在正文里。"""
     picture = "data:image/png;base64," + "QUJD" * 3000  # 编的
-    text, fallback = _html_to_text(f'<p>See the label below.</p><img src="{picture}" alt="label"><p>Thanks</p>')
+    text, fallback = convert_html(f'<p>See the label below.</p><img src="{picture}" alt="label"><p>Thanks</p>')
     assert (text, fallback) == ("See the label below.\n\nThanks", False)
-    text, fallback = _html_to_text(f"<div style=\"background:url('{picture}')\">Box size 40 cm</div><table><tr><td>S</td><td>M</td></tr></table>")
+    text, fallback = convert_html(f"<div style=\"background:url('{picture}')\">Box size 40 cm</div><table><tr><td>S</td><td>M</td></tr></table>")
     assert (text, fallback) == ("Box size 40 cm\n\nS M", False)
     assert html_to_text(f"<img src={picture}><p>No quotes</p>") == "No quotes"
     assert html_to_text("<p>Big data: three charts</p>") == "Big data: three charts"  # 正文里写着 data: 的不动
@@ -1109,10 +1108,10 @@ def test_entities_left_after_parsing_are_unescaped() -> None:
 
 def test_the_fallback_keeps_cells_and_list_items_apart() -> None:
     markup = "<![ x]><table><tr><td>100</td><td>200</td></tr></table><ul><li>S</li><li>M</li></ul><div>x</div><p>y</p>z<br>w"
-    text, fallback = _html_to_text(markup)
+    text, fallback = convert_html(markup)
     assert fallback
     assert [line for line in text.split("\n") if line] == ["100 200", "S", "M", "x", "y", "z", "w"]
-    text, fallback = _html_to_text("<ul><li>S</li><li>M</li></ul><div>x</div><p>y</p>z<br>w<table><tr><td>1</td></tr><tr><td>2</td></tr></table>")
+    text, fallback = convert_html("<ul><li>S</li><li>M</li></ul><div>x</div><p>y</p>z<br>w<table><tr><td>1</td></tr><tr><td>2</td></tr></table>")
     assert not fallback
     assert [line for line in text.split("\n") if line] == ["- S", "- M", "x", "y", "z", "w", "1", "2"]
 
@@ -1157,5 +1156,5 @@ def test_review_data_uri_removal_takes_linear_time(markup: str) -> None:
     import time
 
     started = time.perf_counter()
-    _html_to_text(markup)
+    convert_html(markup)
     assert time.perf_counter() - started < 5

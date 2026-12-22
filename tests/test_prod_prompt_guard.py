@@ -17,11 +17,11 @@ import pytest
 from helpers import World, build_packet
 from test_cycle import NOW, Stages, make_args, ok_extract, ok_write
 
-from javmem.cli import main
-from javmem.config import ConfigError
-from javmem.cycle import run_cycle
-from javmem.pipeline import extract
-from javmem.pipeline.extract import prompt_for, prompt_from_env
+from javmem.application.extraction import extract
+from javmem.application.extraction.extract import prompt_for, prompt_from_env
+from javmem.application.operations.cycle import run_cycle
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.config import ConfigError
 
 HEADER = "---\nformat: javmem-l3-prompt/1\npre_a: false\nrelations: 6\n---\n"
 BODY = "你是编出来的抽取器，只在测试里用。\n\n## 规矩\n\n- 每一行带数字的话抽一条事实。\n"

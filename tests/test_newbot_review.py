@@ -1,4 +1,4 @@
-"""新 Bot（javmem.newbot）审阅提的几条：每一条先在没修的代码上看它红，再修。
+"""新 Bot（javmem.application.operations.newbot）审阅提的几条：每一条先在没修的代码上看它红，再修。
 
 S1 区名和已有的身份同名；M1 巡检那一行少了转换配置、登记了却没规则的不再报；M2 同名区认得太松；M3 Bot 名单那条路进了
 general；M4 转换规则的前缀撞了；M5 写进去那一步中途出错；L1 点头点的不是看过的那一份；L2 设置没配齐只写一半；L3 写好了
@@ -15,15 +15,15 @@ import subprocess
 from pathlib import Path
 
 import pytest
-from test_newbot import ACCESS, CONVERT, LEXICON, SOURCES, Configs, FINGERPRINT, add, run_cli, write_configs
+from test_newbot import ACCESS, CONVERT, FINGERPRINT, LEXICON, SOURCES, Configs, add, run_cli, write_configs
 
-from javmem import newbot
-from javmem.cli import main
-from javmem.config import ConfigError
-from javmem.convert12 import load_convert_config
-from javmem.patrol import patrol_report
-from javmem.sources import load_registry
-from javmem.zh.lexicon import load_lexicon
+from javmem.application.intake.convert12 import load_convert_config
+from javmem.application.operations import newbot
+from javmem.application.operations.patrol import patrol_report
+from javmem.domain.intake.sources import load_registry
+from javmem.domain.language.lexicon import load_lexicon
+from javmem.interfaces.commands.cli import main
+from javmem.shared.runtime.config import ConfigError
 
 
 @pytest.fixture

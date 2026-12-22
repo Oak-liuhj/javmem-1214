@@ -1,4 +1,4 @@
-"""软变化判定对答案（J4.5，javmem.soft.score）：按 L5 的动作算（A、E 一样），六选一另列，两种最伤人的错，分 dev、test。"""
+"""软变化判定对答案（J4.5，javmem.evaluation.extraction.score）：按 L5 的动作算（A、E 一样），六选一另列，两种最伤人的错，分 dev、test。"""
 
 from __future__ import annotations
 
@@ -8,9 +8,9 @@ from typing import cast
 
 import pytest
 
-from javmem.soft import rules
-from javmem.soft.cases import Case, Line, OldItem, SoftInputError
-from javmem.soft.score import ANSWERS_FORMAT, load_answers, load_verdicts, report_lines, score
+from javmem.domain.extraction.soft import rules
+from javmem.domain.extraction.soft.cases import Case, Line, OldItem, SoftInputError
+from javmem.evaluation.extraction.score import ANSWERS_FORMAT, load_answers, load_verdicts, report_lines, score
 
 SAID = "2026-11-07T10:30:00+08:00"
 

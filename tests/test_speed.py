@@ -28,14 +28,17 @@ from test_withdraw import extract_and_write, stocked
 from test_write import day_packet, deliver, l3_fact
 from test_write import write as write_ledger
 
-from javmem import cli, intake, withdraw
-from javmem.ledger import connect, load_migrations, migrate
-from javmem.packet import Packet
-from javmem.pipeline.merge import GroupFact, Succession, succession
-from javmem.review import decide, freeze
-from javmem.pipeline.vectors import text_sha256
-from javmem.pipeline.window import Window
-from javmem.pipeline.write import KEEP_FROZEN, LedgerWriter, _json, _scope_of_row, missing_vectors
+from javmem.application.extraction.write import KEEP_FROZEN, LedgerWriter, ledger_json, missing_vectors, scope_from_row
+from javmem.application.governance import withdraw
+from javmem.application.governance.review import decide, freeze
+from javmem.application.intake import intake
+from javmem.domain.extraction.merge import GroupFact, Statement, Succession, succession
+from javmem.domain.extraction.window import Window
+from javmem.domain.intake.packet import Packet
+from javmem.infrastructure.storage.ledger import connect, load_migrations, migrate
+from javmem.infrastructure.storage.vectors import text_sha256
+from javmem.interfaces.commands import cli
+from javmem.interfaces.extraction import write as write_cli
 
 FIRST = "2026-11-01_2330_desk-bot"
 WITHDRAWN_LINE = "紫藤路仓库那排旧货架周四一早拆掉。"  # FIRST 的第一句，后来单条撤回了
@@ -120,7 +123,7 @@ def steps(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, int]]:
     counts: list[tuple[str, int]] = []
     original = withdraw.mark_on_arrival
 
-    def counting(conn: sqlite3.Connection, packet: Packet, now: str) -> list[str]:
+    def counting(conn: sqlite3.Connection, packet: Packet, now: str, *names: object) -> list[str]:
         walked = 0
 
         def tick() -> int:
@@ -130,7 +133,7 @@ def steps(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, int]]:
 
         conn.set_progress_handler(tick, 1)
         try:
-            return original(conn, packet, now)
+            return original(conn, packet, now, *names)
         finally:
             conn.set_progress_handler(None, 1)
             counts.append((packet.header.packet_id, walked))
@@ -243,7 +246,7 @@ def full_scan_withdrawn_texts(conn: sqlite3.Connection) -> dict[str, str | None]
         " JOIN packets AS p ON p.packet_id = s.packet_id AND p.revision = s.revision"
         " WHERE s.quoted = 0 AND (s.withdrawn_at IS NOT NULL OR p.withdrawn_at IS NOT NULL) ORDER BY s.id"
     ):
-        text = withdraw._quote_key(row["text"])
+        text = withdraw.quote_key(row["text"])
         if len(text) < withdraw.MIN_COPY_CHARS:
             continue
         cause = row["packet_id"] if row["packet_withdrawn"] is not None and row["withdrawn_at"] is None else None
@@ -257,7 +260,7 @@ def test_withdrawn_texts_are_the_same_as_a_full_scan(tmp_path: Path) -> None:
         migrate(conn)
         expected = withdrawals(conn)
         assert list(full_scan_withdrawn_texts(conn).items()) == expected
-        assert list(withdraw._withdrawn_texts(conn).items()) == expected
+        assert list(withdraw._withdrawn_texts(conn)[0].items()) == expected
     finally:
         conn.close()
 
@@ -285,11 +288,11 @@ def test_withdrawn_texts_do_not_depend_on_statistics(tmp_path: Path) -> None:
         _packet(conn, "C", "2026-11-21T09:00:00+08:00")
         _sentences(conn, "C", [DUP, "C 包里另外一句话，也够八个字。"])
         _sentences(conn, "A", ["A 包里另外一句话，也够八个字。", DUP])
-        expected = list(withdraw._withdrawn_texts(conn).items())
+        expected = list(withdraw._withdrawn_texts(conn)[0].items())
         assert dict(expected)[DUP.rstrip("。")] == "A"
         assert expected == list(full_scan_withdrawn_texts(conn).items())
         conn.execute("ANALYZE")
-        assert list(withdraw._withdrawn_texts(conn).items()) == expected
+        assert list(withdraw._withdrawn_texts(conn)[0].items()) == expected
     finally:
         conn.close()
 
@@ -309,7 +312,7 @@ def test_an_old_ledger_gets_the_small_indexes(tmp_path: Path) -> None:
             "SELECT count(*) FROM raw_sentences INDEXED BY raw_sentences_withdrawn WHERE withdrawn_at IS NOT NULL"
         ).fetchone()[0]
         assert in_index == 3
-        assert list(withdraw._withdrawn_texts(conn).items()) == expected
+        assert list(withdraw._withdrawn_texts(conn)[0].items()) == expected
     finally:
         conn.close()
 
@@ -320,7 +323,7 @@ def test_an_old_ledger_gets_the_small_indexes(tmp_path: Path) -> None:
 @pytest.mark.parametrize("packet_id", ["P", "P2", "2026-11-01_2330_desk-bot", "中文包", "Q"])
 def test_window_range_picks_the_same_windows_as_the_prefix(packet_id: str) -> None:
     """窗口编号以“包号#”开头的，区间写法和 substr 找出来的一样：包号是别的包号的开头的、带中文的、紧挨着 # 和 $ 的。"""
-    from javmem.pipeline.write import window_range  # 这一段加的
+    from javmem.application.extraction.write import window_range  # 这一段加的
 
     windows = [
         "P#w1", "P#w10", "P#", "P", "P$w1", "P\"#w1", "P2#w1", "P-x#w1", "PP#w1", "O#w9", "Q#w1", "Q#", "P#中文",
@@ -481,14 +484,14 @@ def test_write_never_reads_the_whole_vector_table(world: World, monkeypatch: pyt
     assert cli.main(["extract", "--library", "prod", "--fake"]) == 0
 
     seen: list[str] = []
-    original = cli.open_ledger
+    original = write_cli.open_ledger
 
     def traced(library):  # noqa: ANN001, ANN202
         conn = original(library)
         conn.set_trace_callback(seen.append)
         return conn
 
-    monkeypatch.setattr(cli, "open_ledger", traced)
+    monkeypatch.setattr(write_cli, "open_ledger", traced)
     assert cli.main(["write", "--library", "prod", "--fake", "--fake-embeddings"]) == 0
     conn = world.ledger()
     try:
@@ -507,7 +510,7 @@ def test_missing_vectors_keeps_the_original_error(world: World, monkeypatch: pyt
             conn.execute("ROLLBACK")  # 冒充 SQLite 自己回滚
             raise ValueError("原来的错")
 
-        monkeypatch.setattr("javmem.pipeline.write.text_sha256", broken)
+        monkeypatch.setattr("javmem.application.extraction.writing.embeddings.text_sha256", broken)
         with pytest.raises(ValueError, match="原来的错"):
             missing_vectors(conn, "fake-embedding")
         assert not conn.in_transaction
@@ -552,7 +555,7 @@ def test_an_old_ledger_gets_the_vector_index(tmp_path: Path) -> None:
 
 
 def old_succession(facts: Sequence[GroupFact]) -> Succession:
-    """改以前的写法，拿来比。"""
+    """改以前的写法，拿来比（规矩照第四轮跟上了：最后那一段）。"""
     superseded: dict[str, tuple[str, str]] = {}
     conflicts: list[tuple[str, str]] = []
     for fact in sorted(facts, key=lambda item: item.fact_id):
@@ -560,7 +563,7 @@ def old_succession(facts: Sequence[GroupFact]) -> Succession:
             (moment, said, other.fact_id)
             for other in facts
             if other.fact_id != fact.fact_id
-            for moment, said in other.statements
+            for moment, said, *_ in other.statements
             if moment > fact.last
         )
         if not later:
@@ -573,6 +576,18 @@ def old_succession(facts: Sequence[GroupFact]) -> Succession:
             continue
         _, said, other = later[0]
         superseded[fact.fact_id] = (other, said)
+    asked: dict[str, set[str]] = {}  # 第四轮：等着问的那一条，不算被它等着的那一条（冻结的）又念一遍替代，接着往后看
+    for old, new in conflicts:
+        asked.setdefault(new, set()).add(old)
+    for fact in facts:
+        if superseded.get(fact.fact_id, ("", ""))[0] not in asked.get(fact.fact_id, ()):
+            continue
+        rest = sorted((moment, said, other.fact_id) for other in facts if other.fact_id != fact.fact_id and other.fact_id not in asked[fact.fact_id]
+                      for moment, said, *_ in other.statements if moment > fact.last)
+        if rest:
+            superseded[fact.fact_id] = (rest[0][2], rest[0][1])
+        else:
+            del superseded[fact.fact_id]
     return Succession(superseded, conflicts)
 
 
@@ -582,7 +597,7 @@ def random_group(rng: random.Random) -> list[GroupFact]:
     facts: list[GroupFact] = []
     for number in rng.sample(range(100), rng.randint(1, 30)):
         moments = {rng.randint(0, 40) for _ in range(rng.randint(1, 4))}
-        statements = tuple(sorted((moment, f"t{moment}{rng.choice('ab')}") for moment in moments))
+        statements = tuple(Statement(*one) for one in sorted((moment, f"t{moment}{rng.choice('ab')}") for moment in moments))
         fact_id = rng.choice(facts).fact_id if facts and rng.random() < 0.1 else f"F{number:02d}"
         facts.append(GroupFact(fact_id, statements, rng.random() < 0.2))
     return facts
@@ -602,7 +617,7 @@ def test_succession_without_statements_behaves_as_before() -> None:
     """一句说话时间都没有的事实（写账不会这样传）：组里还有别的句子时两种写法都报错，组里只有它时都算不出新旧。"""
     lonely = [GroupFact("F1", (), False)]
     assert succession(lonely) == old_succession(lonely) == Succession({}, [])
-    mixed = [GroupFact("F1", (), False), GroupFact("F2", ((5, "t5"),), False)]
+    mixed = [GroupFact("F1", (), False), GroupFact("F2", (Statement(5, "t5"),), False)]
     with pytest.raises(ValueError):
         old_succession(mixed)
     with pytest.raises(ValueError):
@@ -612,9 +627,9 @@ def test_succession_without_statements_behaves_as_before() -> None:
 def test_succession_with_an_empty_iso_at_the_same_moment() -> None:
     """一句的 ISO 写法是空的（只有手改过的决定文件导进来才会有：冻结的事实说法没了，按它的 as_of 算），又和别的事实
     同一时刻：以前只排比各自晚的句子，碰不上就照常算；现在全组一起排，也不能拿空的去和字符串比。"""
-    facts = [GroupFact("F1", ((100, None),), True), GroupFact("F2", ((100, "t100"),), False)]  # type: ignore[arg-type]
+    facts = [GroupFact("F1", (Statement(100, None),), True), GroupFact("F2", (Statement(100, "t100"),), False)]
     assert succession(facts) == old_succession(facts) == Succession({}, [])
-    earlier = [GroupFact("F0", ((50, "t50"),), False), *facts]
+    earlier = [GroupFact("F0", (Statement(50, "t50"),), False), *facts]
     with pytest.raises(TypeError):
         old_succession(earlier)  # 以前也有排到一起就报错的时候
     assert succession(earlier) == Succession({"F0": ("F1", None)}, [])  # type: ignore[arg-type]
@@ -646,7 +661,7 @@ for _name in ("__lt__", "__le__", "__gt__", "__ge__", "__eq__", "__ne__"):
 def test_succession_does_not_compare_every_pair() -> None:
     """一组 400 条事实，各说一次：原来每一条都和组里每一句比一遍（十几万次），现在排一次序、各自往后二分着找，比较的
     次数和 400 × log 400 一个量级。"""
-    facts = [GroupFact(f"F{number:03d}", ((Counted(1000 + number), f"t{number}"),), False) for number in range(400)]
+    facts = [GroupFact(f"F{number:03d}", (Statement(Counted(1000 + number), f"t{number}"),), False) for number in range(400)]
     random.Random(7).shuffle(facts)
     Counted.comparisons = 0
     result = succession(facts)
@@ -720,9 +735,9 @@ def old_supersede(writer: LedgerWriter, group: str, now: str) -> None:
         for claim in writer._claims_of(row["fact_id"]):
             for proof in json.loads(claim["proofs"]):
                 found.setdefault(int(proof["said_epoch"]), str(proof["said_at"]))
-        statements = tuple(sorted(found.items()))
+        statements = tuple(Statement(*one) for one in sorted(found.items()))
         if not statements and row["as_of_epoch"] is not None:
-            statements = ((row["as_of_epoch"], row["as_of"]),)
+            statements = (Statement(row["as_of_epoch"], row["as_of"]),)
         if statements:
             members.append(GroupFact(row["fact_id"], statements, bool(row["frozen"])))
     result = old_succession(members)
@@ -738,7 +753,7 @@ def old_supersede(writer: LedgerWriter, group: str, now: str) -> None:
         fact_id = row["fact_id"]
         claims = [writer._view(claim) for claim in writer._claims_of(fact_id)]
         if claims:
-            scope = _scope_of_row(row["scope_partitions"], row["scope_sensitive"])
+            scope = scope_from_row(row["scope_partitions"], row["scope_sensitive"])
             status, reason = writer._status(claims, row["subject_entity_id"], set(), scope)
         else:
             status, reason = row["status"], row["pending_reason"]
@@ -761,7 +776,7 @@ def old_supersede(writer: LedgerWriter, group: str, now: str) -> None:
         quotes = [row["sentence_id"] for row in conn.execute("SELECT sentence_id FROM evidence WHERE fact_id = ?", (newer,))]
         conn.execute(
             "INSERT INTO review_queue (kind, claims, quotes, created_at) VALUES ('frozen_conflict', ?, ?, ?)",
-            (_json({"frozen": frozen, "new": newer}), _json(quotes), now),
+            (ledger_json({"frozen": frozen, "new": newer}), ledger_json(quotes), now),
         )
         writer.stats.frozen_conflicts += 1
 

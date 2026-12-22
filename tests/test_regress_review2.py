@@ -10,10 +10,10 @@ from pathlib import Path
 
 import pytest
 
-from javmem.config import ConfigError
-from javmem.regress import graph as regress_graph
-from javmem.regress import run as regress
-from javmem.regress.suite import GraphSpec, GoldLine, RetrievalLine, Score, Suite, load_suite
+from javmem.evaluation.regress import graph as regress_graph
+from javmem.evaluation.regress import run as regress
+from javmem.evaluation.regress.suite import GoldLine, GraphSpec, RetrievalLine, Score, Suite, load_suite
+from javmem.shared.runtime.config import ConfigError
 
 LINE = "  - {line: a, packets: [p.md], store: q.json, questions: q.json, caller: x%s}\n"
 
@@ -69,7 +69,7 @@ def test_given_never_takes_the_test_librarys_graph(tmp_path: Path, monkeypatch: 
 
 
 def test_a_store_that_opens_but_has_no_tables_is_not_read(tmp_path: Path) -> None:
-    from javmem import versions
+    from javmem.application.operations import versions
 
     path = tmp_path / "l3.db"
     conn = sqlite3.connect(path)
@@ -119,7 +119,7 @@ def test_fake_vector_lines_default_to_the_fake_model_name(tmp_path: Path) -> Non
 
 def test_a_graph_whose_vector_route_is_off_cannot_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     def fake(env, log, *args, module="javmem"):  # noqa: ANN001, ANN202
-        if module == "javmem.regress.evidence":
+        if module == "javmem.evaluation.regress.evidence":
             Path(args[args.index("--out") + 1]).write_text(json.dumps(
                 {"totals": {}, "resolved": 1, "sources": 1, "routes": ["graph"], "questions": 1, "questions_sha256": "x",
                  "graph_degraded": 0, "graph_vectors": False, "queries": {}}), encoding="utf-8")

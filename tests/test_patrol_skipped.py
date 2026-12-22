@@ -9,9 +9,9 @@ from pathlib import Path
 import pytest
 from helpers import World
 
-from javmem.cli import main
-from javmem.intake import intake_lock
-from javmem.patrol import run_patrol
+from javmem.application.intake.intake import intake_lock
+from javmem.application.operations.patrol import run_patrol
+from javmem.interfaces.commands.cli import main
 
 SETTLED = ["failed_without_note", "archive_missing", "archive_orphan", "registration_stuck", "inbox_stuck"]
 INBOX = ["inbox_stray", "inbox_unknown_dir", "inbox_stuck"]

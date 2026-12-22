@@ -1,4 +1,4 @@
-"""软变化判定调的 Claude（J4.5，javmem.soft.claude）：设置、发出去的参数、回复和出错怎么换。不连网：客户端是假的。"""
+"""软变化判定调的 Claude（J4.5，javmem.infrastructure.models.claude）：设置、发出去的参数、回复和出错怎么换。不连网：客户端是假的。"""
 
 from __future__ import annotations
 
@@ -6,10 +6,10 @@ import importlib.util
 from types import SimpleNamespace
 
 import pytest
+from test_soft_settings import KEY, settings
 
-from javmem.config import ConfigError
-from javmem.llm import AUTH, BAD_REQUEST, PROXY, QUOTA, RATE_LIMIT, REFUSAL, SERVER, TOO_LONG, TRANSPORT, ModelError
-from javmem.soft.claude import (
+from javmem.application.extraction.soft.judge import SCHEMA
+from javmem.infrastructure.models.claude import (
     DEFAULT_MODEL,
     FALLBACK_BETA,
     ClaudeModel,
@@ -17,49 +17,19 @@ from javmem.soft.claude import (
     request_kwargs,
     usage_of,
 )
-from javmem.soft.judge import SCHEMA
-
-KEY = "sk-test-not-a-real-key-0000"
-
-
-def settings(**env: str) -> SoftSettings:
-    return SoftSettings.from_env({"JAVMEM_SOFT_API_KEY": KEY, **env})
-
-
-def test_defaults_and_description_without_the_key() -> None:
-    soft = SoftSettings.from_env({})
-    assert (soft.model, soft.effort, soft.base_url, soft.proxy) == (DEFAULT_MODEL, "high", "https://api.anthropic.com", None)
-    assert DEFAULT_MODEL == "claude-sonnet-5-5" and soft.cache_name == "claude-sonnet-5-5@high"  # D166：默认 Sonnet 5.5
-    with pytest.raises(ConfigError):
-        soft.require_key()
-    described = settings().describe()
-    assert described["api_key_set"] is True and KEY not in str(described) and KEY not in repr(settings())
-
-
-def test_proxy_falls_back_to_the_extraction_proxy_and_must_be_local() -> None:
-    assert SoftSettings.from_env({"JAVMEM_LLM_PROXY_URL": "http://127.0.0.1:7890"}).proxy == ("127.0.0.1", 7890)
-    assert SoftSettings.from_env({"JAVMEM_SOFT_PROXY_URL": "http://127.0.0.1:1080",
-                                  "JAVMEM_LLM_PROXY_URL": "http://127.0.0.1:7890"}).proxy == ("127.0.0.1", 1080)
-    with pytest.raises(ConfigError):
-        SoftSettings.from_env({"JAVMEM_SOFT_PROXY_URL": "http://10.0.0.5:3128"})
-
-
-@pytest.mark.parametrize(
-    "env",
-    [
-        {"JAVMEM_SOFT_API_KEY": "sk test with spaces"},
-        {"JAVMEM_SOFT_BASE_URL": "http://api.example.com"},
-        {"JAVMEM_SOFT_BASE_URL": "https://user:pw@api.example.com"},
-        {"JAVMEM_SOFT_EFFORT": "turbo"},
-        {"JAVMEM_SOFT_MODEL": "claude opus"},
-        {"JAVMEM_SOFT_MAX_OUTPUT_TOKENS": "12"},
-        {"JAVMEM_SOFT_TIMEOUT_SECONDS": "soon"},
-    ],
+from javmem.infrastructure.models.llm import (
+    AUTH,
+    BAD_REQUEST,
+    PROXY,
+    QUOTA,
+    RATE_LIMIT,
+    REFUSAL,
+    SERVER,
+    TOO_LONG,
+    TRANSPORT,
+    ModelError,
 )
-def test_bad_settings_are_config_errors_without_the_key(env: dict[str, str]) -> None:
-    with pytest.raises(ConfigError) as error:
-        SoftSettings.from_env(env)
-    assert "sk test" not in str(error.value)
+from javmem.shared.runtime.config import ConfigError
 
 
 def test_request_has_cache_effort_schema_and_fallbacks_but_no_sampling() -> None:

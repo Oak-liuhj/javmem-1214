@@ -13,8 +13,8 @@ GitHub 的 Windows 那一路整个跳过（U2 甲定的“Windows 那一路一�
 from __future__ import annotations
 
 import hashlib
-import os
 import json
+import os
 import shutil
 import sqlite3
 import sys
@@ -24,9 +24,9 @@ from pathlib import Path
 import pytest
 from test_graph_neo4j import PASSWORD, URI, neo_ready, real  # noqa: F401 - 接图那一条借这两个 fixture 清空那个图
 
-from javmem.cli import main
-from javmem.drill.common import LOCK_NAMES, SIDECARS
-from javmem.regress.replies import build_store
+from javmem.evaluation.drill.common import LOCK_NAMES, SIDECARS
+from javmem.evaluation.regress.replies import build_store
+from javmem.interfaces.commands.cli import main
 
 MINI = Path(__file__).resolve().parent / "fixtures" / "regress-mini"
 GRAPH = bool(URI and PASSWORD)
@@ -178,7 +178,7 @@ def test_a_query_log_in_the_data_dir_is_cleaned_and_checked(mini_with_log: tuple
 def test_rows_left_pointing_at_the_packet_are_caught(mini_with_log: tuple[Path, int], tmp_path: Path, drill_env: None,
                                                      monkeypatch: pytest.MonkeyPatch) -> None:
     """撤回、彻底删除没清问答日志：问答日志那一层报出来，在那一层。"""
-    from javmem.query import qalog
+    from javmem.application.query import qalog
 
     monkeypatch.setattr(qalog, "clean_file", lambda *args, **kwargs: 0)
     code, result, _ = _drill(tmp_path, mini_with_log[0], "--packet", FIRST, "--purge")
@@ -197,9 +197,9 @@ def test_without_purge_the_raw_layer_is_only_marked(mini: Path, tmp_path: Path, 
 def test_a_vector_cache_left_behind_is_caught(mini: Path, tmp_path: Path, drill_env: None, monkeypatch: pytest.MonkeyPatch,
                                               capsys: pytest.CaptureFixture[str]) -> None:
     """做法第 2 节验收：故意不清一样（不删向量缓存），演练要报“没过：向量 N 处”。"""
-    import javmem.withdraw as withdraw_module
+    import javmem.application.governance.withdraw as withdraw_module
 
-    monkeypatch.setattr(withdraw_module, "_clean_vectors", lambda settings, vectors_dir, vacuum=False: 0)
+    monkeypatch.setattr(withdraw_module, "clean_vectors", lambda settings, vectors_dir, vacuum=False: 0)
     code, result, _ = _drill(tmp_path, mini, "--packet", FIRST, "--purge")
     out = capsys.readouterr().out
     assert code == 1
@@ -210,7 +210,7 @@ def test_a_vector_cache_left_behind_is_caught(mini: Path, tmp_path: Path, drill_
 
 def test_store_windows_left_behind_are_caught(mini: Path, tmp_path: Path, drill_env: None,
                                               monkeypatch: pytest.MonkeyPatch) -> None:
-    from javmem.pipeline.store import ResultStore
+    from javmem.infrastructure.storage.store import ResultStore
 
     monkeypatch.setattr(ResultStore, "delete_windows", lambda self, doomed: 0)
     code, result, _ = _drill(tmp_path, mini, "--packet", FIRST)
@@ -222,7 +222,7 @@ def test_store_windows_left_behind_are_caught(mini: Path, tmp_path: Path, drill_
 
 def test_archives_left_behind_after_purge_are_caught(mini: Path, tmp_path: Path, drill_env: None,
                                                      monkeypatch: pytest.MonkeyPatch) -> None:
-    import javmem.withdraw as withdraw_module
+    import javmem.application.governance.withdraw as withdraw_module
 
     monkeypatch.setattr(withdraw_module, "_delete_archives", lambda *args, **kwargs: [])
     code, result, _ = _drill(tmp_path, mini, "--packet", FIRST, "--purge")
@@ -236,7 +236,7 @@ def test_a_withdraw_that_forgets_the_ledger_is_caught(mini: Path, tmp_path: Path
                                                       monkeypatch: pytest.MonkeyPatch) -> None:
     """撤回只标了包登记、账本里派生的一样没删：查询接口、账本、向量都要报。撤回清账本有两道（按包删说法
     remove_revision；结果库那一步按窗口再删一遍 forget_windows），两道都换掉才漏得下来。"""
-    from javmem.pipeline.write import LedgerWriter
+    from javmem.application.extraction.write import LedgerWriter
 
     monkeypatch.setattr(LedgerWriter, "remove_revision", lambda self, packet_id, revision: set())
     monkeypatch.setattr(LedgerWriter, "forget_windows", lambda self, *args, **kwargs: (0, 0))
@@ -302,7 +302,7 @@ def test_mail_packets_are_drilled_too(tmp_path: Path, monkeypatch: pytest.Monkey
 
 
 def test_busy_source_waits_then_gives_up(mini: Path, tmp_path: Path, drill_env: None) -> None:
-    from javmem.intake import intake_lock
+    from javmem.application.intake.intake import intake_lock
 
     with intake_lock(mini):  # 一个收件正在跑
         code, result, _ = _drill(tmp_path, mini, "--packet", FIRST, "--wait", "0")
@@ -370,7 +370,7 @@ def test_windows_that_used_the_packet_as_context_are_cleared(chained: Path, tmp_
 
 def _side_db(data: Path, packet: str) -> Path:
     """照支线库的表造一组：这个包的一个窗口、每一句原文一行（跑过支线的库就是这样）。"""
-    from javmem.side.store import SideStore
+    from javmem.application.comparison.store import SideStore
 
     with SideStore.open(data, "test"):
         pass
@@ -409,7 +409,7 @@ def test_the_side_store_layer_is_checked(mini_with_side: Path, tmp_path: Path, d
 
 def test_a_side_store_left_behind_is_caught(mini_with_side: Path, tmp_path: Path, drill_env: None,
                                             monkeypatch: pytest.MonkeyPatch) -> None:
-    import javmem.side.hook as side_hook
+    import javmem.application.comparison.hook as side_hook
 
     monkeypatch.setattr(side_hook, "after_withdraw", lambda *args, **kwargs: None)
     code, result, _ = _drill(tmp_path, mini_with_side, "--packet", FIRST, "--purge")
@@ -425,10 +425,10 @@ def mini_on_graph(mini: Path, tmp_path: Path) -> Path:
     """小世界一的一份：账本记着接过主图（graph_state.enabled），向量缓存里有每条关系拿来算向量的那一句（像整张同步过的）。"""
     from datetime import timedelta, timezone
 
-    from javmem.embedding import EMBEDDING_DIM
-    from javmem.graph.project import Projector
-    from javmem.ledger import connect_readonly
-    from javmem.pipeline.vectors import VectorCache
+    from javmem.application.graph.project import Projector
+    from javmem.infrastructure.models.embedding import EMBEDDING_DIM
+    from javmem.infrastructure.storage.ledger import connect_readonly
+    from javmem.infrastructure.storage.vectors import VectorCache
 
     source = tmp_path / "on-graph"
     shutil.copytree(mini, source, ignore=shutil.ignore_patterns(*LOCK_NAMES))
@@ -457,7 +457,7 @@ def test_relation_vectors_survive_on_a_ledger_on_the_graph(mini_on_graph: Path, 
 def test_relation_vectors_lost_are_caught(mini_on_graph: Path, tmp_path: Path, drill_env: None,
                                           monkeypatch: pytest.MonkeyPatch) -> None:
     """撤回清向量缓存时把还在的关系的向量也删了（J5.6 以前那样）：演练要报“向量”。"""
-    import javmem.withdraw as withdraw_module
+    import javmem.application.governance.withdraw as withdraw_module
 
     monkeypatch.setattr(withdraw_module, "_relation_texts", lambda settings: set())
     code, result, _ = _drill(tmp_path, mini_on_graph, "--packet", FIRST)
@@ -478,8 +478,8 @@ def test_the_drill_with_the_graph(mini: Path, tmp_path: Path, drill_env: None, m
     只拿来比口。CI 的测试图在 7687，不换，照原样跑。演练本身不改。"""
     from urllib.parse import urlsplit
 
-    import javmem.drill.delete as delete_module
-    from javmem.graph.config import DEFAULT_URI
+    import javmem.evaluation.drill.delete as delete_module
+    from javmem.infrastructure.graph.config import DEFAULT_URI
 
     if urlsplit(URI).port == urlsplit(DEFAULT_URI).port:
         graph_env = delete_module._graph_env
@@ -500,8 +500,9 @@ def test_the_drill_with_the_graph(mini: Path, tmp_path: Path, drill_env: None, m
 @pytest.fixture
 def original_graph(mini: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, object]:
     """小世界一的一份接上“原来那个图”（内存图顶替 Neo4j）、整张同步过：演练的 --from。返回 (数据目录, 那个图)。"""
-    from javmem.graph import neo
-    from javmem.graph.memory import MemoryGraph
+    from memory_graph import MemoryGraph
+
+    from javmem.infrastructure.graph import neo
 
     source = tmp_path / "attached"
     shutil.copytree(mini, source, ignore=shutil.ignore_patterns(*LOCK_NAMES))
@@ -552,9 +553,9 @@ def test_vectors_of_deleted_relations_left_in_the_cache_are_caught(mini_on_graph
     """审阅第 2 条：清向量缓存时把只出自它、已经删了的关系的那一句也留下了（多留了），演练要报“向量”。"""
     from datetime import timedelta, timezone
 
-    import javmem.withdraw as withdraw_module
-    from javmem.graph.project import Projector
-    from javmem.ledger import connect_readonly
+    import javmem.application.governance.withdraw as withdraw_module
+    from javmem.application.graph.project import Projector
+    from javmem.infrastructure.storage.ledger import connect_readonly
 
     conn = connect_readonly(mini_on_graph / "ledger" / "test.db")
     projector = Projector(conn, timezone(timedelta(hours=8)))
@@ -570,7 +571,7 @@ def test_vectors_of_deleted_relations_left_in_the_cache_are_caught(mini_on_graph
 def test_a_text_index_left_behind_after_purge_is_caught(mini: Path, tmp_path: Path, drill_env: None,
                                                         monkeypatch: pytest.MonkeyPatch) -> None:
     """审阅第 3 条：彻底删除删了原文句、全文索引没跟着删（触发器没了），逐字节、逐表都搜不出：要核全文索引对得上原文表。"""
-    import javmem.cli as cli_module
+    import javmem.interfaces.governance.withdrawal as cli_module
 
     real_purge = cli_module.purge
 
@@ -611,7 +612,7 @@ def test_the_copy_is_cut_off_from_the_original_graph_and_side_store(original_gra
 @pytest.mark.parametrize("uri", ["bolt://[0:0:0:0:0:0:0:1]:7689", "bolt://[::0:1]:7689", "bolt://[0::1]:7689", "bolt://127.9.9.9:7689"])
 def test_every_loopback_spelling_of_the_shared_port_counts(uri: str) -> None:
     """复审第 3 条：IPv6 回环的别的写法也算本机。"""
-    from javmem.drill.delete import _shared_test_port
+    from javmem.evaluation.drill.delete import _shared_test_port
 
     assert _shared_test_port(uri)
     assert not _shared_test_port(uri.replace("7689", "17999"))
@@ -619,9 +620,10 @@ def test_every_loopback_spelling_of_the_shared_port_counts(uri: str) -> None:
 
 def test_a_given_graph_keeps_its_password(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """复审第 4 条：given 的图不去改默认密码（不空、又还是默认密码的图，核出来不演了，密码却被改了）；managed 新起的才改。"""
-    from javmem.drill.delete import _require_empty_graph
-    from javmem.graph import neo
-    from javmem.graph.memory import MemoryGraph
+    from memory_graph import MemoryGraph
+
+    from javmem.evaluation.drill.delete import _require_empty_graph
+    from javmem.infrastructure.graph import neo
 
     calls: list[str] = []
     monkeypatch.setattr(neo, "set_initial_password", lambda target, timeout=None: calls.append("changed") or True)
@@ -636,7 +638,7 @@ def test_a_given_graph_keeps_its_password(tmp_path: Path, monkeypatch: pytest.Mo
 
 def test_cut_off_goes_on_past_a_broken_ledger(mini: Path, tmp_path: Path) -> None:
     """复审第 5 条：一个账本打不开，后面的账本、支线库照样断开，打不开的照实报出来。"""
-    from javmem.drill.delete import cut_off
+    from javmem.evaluation.drill.delete import cut_off
 
     data = tmp_path / "copy"
     shutil.copytree(mini, data, ignore=shutil.ignore_patterns(*LOCK_NAMES))
@@ -651,8 +653,8 @@ def test_cut_off_goes_on_past_a_broken_ledger(mini: Path, tmp_path: Path) -> Non
 
 def test_the_managed_container_comes_from_the_compose_file(tmp_path: Path) -> None:
     """审阅第 6 条：容器名让人写，写错了就当成“没有这个容器”，把别人开着的测试图停掉。现在照 compose 文件认，不让写。"""
-    from javmem.drill.common import CannotRun
-    from javmem.drill.delete import _repo_compose, compose_container
+    from javmem.evaluation.drill.common import CannotRun
+    from javmem.evaluation.drill.delete import _repo_compose, compose_container
 
     assert compose_container(_repo_compose()) == "javmem-graph-test-neo4j"
     two = tmp_path / "two.yaml"
@@ -663,7 +665,7 @@ def test_the_managed_container_comes_from_the_compose_file(tmp_path: Path) -> No
 
 def test_a_crash_is_reported_as_cannot_run(mini: Path, tmp_path: Path, drill_env: None, monkeypatch: pytest.MonkeyPatch) -> None:
     """审阅第 12 条：中途出了想不到的错，退出码是 2（跑不了），不和“没过”混在一起；结果文件照样写。"""
-    from javmem.drill import delete as drill_delete
+    from javmem.evaluation.drill import delete as drill_delete
 
     def broken(*args: object, **kwargs: object) -> None:
         raise RuntimeError("坏了")
@@ -676,7 +678,7 @@ def test_a_crash_is_reported_as_cannot_run(mini: Path, tmp_path: Path, drill_env
 def test_nothing_found_before_the_withdrawal_cannot_run(mini: Path, tmp_path: Path, drill_env: None,
                                                         monkeypatch: pytest.MonkeyPatch) -> None:
     """审阅第 11 条：撤回以前问查询接口就问不到这个包的东西，撤回以后问不到证明不了什么：不演。"""
-    from javmem.drill import delete as drill_delete
+    from javmem.evaluation.drill import delete as drill_delete
 
     real_probe = drill_delete.probe_queries
 

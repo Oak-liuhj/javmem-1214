@@ -12,16 +12,16 @@ from test_chat_answers import code_of_open, said
 from test_decisions import exported_to, rebuilt
 from test_graph import connect_graph, run_sync
 from test_precheck import judged, ship, value_code
-from test_withdraw_review import rebuilt_world
 from test_relations_judge import judged as judged_relations
 from test_relations_write import bank_extract
+from test_withdraw_review import rebuilt_world
 from test_write import day_packet, deliver, l3_fact, write
 
-from javmem.cli import main
-from javmem.graph.gate import GateItem, Verdict
-from javmem.ledger import open_ledger
-from javmem.pipeline import precheck
-from javmem.review import freeze
+from javmem.application.extraction import precheck
+from javmem.application.governance.review import freeze
+from javmem.infrastructure.graph.gate import GateItem, Verdict
+from javmem.infrastructure.storage.ledger import open_ledger
+from javmem.interfaces.commands.cli import main
 
 UNSURE_1115 = judged(value_code({"11-15": "llm_unsure"}))
 ALL_OK = judged(lambda fact: None)
@@ -133,6 +133,7 @@ def test_a_held_claim_lends_nothing_to_a_judged_fact(world: World, monkeypatch: 
 # ---------- 审阅第 4 条：对话里的回答撤回以后，没组的转人工事实 ----------
 
 
+@pytest.mark.usefixtures("chat_answers")
 def test_a_withdrawn_chat_answer_puts_a_groupless_held_fact_back_on_hold(world: World, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("JAVMEM_PRECHECK", "on")
     order = judged(lambda fact: "llm_unsure" if "11-15" in str(fact.raw.get("text")) else None)
